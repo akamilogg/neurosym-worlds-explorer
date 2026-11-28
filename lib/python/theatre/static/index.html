@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quirófano</title>
+<style>
+  :root { --fg: #d8dee9; --dim: #7b8494; --panel: rgba(12, 14, 20, .82); --line: #2a2f3a; --accent: #f0a050; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg); font: 13px/1.4 ui-monospace, Consolas, monospace; overflow: hidden; }
+  #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: grab; }
+  #gl.dragging { cursor: grabbing; }
+  #hud { position: fixed; top: 8px; left: 10px; color: #fff; text-shadow: 0 0 4px #000; pointer-events: none; white-space: pre; }
+  #panel { position: fixed; top: 0; right: 0; width: 340px; max-width: 40vw; height: 100%; background: var(--panel); border-left: 1px solid var(--line);
+           padding: 12px 14px 90px; box-sizing: border-box; overflow-y: auto; }
+  #panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 14px 0 6px; font-weight: 600; }
+  #panel h2:first-child { margin-top: 0; }
+  #prompt { color: var(--dim); font-size: 12px; }
+  #prompt .done { color: var(--fg); }
+  #prompt .now { background: var(--accent); color: #000; }
+  #answer .ok { color: #8fd18f; } #answer .bad { color: #e88383; }
+  #shared { width: 100%; height: 70px; display: block; }
+  #legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--dim); }
+  #legend span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; background: var(--c); vertical-align: middle; }
+  #picked { font-size: 12px; white-space: pre; color: var(--fg); }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap; }
+  #bar button, #bar select { background: #1b1f29; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
+  #bar button:hover { border-color: var(--dim); }
+  #bar label { color: var(--dim); display: flex; align-items: center; gap: 4px; }
+  #timeline { flex: 1; min-width: 160px; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; color: var(--dim); }
+  #live .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+  #live select, #live button, #live input, #live textarea { background: #1b1f29; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; font: inherit; }
+  #live button { cursor: pointer; } #live button:hover { border-color: var(--dim); }
+  #live textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+  #live input:not([type]) { flex: 1; min-width: 120px; }
+  .small { font-size: 11.5px; color: var(--dim); white-space: pre-wrap; }
+  #liveHistory div { margin: 3px 0; color: var(--fg); }
+  .ok { color: #8fd18f; } .bad { color: #e88383; }
+  @media (max-width: 700px) { #panel { width: 100%; max-width: none; height: 40%; top: auto; bottom: 52px; border-left: 0; border-top: 1px solid var(--line); padding-bottom: 12px; } }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud"></div>
+<aside id="panel">
+  <section id="live" hidden>
+    <h2>Sesión en vivo</h2>
+    <div class="row"><select id="liveFamily"></select><button id="liveGive">dar tarea</button></div>
+    <textarea id="livePrompt" rows="3" placeholder="o escribe una tarea para Qwen…"></textarea>
+    <div class="row"><input id="liveAnswer" placeholder="respuesta esperada (opcional: con ella hay veredicto)"><button id="liveSend">enviar</button></div>
+    <div class="row"><button id="livePause">pausar</button><button id="liveStep">+1 tick</button><button id="liveFollow">en vivo</button>
+      <label>velocidad <input id="liveSpeed" type="range" min="0" max="60" value="12"> <span id="liveSpeedV">12</span></label></div>
+    <div class="row"><label><input id="liveLearn" type="checkbox" checked> aprendizaje</label><button id="liveSave">guardar población</button></div>
+    <div id="liveSaved" class="small"></div>
+    <div id="liveStatus" class="small"></div>
+    <h2>Historial</h2>
+    <div id="liveHistory" class="small"></div>
+  </section>
+  <h2>Tarea</h2>
+  <div id="prompt"></div>
+  <h2>Respuesta</h2>
+  <div id="answer"></div>
+  <h2>Estado compartido · peso por ranura</h2>
+  <canvas id="shared"></canvas>
+  <h2>Especies</h2>
+  <div id="legend"></div>
+  <h2>Individuo</h2>
+  <div id="picked">clic sobre un parásito</div>
+</aside>
+<div id="bar">
+  <button id="play" title="espacio">▶</button>
+  <button id="back" title="←">◀◀</button>
+  <button id="next" title="→">▶▶</button>
+  <label>velocidad <input id="speed" type="range" min="1" max="60" value="8"></label>
+  <input id="timeline" type="range" min="0" max="0" value="0">
+  <label>color <select id="color"><option value="species">especie</option><option value="energy">energía</option><option value="action">acción</option><option value="gate">publicación</option></select></label>
+  <label><input id="trails" type="checkbox" checked> estelas</label>
+  <label><input id="field" type="checkbox" checked> neuronas</label>
+  <label><input id="rings" type="checkbox"> capas</label>
+</div>
+<div id="loading">cargando la grabación…</div>
+<script src="viewer.js"></script>
+</body>
+</html>
