@@ -103,6 +103,11 @@ test('WE7: a deletion@1 recipe - never the circuit, its bounds never laxer than 
   assert.match(deletionRecipeProblems(recipe({ init_fraction: 0.75 }), pkg, MASKS).join(), /within its bound per module/);
   assert.match(deletionRecipeProblems(recipe({ signal: 'grpo' as 'sft' }), pkg, MASKS).join(), /GRPO/);
   assert.match(deletionRecipeProblems(recipe({ beta: { start: 2, end: 1 } }), pkg, MASKS).join(), /beta/);
+  assert.match(deletionRecipeProblems(recipe({ holdout: 0.9 }), pkg, MASKS).join(), /holdout/);
+  assert.match(deletionRecipeProblems(recipe({ forward: 'firm' as 'hard' }), pkg, MASKS).join(), /forward/);
+  assert.equal((deletionProgram(recipe(), 'train', 'fake').parameters as { forward: string }).forward, 'soft', 'the published method unless it says otherwise');
+  assert.deepEqual(deletionRecipeProblems(recipe({ holdout: 0.2 }), pkg, MASKS), []);
+  assert.equal((deletionProgram(recipe(), 'train', 'fake').parameters as { holdout: number }).holdout, 0.1, 'a share of the rows kept apart unless it says otherwise');
   assert.match(deletionRecipeProblems(recipe(), normalizePackage({ ...pkg, adapter: 'a'.repeat(64) }), MASKS).join(), /already has an adapter/);
   /* The same recipe, the same program; its phase and backend are its parameters. */
   const a = deletionProgram(recipe(), 'train', 'fake'), b = deletionProgram(recipe(), 'train', 'fake');
@@ -125,7 +130,8 @@ test('WE7: the program learns a mask from Wanda on its data - deterministic, the
   const listed = JSON.parse(one.products!['modules.json'].toString('utf8'));
   assert.ok(listed.length >= 1 && listed.every((m: { module: string }) => m.module === GATE4 || m.module === GATE5));
   assert.deepEqual(two.products, one.products, 'the same job, the same mask');
-  /* With no gradient step to change it, the mask is Wanda's lowest init_fraction of each module, thresholded at zero. */
+  /* With no gradient step to change it, the mask is Wanda's lowest init_fraction of each OUTPUT ROW (its scores compared
+     within each output neuron, as Wanda does), deleted where the logit is below zero. */
   const still = await go('train', recipe({ learning_rate: 1e-12, init_fraction: 0.25 }));
   const lst = JSON.parse(still.products!['modules.json'].toString('utf8')) as { module: string; file: string }[];
   const read = baseReader(new BlobStore(path.join(dir, 'blobs')), pkg.base);
@@ -144,15 +150,96 @@ test('WE7: the program learns a mask from Wanda on its data - deterministic, the
   for (const m of lst) {
     const W = read(m.module + '.weight');
     const scores = [...wandaScores(W, sumsq(m.module, W.shape[1]))];
-    const k = Math.floor(0.25 * scores.length);
-    const lowest = scores.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v || a.i - b.i).slice(0, k).map((x) => x.i).sort((a, b) => a - b);
-    const idx = Array.from(readSafetensors(still.products![m.file]).indices.bytes.length ? new BigInt64Array(readSafetensors(still.products![m.file]).indices.bytes.slice().buffer) : [], Number);
-    assert.deepEqual(idx, lowest, m.module + ': Wanda\'s lowest quarter');
+    const [dout, din] = W.shape;
+    const k = Math.floor(0.25 * din);
+    const lowest = Array.from({ length: dout }, (_, row) => scores.slice(row * din, (row + 1) * din).map((v, j) => ({ v, i: row * din + j })).sort((a, b) => a.v - b.v || a.i - b.i).slice(0, k).map((x) => x.i))
+      .flat().sort((a, b) => a - b);
+    assert.deepEqual(indicesOf(still.products![m.file]), lowest, m.module + ': Wanda\'s lowest quarter of each row');
   }
   void f32;
+  /* What it measured goes with its mask: no row kept apart among three (a tenth of them is none), the last mask. */
+  const report = JSON.parse(one.products!['report.json'].toString('utf8'));
+  assert.deepEqual([report.train_rows, report.held_out_rows, report.chosen_epoch, report.history], [3, 0, 2, []]);
 });
 
-test('WE7: in the junior\'s world, deletion@1 trains a version with a mask - capacity first, bounds kept, learned from data; one that does not fit or that deletes past its bounds is no version', { skip: !python && 'no Python' }, async () => {
+const indicesOf = (file: Buffer): number[] => { const t = readSafetensors(file).indices; return t.bytes.length ? Array.from(new BigInt64Array(t.bytes.slice().buffer), Number) : []; };
+
+test('WE7: the mask is chosen on rows kept apart - never trained on, the hard mask measured at each epoch, the lowest kept - and what it measured is told', { skip: !python && 'no Python' }, async () => {
+  const dir = tmp();
+  const { pkg, baseDir } = base(dir);
+  const answers = ['the answer keeps to the protocol', 'answers in JSON at once', 'never thinks aloud first', 'one request at a time', 'cites what it read'];
+  const rows = Buffer.from(answers.map((a, i) => JSON.stringify({ id: 'e' + i, system: 's', user: ['u'], calls: [], answer: a })).join('\n') + '\n');
+  const go = (r: DeletionRecipe, data = rows) => runMethodProgram({ program: deletionProgram(r, 'train', 'fake'), profiles: [PROFILE], inputs: { 'dataset.jsonl': data }, start: executionHash(pkg), startDir: baseDir, availability: standIn() });
+  const job = await go(recipe({ holdout: 0.4, epochs: 3 }));
+  assert.equal(job.state, 'finished', String(job.reason));
+  const report = JSON.parse(job.products!['report.json'].toString('utf8'));
+  assert.deepEqual([report.forward, report.train_rows, report.held_out_rows], ['soft', 3, 2]);
+  assert.ok(report.history.every((h: { held_out_loss_soft?: number }) => typeof h.held_out_loss_soft === 'number'), 'training soft, the soft mask measured beside the one served: their gap');
+  /* The mask as served in its forward pass: the same contract, nothing soft to measure. */
+  const hard = JSON.parse((await go(recipe({ holdout: 0.4, epochs: 3, forward: 'hard' }))).products!['report.json'].toString('utf8'));
+  assert.deepEqual([hard.forward, hard.history.length, 'held_out_loss_soft' in hard.history[0]], ['hard', 4, false]);
+  assert.equal(hard.history[0].held_out_loss, report.history[0].held_out_loss, 'the same start: Wanda, before any step');
+  assert.deepEqual(report.history.map((h: { epoch: number }) => h.epoch), [0, 1, 2, 3], 'measured at its start and at the end of each epoch');
+  const losses = report.history.map((h: { held_out_loss: number }) => h.held_out_loss);
+  assert.equal(losses[report.chosen_epoch], Math.min(...losses), 'the mask kept is the one with the lowest loss on the rows kept apart');
+  assert.equal(report.history.findIndex((h: { held_out_loss: number }) => h.held_out_loss === Math.min(...losses)), report.chosen_epoch, 'the first to reach it');
+  /* The same rows in another order: the same rows kept apart (by the seed and their ids), the same mask. */
+  const shuffled = Buffer.from([...answers.keys()].reverse().map((i) => JSON.stringify({ id: 'e' + i, system: 's', user: ['u'], calls: [], answer: answers[i] })).join('\n') + '\n');
+  const again = JSON.parse((await go(recipe({ holdout: 0.4, epochs: 3 }), shuffled)).products!['report.json'].toString('utf8'));
+  assert.deepEqual([again.held_out_rows, again.history[0].held_out_loss], [2, report.history[0].held_out_loss]);
+});
+
+test('WE7: the logits are projected onto their bounds as the host counts them - per module, then in total over the modules that delete - taking back the deletions nearest zero', { skip: !python && 'no Python' }, () => {
+  const script = 'import sys, json; sys.path.insert(0, sys.argv[1]); import deletion_sft as D\n'
+    + 'L = json.loads(sys.argv[2]); D.project(L, json.loads(sys.argv[3])); print(json.dumps({n: [k for k, v in enumerate(s) if v < 0] for n, s in L.items()}))';
+  const project = (logits: Record<string, number[]>, bounds: MaskBounds) => {
+    const r = spawnSync(python!, ['-c', script, path.join(LIB, 'src', 'junior', 'programs'), JSON.stringify(logits), JSON.stringify(bounds)], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout) as Record<string, number[]>;
+  };
+  /* Per module: half of four at most; the two nearest zero (-0.1, -0.2) are taken back. */
+  assert.deepEqual(project({ a: [-3, -0.1, -2, -0.2] }, { per_module: { max_fraction: 0.5 }, total: { max_fraction: 1 } }), { a: [0, 2] });
+  /* In total: a quarter of the eight entries of the modules that delete, the nearest zero across both taken back. */
+  assert.deepEqual(project({ a: [-3, -0.1, 1, 1], b: [-0.5, -4, 1, 1] }, { per_module: { max_fraction: 1 }, total: { max_fraction: 0.25 } }), { a: [0], b: [1] });
+  /* A module left with nothing deleted no longer counts: the total is counted again over the ones that delete. */
+  assert.deepEqual(project({ a: [-0.1, 1, 1, 1], b: [-4, -5, 1, 1] }, { per_module: { max_fraction: 1 }, total: { max_fraction: 0.25 } }), { a: [], b: [1] });
+  assert.deepEqual(project({ a: [-1, 1], b: [1, 1] }, { per_module: { max_fraction: 0.5 }, total: { max_fraction: 0.5 } }), { a: [0], b: [] }, 'within its bounds: as it was');
+});
+
+const torch = python !== undefined && spawnSync(python, ['-c', 'import torch']).status === 0;
+
+test('WE7 (torch, where it is installed): the projection on tensors is the pure one, the forward pass uses the hard mask and the gradient passes through the surrogate', { skip: !torch && 'no torch here: it runs on the training machine' }, () => {
+  const script = [
+    'import sys, json, math; sys.path.insert(0, sys.argv[1]); import torch, deletion_sft as D',
+    'torch.manual_seed(0)',
+    'bounds = {"per_module": {"max_fraction": 0.3}, "total": {"max_fraction": 0.2}}',
+    'L = {"a": torch.randn(6, 5), "b": torch.randn(4, 5) + 1.0, "c": torch.rand(3, 5) + 0.1}',
+    'pure = {n: s.flatten().tolist() for n, s in L.items()}',
+    'D.project(pure, bounds); D.qwen_project(torch, L, bounds)',
+    'same = all([k for k, v in enumerate(pure[n]) if v < 0] == torch.nonzero(L[n].flatten() < 0).flatten().tolist() for n in L)',
+    '# The forward pass: the hard mask; the gradient: dL/dm through beta * sigmoid * (1 - sigmoid).',
+    'lin = torch.nn.Linear(5, 6, bias=False); lin.weight.requires_grad_(False)',
+    'S = {"m": torch.randn(6, 5, requires_grad=True)}; beta = {"v": 3.0}',
+    'x = torch.randn(2, 5)',
+    'restore = D.qwen_masked(torch, {"m": lin}, S, beta, "hard")',
+    'y = lin(x); hard = (S["m"] >= 0).float()',
+    'forward = torch.allclose(y, torch.nn.functional.linear(x, lin.weight * hard))',
+    'y.pow(2).sum().backward()',
+    'm = hard.clone().requires_grad_(True)',
+    'torch.nn.functional.linear(x, lin.weight * m).pow(2).sum().backward()',
+    'sig = torch.sigmoid(beta["v"] * S["m"].detach())',
+    'gradient = torch.allclose(S["m"].grad, m.grad * beta["v"] * sig * (1 - sig), atol=1e-5)',
+    'restore(); restored = torch.allclose(lin(x), torch.nn.functional.linear(x, lin.weight))',
+    'r2 = D.qwen_masked(torch, {"m": lin}, S, beta, "soft"); soft = torch.allclose(lin(x), torch.nn.functional.linear(x, lin.weight * torch.sigmoid(beta["v"] * S["m"]))); r2()',
+    'r3 = D.qwen_masked(torch, {"m": lin}, S, beta, "served"); served = torch.allclose(lin(x), torch.nn.functional.linear(x, lin.weight * hard)); r3()',
+    'print(json.dumps({"same": same, "forward": forward, "gradient": gradient, "restored": restored, "soft": bool(soft), "served": bool(served)}))'
+  ].join('\n');
+  const r = spawnSync(python!, ['-c', script, path.join(LIB, 'src', 'junior', 'programs')], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { same: true, forward: true, gradient: true, restored: true, soft: true, served: true });
+});
+
+test('WE7: in the junior\'s world, deletion@1 trains a version with a mask - capacity first, learned from data, within its bounds whatever its start, its report told; one that does not fit is no version', { skip: !python && 'no Python' }, async () => {
   const dir = tmp();
   const { pkg } = base(dir);
   const manifest = { format: 'junior-competence-manifest@1', id: 'deletion', reference: executionHash(pkg),
@@ -198,12 +285,20 @@ test('WE7: in the junior\'s world, deletion@1 trains a version with a mask - cap
   const no = await n.trainFrom(n.reference, ds, recipe(), { why: 'w' });
   assert.notEqual(no.state, 'finished');
   assert.match(String(no.reason), /does_not_fit|does not fit/);
-  /* Past its total bound at the threshold: no version. */
+  /* A start past its total bound: the training keeps within it (its deletions nearest zero taken back), so there is a
+     version, and the host's own check of the mask holds. */
   seed('b');
   const b = world('b');
-  const past = await b.trainFrom(b.reference, ds, recipe({ bounds: { per_module: { max_fraction: 0.5 }, total: { max_fraction: 0.05 } }, init_fraction: 0.5, learning_rate: 1e-12 }), { why: 'w' });
-  assert.notEqual(past.state, 'finished');
-  assert.match(String(past.reason), /more than its bounds allow/);
+  const tight = { per_module: { max_fraction: 0.5 }, total: { max_fraction: 0.1 } };
+  const past = await b.trainFrom(b.reference, ds, recipe({ bounds: tight, init_fraction: 0.5, learning_rate: 1e-12 }), { why: 'w' });
+  assert.equal(past.state, 'finished', String(past.reason));
+  const kept = await b.packageOf(past.version!);
+  assert.ok(typeof kept !== 'string', String(kept));
+  assert.deepEqual(verifyMask(b.blobs, kept, tight), []);
+  const m = readMask(b.blobs, kept.adapter!)!;
+  assert.ok(m.modules.reduce((n, x) => n + x.deleted, 0) / m.modules.reduce((n, x) => n + x.shape[0] * x.shape[1], 0) <= 0.1);
+  /* What its training measured is told with its answer. */
+  assert.equal((t.report as { train_rows: number }).train_rows, 2);
   /* No trainer, or the condition authorizes no masks: refused before anything runs. */
   const none = new JuniorWorld({ manifest: { ...manifest, masks: undefined } as CompetenceManifest, base: pkg, blobs: path.join(dir, 'blobs'), server: 'http://127.0.0.1:9', dir: path.join(dir, 'x'), evaluations: 4, programProfiles: [PROFILE], programAvailability: standIn() });
   assert.match(String((await none.trainFrom(none.reference, ds, recipe(), { why: 'w' })).reason), /authorizes no masks/);

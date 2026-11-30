@@ -2,18 +2,33 @@
 (SPEC-INVESTIGACION-EXTERNA 8) run by the host's executor under a training profile - never a worker of its own.
 
     inputs/job.json       its parameters (phase, backend, layers, bounds, init_fraction, epochs, batch, max_length,
-                          learning_rate, beta {start, end}), its seed and limits
+                          learning_rate, beta {start, end}, forward, holdout), its seed and limits
     inputs/dataset.jsonl  the dataset's rows: system, user parts, the memory calls and the answer
     JUNIOR_BASE           the start's checkpoint, read-only
     JUNIOR_CHECKPOINT     where it keeps its logits and step to go on from (the same job only)
-    out/                  phase "capacity": capacity.json; phase "train": modules.json and each module's indices (I64),
-                          out/result.json saying its format and products
+    out/                  phase "capacity": capacity.json; phase "train": modules.json, each module's indices (I64) and
+                          report.json; out/result.json saying its format and products
 
 What it learns: one logit per weight of gate_proj in the layers it is given (the host checks they are past the circuit's).
-The mask is sigmoid(beta * s), beta rising linearly from beta.start to beta.end; at the end it is thresholded at zero (a
-weight is deleted where its logit is below zero). The logits start from Wanda, |W_ij| * ||X_j||, computed on the training
-data itself: centred so that `init_fraction` of each module's weights start below zero. No sparsity target: the bound on
-what may be deleted is checked by the host when it imports the mask, which is no version past it.
+A weight is deleted where its logit is below zero.
+
+  TWO FORWARD PASSES, the recipe's choice (`forward`). "soft", the published method (Deletion Tuning): each weight times
+  sigmoid(beta * logit), beta rising linearly from beta.start to beta.end so the mask hardens as it trains. "hard": the
+  mask as it will be served (0 or 1), the gradient passing through that sigmoid (a straight-through estimator). A soft
+  mask trains one model and serves another unless beta ends high (a kept weight scaled by 0.6 in training is served at
+  1): whichever is chosen, what is MEASURED is the hard mask, and the report says the gap between the two.
+
+  ITS START IS WANDA, PER OUTPUT ROW. |W_ij| * ||X_j|| on the training data itself, compared within each output neuron
+  (each row of W), as Wanda does: `init_fraction` of each row's weights start below zero.
+
+  IT STAYS WITHIN ITS BOUNDS. After every step the logits are projected onto the bounds it was given - per module and in
+  total, as the host counts them (over the modules it deletes from): where more is deleted than allowed, the deletions
+  nearest zero are taken back. Its mask is never past its bounds when the host imports it; the host checks all the same.
+
+  THE MASK IS CHOSEN ON ROWS KEPT APART. A share of the rows (`holdout`, by the seed) is never trained on: at the start and
+  at the end of each epoch the hard mask's loss on them is measured (and, training soft, the soft one's: their gap), and
+  the mask kept is the one with the lowest hard loss. With no row kept apart, the last one. report.json says each measure,
+  the mask chosen and the loss with nothing deleted.
 
 Two backends:
   fake       the harness's imitation: pure Python, deterministic. The "model" is the base's gate_proj matrices; a row's
@@ -34,6 +49,8 @@ from array import array
 
 INPUTS, OUT = "inputs", "out"
 CHECKPOINT = os.environ.get("JUNIOR_CHECKPOINT") or "checkpoint"
+# What a deletion taken back by the projection becomes: kept, at the edge.
+EDGE = 1e-6
 
 
 def read_safetensors(data):
@@ -65,6 +82,16 @@ def rows_of():
         return [json.loads(l) for l in f if l.strip()]
 
 
+def split_rows(rows, share, seed):
+    """The rows trained on and the rows kept apart: floor(share * n) of them, chosen by the seed and each row's id. Both in
+    the order of that key, never the file's: the same job gives the same sums, batches and mask whatever the order its rows
+    came in. Never all of them kept apart."""
+    key = lambda i: (hashlib.sha256((str(seed) + "#" + str(rows[i].get("id", i))).encode("utf8")).hexdigest(), i)
+    order = sorted(range(len(rows)), key=key)
+    k = min(int(math.floor(share * len(rows))), len(rows) - 1) if share > 0 else 0
+    return [rows[i] for i in order[max(0, k):]], [rows[i] for i in order[:max(0, k)]]
+
+
 def emit(products):
     with open(os.path.join(OUT, "result.json"), "w") as f:
         json.dump(products, f, sort_keys=True)
@@ -83,11 +110,10 @@ def load_checkpoint():
     return json.load(open(p)) if os.path.exists(p) else None
 
 
-def threshold_and_write(logits_by_module):
-    """Deleted where the logit is below zero; each module's indices, sorted, and modules.json."""
-    listed, products = [], ["modules.json"]
-    for i, (name, logits) in enumerate(sorted(logits_by_module.items())):
-        idx = [k for k, s in enumerate(logits) if s < 0]
+def write_mask(indices_by_module, report):
+    """Each module's deleted indices, sorted; modules.json; and report.json, what the training measured."""
+    listed, products = [], ["modules.json", "report.json"]
+    for i, (name, idx) in enumerate(sorted(indices_by_module.items())):
         if not idx:
             continue
         f = "m%d.safetensors" % i
@@ -96,6 +122,8 @@ def threshold_and_write(logits_by_module):
         products.append(f)
     with open(os.path.join(OUT, "modules.json"), "w") as f:
         json.dump(listed, f)
+    with open(os.path.join(OUT, "report.json"), "w") as f:
+        json.dump({**report, "deleted": {m["module"]: m["deleted"] for m in listed}}, f, sort_keys=True)
     emit({"format": "mask@1", "products": products})
 
 
@@ -119,6 +147,42 @@ def centred(scores, fraction):
         elif r >= k and out[i] < 0:
             out[i] = 1e-9
     return out
+
+
+def wanda_rows(scores, dout, din, fraction):
+    """Wanda's start: the scores compared within each output row, `fraction` of each row below zero."""
+    out = []
+    for i in range(dout):
+        out.extend(centred(scores[i * din:(i + 1) * din], fraction))
+    return out
+
+
+def take_back(logits, excess):
+    """The `excess` deletions nearest zero taken back (ties by index): kept, at the edge."""
+    negatives = sorted((k for k, s in enumerate(logits) if s < 0), key=lambda k: (-logits[k], k))
+    for k in negatives[:excess]:
+        logits[k] = EDGE
+
+
+def project(logits_by_module, bounds):
+    """The logits onto their bounds, as the host counts them: per module, deleted / entries; in total, over the modules
+    that delete anything. In place."""
+    for s in logits_by_module.values():
+        deleted = sum(1 for v in s if v < 0)
+        allowed = int(math.floor(bounds["per_module"]["max_fraction"] * len(s)))
+        if deleted > allowed:
+            take_back(s, deleted - allowed)
+    while True:
+        deleting = {n: s for n, s in logits_by_module.items() if any(v < 0 for v in s)}
+        deleted = sum(sum(1 for v in s if v < 0) for s in deleting.values())
+        allowed = int(math.floor(bounds["total"]["max_fraction"] * sum(len(s) for s in deleting.values())))
+        if deleted <= allowed:
+            return
+        # Across modules, the deletions nearest zero: one module's list at a time would not find them.
+        flat = sorted(((-s[k], n, k) for n, s in deleting.items() for k in range(len(s)) if s[k] < 0))
+        for _, n, k in flat[:deleted - allowed]:
+            logits_by_module[n][k] = EDGE
+        # A module left with nothing deleted no longer counts in the total: counted again.
 
 
 # --- fake ---------------------------------------------------------------------------------------------------------------
@@ -162,23 +226,46 @@ def sigmoid(x):
     return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
 
 
+def fake_loss(mods, logits, rows, max_length, beta=None):
+    """The imitation's loss on rows: the mean over their vectors of ||(W * (1 - m)) x||^2, summed over modules - of the HARD
+    mask, or with `beta` of the soft one, sigmoid(beta * logit)."""
+    total, n = 0.0, 0
+    for name, ((dout, din), W) in mods.items():
+        s = logits[name]
+        gone = [(1.0 if v < 0 else 0.0) if beta is None else 1.0 - sigmoid(beta * v) for v in s]
+        for xs in fake_inputs(rows, din, max_length):
+            for x in xs:
+                n += 1
+                for i in range(dout):
+                    e = sum(W[i * din + j] * gone[i * din + j] * x[j] for j in range(din))
+                    total += e * e
+    return total / max(1, n)
+
+
 def fake_train(job, rows):
     p = job["parameters"]
     mods = fake_base_modules(p["layers"])
+    train, held = split_rows(rows, p.get("holdout", 0.0), job["seed"])
+    soft = p.get("forward", "soft") == "soft"
     state = load_checkpoint()
     if state is None or state.get("job") != job["job"]:
         logits = {}
         for name, ((dout, din), W) in mods.items():
             # Wanda on the training data: the sum of squares of each input channel.
             sumsq = [0.0] * din
-            for xs in fake_inputs(rows, din, p["max_length"]):
+            for xs in fake_inputs(train, din, p["max_length"]):
                 for x in xs:
                     for j in range(din):
                         sumsq[j] += x[j] * x[j]
             scores = [abs(W[i * din + j]) * math.sqrt(sumsq[j]) for i in range(dout) for j in range(din)]
-            logits[name] = centred(scores, p["init_fraction"])
-        state = {"job": job["job"], "step": 0, "logits": logits}
-    batches = [rows[i:i + p["batch"]] for i in range(0, len(rows), p["batch"])]
+            logits[name] = wanda_rows(scores, dout, din, p["init_fraction"])
+        project(logits, p["bounds"])
+        state = {"job": job["job"], "step": 0, "logits": logits, "best": None, "history": []}
+        if held:
+            state["history"].append({"epoch": 0, "held_out_loss": fake_loss(mods, logits, held, p["max_length"]),
+                                     **({"held_out_loss_soft": fake_loss(mods, logits, held, p["max_length"], p["beta"]["start"])} if soft else {})})
+            state["best"] = {"epoch": 0, "loss": state["history"][0]["held_out_loss"], "logits": {n: list(s) for n, s in logits.items()}}
+    batches = [train[i:i + p["batch"]] for i in range(0, len(train), p["batch"])]
     total = p["epochs"] * len(batches)
     while state["step"] < total:
         t = state["step"]
@@ -188,20 +275,33 @@ def fake_train(job, rows):
             s = state["logits"][name]
             grad = [0.0] * len(s)
             n = 0
+            # The sigmoid's slope, where the gradient passes; what is deleted in the forward pass: softly, or as served.
+            slope = [beta * sigmoid(beta * v) * (1.0 - sigmoid(beta * v)) for v in s]
+            gone = [1.0 - sigmoid(beta * v) for v in s] if soft else [1.0 if v < 0 else 0.0 for v in s]
             for xs in fake_inputs(batch, din, p["max_length"]):
                 for x in xs:
                     n += 1
-                    m = [sigmoid(beta * v) for v in s]
-                    e = [sum(W[i * din + j] * (1.0 - m[i * din + j]) * x[j] for j in range(din)) for i in range(dout)]
+                    e = [sum(W[i * din + j] * gone[i * din + j] * x[j] for j in range(din)) for i in range(dout)]
                     for i in range(dout):
                         for j in range(din):
                             k = i * din + j
-                            # d||e||^2/dm = -2 e_i W_ij x_j; dm/ds = beta m (1 - m)
-                            grad[k] += -2.0 * e[i] * W[k] * x[j] * beta * m[k] * (1.0 - m[k])
+                            # d||e||^2/dm = -2 e_i W_ij x_j, through the sigmoid's slope
+                            grad[k] += -2.0 * e[i] * W[k] * x[j] * slope[k]
             state["logits"][name] = [v - p["learning_rate"] * g / max(1, n) for v, g in zip(s, grad)]
+        project(state["logits"], p["bounds"])
         state["step"] = t + 1
-        save_checkpoint(state)
-    threshold_and_write(state["logits"])
+        if state["step"] % len(batches) == 0 or state["step"] == total:
+            epoch = state["step"] // len(batches)
+            if held:
+                loss = fake_loss(mods, state["logits"], held, p["max_length"])
+                state["history"].append({"epoch": epoch, "held_out_loss": loss, **({"held_out_loss_soft": fake_loss(mods, state["logits"], held, p["max_length"], beta)} if soft else {})})
+                if loss < state["best"]["loss"]:
+                    state["best"] = {"epoch": epoch, "loss": loss, "logits": {n: list(s) for n, s in state["logits"].items()}}
+            save_checkpoint(state)
+    chosen = state["best"]["logits"] if held else state["logits"]
+    write_mask({n: [k for k, v in enumerate(s) if v < 0] for n, s in chosen.items()},
+               {"forward": "soft" if soft else "hard", "train_rows": len(train), "held_out_rows": len(held), "history": state["history"],
+                "chosen_epoch": state["best"]["epoch"] if held else p["epochs"], "held_out_loss_nothing_deleted": 0.0 if held else None})
 
 
 def fake_capacity(job, rows):
@@ -244,11 +344,12 @@ def encode(tok, row, max_length):
 
 
 def qwen_wanda(torch, tok, model, targets, rows, p):
+    """Wanda's start, per output row, on the GPU: each row's log scores shifted so `init_fraction` of it starts below zero."""
     sums = {n: None for n in targets}
     hooks = []
     for n, mod in targets.items():
         def pre(_m, inp, n=n):
-            x = inp[0][0].detach().double()
+            x = inp[0].detach().double().reshape(-1, inp[0].shape[-1])
             s = (x * x).sum(dim=0)
             sums[n] = s if sums[n] is None else sums[n] + s
         hooks.append(mod.register_forward_pre_hook(pre))
@@ -262,55 +363,144 @@ def qwen_wanda(torch, tok, model, targets, rows, p):
             h.remove()
     logits = {}
     for n, mod in targets.items():
-        scores = (mod.weight.detach().double().abs() * sums[n].sqrt().unsqueeze(0)).flatten().cpu().tolist()
-        logits[n] = centred(scores, p["init_fraction"])
+        logs = (mod.weight.detach().double().abs() * sums[n].sqrt().unsqueeze(0) + 1e-12).log()
+        din = logs.shape[1]
+        k = int(math.floor(p["init_fraction"] * din))
+        ordered = logs.sort(dim=1).values
+        if k <= 0:
+            cut = ordered[:, :1] - 1.0
+        elif k >= din:
+            cut = ordered[:, -1:] + 1.0
+        else:
+            cut = 0.5 * (ordered[:, k - 1:k] + ordered[:, k:k + 1])
+        logits[n] = (logs - cut).float()
     return logits
+
+
+def qwen_project(torch, S, bounds):
+    """The same projection as `project`, on tensors: per module, then in total over the modules that delete anything."""
+    def take_back(values, excess):
+        # The `excess` negatives nearest zero: those above the (count - excess)-th smallest.
+        cut = values.kthvalue(values.numel() - excess + 1).values
+        return cut
+    with torch.no_grad():
+        for s in S.values():
+            neg = s < 0
+            deleted, allowed = int(neg.sum()), int(math.floor(bounds["per_module"]["max_fraction"] * s.numel()))
+            if deleted > allowed:
+                s[neg & (s >= take_back(s[neg], deleted - allowed))] = EDGE
+        for _ in range(len(S) + 1):
+            deleting = [s for s in S.values() if bool((s < 0).any())]
+            deleted = sum(int((s < 0).sum()) for s in deleting)
+            allowed = int(math.floor(bounds["total"]["max_fraction"] * sum(s.numel() for s in deleting)))
+            if deleted <= allowed:
+                return
+            cut = take_back(torch.cat([s[s < 0] for s in deleting]), deleted - allowed)
+            for s in deleting:
+                s[(s < 0) & (s >= cut)] = EDGE
+
+
+def qwen_masked(torch, targets, S, beta, mode):
+    """Each target's forward with its mask. `mode`: "soft", sigmoid(beta * logit); "hard", the mask as served with its
+    gradient through that sigmoid; "served", the hard mask alone (to measure). Returns what puts the forwards back."""
+    originals = {n: mod.forward for n, mod in targets.items()}
+    for n, mod in targets.items():
+        W = mod.weight
+
+        def fwd(x, n=n, W=W):
+            hard = (S[n] >= 0).to(torch.float32)
+            if mode == "served":
+                m = hard
+            elif mode == "soft":
+                m = torch.sigmoid(beta["v"] * S[n])
+            else:
+                soft = torch.sigmoid(beta["v"] * S[n])
+                m = hard + soft - soft.detach()
+            return torch.nn.functional.linear(x, W * m.to(W.dtype), None)
+        mod.forward = fwd
+
+    def restore():
+        for n, mod in targets.items():
+            mod.forward = originals[n]
+    return restore
+
+
+def qwen_loss(torch, tok, model, rows, max_length):
+    total = 0.0
+    with torch.no_grad():
+        for r in rows:
+            ids, labels = encode(tok, r, max_length)
+            total += float(model(input_ids=torch.tensor([ids], device="cuda"), labels=torch.tensor([labels], device="cuda")).loss)
+    return total / max(1, len(rows))
 
 
 def qwen_train(job, rows):
     torch, tok, model, targets = qwen_setup(job)
     p = job["parameters"]
+    train, held = split_rows(rows, p.get("holdout", 0.0), job["seed"])
+    mode = "soft" if p.get("forward", "soft") == "soft" else "hard"
+    nothing = qwen_loss(torch, tok, model, held, p["max_length"]) if held else None
     state = load_checkpoint()
     if state is None or state.get("job") != job["job"]:
-        init = qwen_wanda(torch, tok, model, targets, rows, p)
-        state = {"job": job["job"], "step": 0}
-        S = {n: torch.tensor(init[n], device="cuda", dtype=torch.float32).reshape(mod.weight.shape) for n, mod in targets.items()}
+        S = {n: s.cuda() for n, s in qwen_wanda(torch, tok, model, targets, train, p).items()}
+        qwen_project(torch, S, p["bounds"])
+        state = {"job": job["job"], "step": 0, "best": None, "history": []}
+        fresh = True
     else:
-        S = {n: torch.load(os.path.join(CHECKPOINT, n + ".pt")).cuda() for n in targets}
+        S = {n: torch.load(os.path.join(CHECKPOINT, "m%d.pt" % i)).cuda() for i, n in enumerate(sorted(targets))}
+        fresh = False
     for s in S.values():
         s.requires_grad_(True)
     opt = torch.optim.Adam(list(S.values()), lr=p["learning_rate"])
     beta = {"v": p["beta"]["start"]}
-    originals = {}
-    for n, mod in targets.items():
-        W = mod.weight
-        originals[n] = mod.forward
 
-        def fwd(x, n=n, W=W):
-            m = torch.sigmoid(beta["v"] * S[n]).to(W.dtype)
-            return torch.nn.functional.linear(x, W * m, None)
-        mod.forward = fwd
-    batches = [rows[i:i + p["batch"]] for i in range(0, len(rows), p["batch"])]
+    def held_out(how="served"):
+        restore = qwen_masked(torch, targets, S, beta, how)
+        try:
+            return qwen_loss(torch, tok, model, held, p["max_length"])
+        finally:
+            restore()
+
+    def keep(epoch):
+        """The state kept: the logits as they are, and the best ones where they are these."""
+        os.makedirs(CHECKPOINT, exist_ok=True)
+        for i, n in enumerate(sorted(S)):
+            torch.save(S[n].detach().cpu(), os.path.join(CHECKPOINT, "m%d.pt" % i))
+        if held:
+            loss = held_out()
+            state["history"].append({"epoch": epoch, "held_out_loss": loss, **({"held_out_loss_soft": held_out("soft")} if mode == "soft" else {})})
+            if state["best"] is None or loss < state["best"]["loss"]:
+                state["best"] = {"epoch": epoch, "loss": loss}
+                for i, n in enumerate(sorted(S)):
+                    torch.save(S[n].detach().cpu(), os.path.join(CHECKPOINT, "best%d.pt" % i))
+        save_checkpoint(state)
+
+    if fresh:
+        keep(0)
+    batches = [train[i:i + p["batch"]] for i in range(0, len(train), p["batch"])]
     total = p["epochs"] * len(batches)
-    try:
-        while state["step"] < total:
-            t = state["step"]
-            beta["v"] = p["beta"]["start"] + (p["beta"]["end"] - p["beta"]["start"]) * (t / max(1, total - 1))
+    while state["step"] < total:
+        t = state["step"]
+        beta["v"] = p["beta"]["start"] + (p["beta"]["end"] - p["beta"]["start"]) * (t / max(1, total - 1))
+        restore = qwen_masked(torch, targets, S, beta, mode)
+        try:
             opt.zero_grad()
             for r in batches[t % len(batches)]:
                 ids, labels = encode(tok, r, p["max_length"])
                 out = model(input_ids=torch.tensor([ids], device="cuda"), labels=torch.tensor([labels], device="cuda"))
                 (out.loss / len(batches[t % len(batches)])).backward()
             opt.step()
-            state["step"] = t + 1
-            os.makedirs(CHECKPOINT, exist_ok=True)
-            for n, s in S.items():
-                torch.save(s.detach().cpu(), os.path.join(CHECKPOINT, n + ".pt"))
-            save_checkpoint(state)
-    finally:
-        for n, mod in targets.items():
-            mod.forward = originals[n]
-    threshold_and_write({n: s.detach().flatten().cpu().tolist() for n, s in S.items()})
+        finally:
+            restore()
+        qwen_project(torch, S, p["bounds"])
+        state["step"] = t + 1
+        # Kept at the end of each epoch: a job stopped goes on from its last epoch, never from a step half an epoch old.
+        if state["step"] % len(batches) == 0 or state["step"] == total:
+            keep(state["step"] // len(batches))
+    chosen = {n: torch.load(os.path.join(CHECKPOINT, "best%d.pt" % i)) for i, n in enumerate(sorted(S))} if held else {n: s.detach().cpu() for n, s in S.items()}
+    write_mask({n: torch.nonzero(s.flatten() < 0).flatten().tolist() for n, s in chosen.items()},
+               {"forward": mode, "train_rows": len(train), "held_out_rows": len(held), "history": state["history"],
+                "chosen_epoch": state["best"]["epoch"] if held else p["epochs"], "held_out_loss_nothing_deleted": nothing})
 
 
 def qwen_capacity(job, rows):
@@ -322,10 +512,8 @@ def qwen_capacity(job, rows):
     S = {n: torch.zeros_like(mod.weight, dtype=torch.float32, requires_grad=True) for n, mod in targets.items()}
     longest = max(rows, key=lambda r: len(r.get("answer", "")))
     ids, labels = encode(tok, longest, p["max_length"])
-    for n, mod in targets.items():
-        W = mod.weight
-        mod.forward = (lambda x, n=n, W=W: torch.nn.functional.linear(x, W * torch.sigmoid(S[n]).to(W.dtype), None))
-    out = model(input_ids=torch.tensor([ids * 1], device="cuda"), labels=torch.tensor([labels], device="cuda"))
+    qwen_masked(torch, targets, S, {"v": 1.0}, "soft" if p.get("forward", "soft") == "soft" else "hard")
+    out = model(input_ids=torch.tensor([ids], device="cuda"), labels=torch.tensor([labels], device="cuda"))
     out.loss.backward()
     peak = int(torch.cuda.max_memory_allocated())
     total = torch.cuda.get_device_properties(0).total_memory
@@ -343,8 +531,9 @@ def main():
     rows = rows_of()
     if not rows:
         raise SystemExit("an empty dataset")
-    fake = p.get("backend") == "fake"
-    if p.get("phase") == "capacity":
+    os.makedirs(OUT, exist_ok=True)
+    fake = p["backend"] == "fake"
+    if p["phase"] == "capacity":
         (fake_capacity if fake else qwen_capacity)(job, rows)
     else:
         (fake_train if fake else qwen_train)(job, rows)

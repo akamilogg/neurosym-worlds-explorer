@@ -446,7 +446,7 @@ export class JuniorWorld {
   /** A child of a version trained on a dataset (§11, train): a job paid from gpu_hours; the child a version whose adapter
       is the training's, its line kept in the world's ledger. Refused before anything runs when the recipe reaches the
       circuit or the dataset shares groups with the selection probes. */
-  async trainFrom(from: string, datasetId: string, recipe: unknown, reason: unknown): Promise<{ version?: string; state: string; reason: string | null; steps?: number | null; gpu_hours?: number | null; job?: string }> {
+  async trainFrom(from: string, datasetId: string, recipe: unknown, reason: unknown): Promise<{ version?: string; state: string; reason: string | null; steps?: number | null; gpu_hours?: number | null; job?: string; report?: unknown }> {
     const T = await import('../../junior/train.ts');
     if (T.isProgramRecipe(recipe)) return this.trainByProgram(from, datasetId, recipe, reason);
     if (T.isDeletionRecipe(recipe)) return this.trainByDeletion(from, datasetId, recipe, reason);
@@ -538,7 +538,7 @@ export class JuniorWorld {
   /** deletion@1 with SFT (SPEC-EDICION-PESOS §15.3, WE7): the host's program that learns a mask, run on the general executor
       under the training profile the recipe names - its capacity measured first, a recipe that does not fit refused - and
       its mask imported within the recipe's bounds (never laxer than the condition's), learned from data. */
-  async trainByDeletion(from: string, datasetId: string, recipe: import('../../junior/train.ts').DeletionRecipe, reason: unknown): Promise<{ version?: string; state: string; reason: string | null; job?: string }> {
+  async trainByDeletion(from: string, datasetId: string, recipe: import('../../junior/train.ts').DeletionRecipe, reason: unknown): Promise<{ version?: string; state: string; reason: string | null; job?: string; report?: unknown }> {
     const parent = await this.packageOf(from);
     if (typeof parent === 'string') return { state: 'refused', reason: parent };
     if (!this.manifest.masks) return { state: 'refused', reason: 'the condition authorizes no masks: its manifest fixes no "masks" bounds' };
@@ -553,7 +553,7 @@ export class JuniorWorld {
 
   async trainByProgram(from: string, datasetId: string, recipe: import('../../junior/train.ts').ProgramRecipe, reason: unknown,
     extra: { readonly capacity?: import('../../junior/method-program.ts').MethodProgram; readonly declared?: import('../../junior/mask.ts').MaskBounds; readonly recipe?: unknown;
-      readonly reserve?: { readonly gpu_hours: number } } = {}): Promise<{ version?: string; state: string; reason: string | null; job?: string }> {
+      readonly reserve?: { readonly gpu_hours: number } } = {}): Promise<{ version?: string; state: string; reason: string | null; job?: string; report?: unknown }> {
     const parent = await this.packageOf(from);
     if (typeof parent === 'string') return { state: 'refused', reason: parent };
     const T = await import('../../junior/train.ts');
@@ -603,7 +603,10 @@ export class JuniorWorld {
           if (job.format === 'mask@1') {
             const a = await M.importMask(this.blobs, parent, job, this.manifest.masks, extra.declared);
             if ('problems' in a) return { spent: spent(0), products: { ...job, products: undefined }, failed: 'its product: ' + a.problems.join('; ') };
-            return { spent: spent(1), products: { job: job.job, adapter: a.adapter, format: 'mask@1' } };
+            /* What its training measured on its own data (report.json), told with its answer: never a verdict of the world. */
+            let report: unknown;
+            try { report = job.products?.['report.json'] ? JSON.parse(job.products['report.json'].toString('utf8')) : undefined; } catch { report = undefined; }
+            return { spent: spent(1), products: { job: job.job, adapter: a.adapter, format: 'mask@1', ...(report !== undefined ? { report } : {}) } };
           }
           /* A LoRA adapter: checked from its config and its tensors' header, the adapter of a child of the start. */
           if (job.format === 'lora-adapter') {
@@ -619,18 +622,18 @@ export class JuniorWorld {
           return { spent: { edits: 1 }, products: { job: job.job, edit: made.id, adapter: v.adapter, start: v.set.start, genome: v.set.genome, totals: v.set.totals } };
         } });
       const j = await done;
-      const out = j.products as { job?: string; state?: string; reason?: string | null; adapter?: string; start?: string; genome?: string[]; totals?: unknown; format?: string } | null;
+      const out = j.products as { job?: string; state?: string; reason?: string | null; adapter?: string; start?: string; genome?: string[]; totals?: unknown; format?: string; report?: unknown } | null;
       if (j.state !== 'completed' || !out?.adapter) return { state: out?.state === 'unavailable' ? 'unavailable' : out?.state === 'refused' ? 'refused' : 'failed', reason: j.reason ?? out?.reason ?? j.state, ...(out?.job ? { job: out.job } : {}) };
       const realizations = [...new Set(captures.map((c) => realizationOfCapture(c)))].sort();
       if (out.format === 'lora-adapter' || out.format === 'mask@1') {
         /* Its adapter (a LoRA or a mask), as a training's is kept - learned from data, as the host says, with what it learned
            from; a recipe of the host's (deletion@1) recorded as it was asked. */
         const asked = extra.recipe ?? { method: 'program', program: M.programId(recipe.program) };
-        const record = { adapter: out.adapter, dataset: datasetId, recipe: asked, parent: executionHash(parent), job: out.job, learned: 'trained', program: M.programId(recipe.program), realizations, captures, ...contributedOf(reason) };
+        const record = { adapter: out.adapter, dataset: datasetId, recipe: asked, parent: executionHash(parent), job: out.job, learned: 'trained', program: M.programId(recipe.program), realizations, captures, ...contributedOf(reason), ...(out.report !== undefined ? { report: out.report } : {}) };
         const made = this.store.apply(from, { files: { [ADAPTER]: JSON.stringify(record, null, 2) + '\n' } }, reason);
         if (typeof made === 'string') return { state: 'failed', reason: made };
         appendRecord(path.join(this.dir, 'trainings.jsonl'), { from, dataset: datasetId, recipe: asked, record, version: made.hash }, { sync: true });
-        return { version: made.hash, state: 'finished', reason: null, job: out.job };
+        return { version: made.hash, state: 'finished', reason: null, job: out.job, ...(out.report !== undefined ? { report: out.report } : {}) };
       }
       /* Learned from data, as the host says: a training whatever its format (§8.2); with what it learned from. */
       const record = { adapter: out.adapter, start: out.start, genome: out.genome, totals: out.totals, learned: 'trained', dataset: datasetId, program: M.programId(recipe.program), job: out.job, realizations, captures, ...contributedOf(reason) };
@@ -1409,8 +1412,8 @@ const programAct = (profiles: readonly string[]): string => 'Or, as the recipe o
 
 /** deletion@1 (SPEC-EDICION-PESOS §15.3, WE7): told only where the condition authorizes masks, a trainer is configured and
     the operator enabled profiles to run it under. */
-const deletionAct = (profiles: readonly string[], masks: { per_module: { max_fraction: number }; total: { max_fraction: number } }): string => 'Or, as the recipe of a train, DELETING WEIGHTS: {"format": "junior-recipe@1", "method": "deletion@1", "signal": "sft", "profile": "' + profiles.join('" | "') + '", "layers": [<Qwen layers, past the circuit\'s>], "bounds": {"per_module": {"max_fraction": <at most ' + masks.per_module.max_fraction + '>}, "total": {"max_fraction": <at most ' + masks.total.max_fraction + '>}}, "init_fraction": <a fraction within its bound per module>, "epochs", "batch", "max_length", "learning_rate", "beta": {"start", "end"}, "seed", "mask": "answer", "admits": ["verified"], "max_gpu_hours"}   '
-  + 'a child junior whose gate_proj weights in those layers the training learns to DELETE (a mask): one logit per weight, starting from Wanda (|weight| times the norm of its input) on the dataset itself, init_fraction of each module below zero; the mask sigmoid(beta * logit) with beta rising from start to end; the loss on the answer only; at the end every weight whose logit is below zero is deleted. No sparsity target: a mask past its bounds is no version. Its capacity is measured first; it costs its GPU hours; the circuit is never touched. A version with a mask receives no edits nor another training. ';
+const deletionAct = (profiles: readonly string[], masks: { per_module: { max_fraction: number }; total: { max_fraction: number } }): string => 'Or, as the recipe of a train, DELETING WEIGHTS: {"format": "junior-recipe@1", "method": "deletion@1", "signal": "sft", "profile": "' + profiles.join('" | "') + '", "layers": [<Qwen layers, past the circuit\'s>], "bounds": {"per_module": {"max_fraction": <at most ' + masks.per_module.max_fraction + '>}, "total": {"max_fraction": <at most ' + masks.total.max_fraction + '>}}, "init_fraction": <a fraction within its bound per module>, "epochs", "batch", "max_length", "learning_rate", "beta": {"start", "end"}, "seed", "mask": "answer", "admits": ["verified"], "max_gpu_hours", "forward": <optional: "soft" (default) | "hard">, "holdout": <optional: the share of rows kept apart, default 0.1>}   '
+  + 'a child junior whose gate_proj weights in those layers the training learns to DELETE (a mask): one logit per weight, deleted where it is below zero. It starts from Wanda (|weight| times the norm of its input) on the dataset itself, compared within each output neuron: init_fraction of each one\'s weights below zero. With "forward": "soft" each weight is multiplied by sigmoid(beta * logit), beta rising from start to end so the mask hardens as it trains; with "hard" the forward pass uses the mask as it will be served (0 or 1) and the gradient passes through that sigmoid. The loss is on the answer only, and it stays within its bounds at every step (where more would be deleted, the deletions nearest zero are taken back). What is measured is always the mask as served: at each epoch, its loss on the rows kept apart, and the mask kept is the one with the lowest; its answer says each measure, the soft mask\'s beside it when it trains soft (their gap), and the loss with nothing deleted (`report`). No sparsity target. Its capacity is measured first; it costs its GPU hours; the circuit is never touched. A version with a mask receives no edits nor another training. ';
 
 function juniorInterface(tolerance: number, weights = false, searches = true, profiles: readonly string[] = [], masks: { per_module: { max_fraction: number }; total: { max_fraction: number } } | null = null): WorldInterface {
   return {
@@ -1906,7 +1909,7 @@ export const juniorLab: Lab<JuniorSpec, JuniorPoint, JuniorEpisode, JuniorCase, 
         const { from: _f, dataset: _d, recipe: _r, ...reason } = a.train;
         const t = await spec.world.trainFrom(a.train.from, a.train.dataset, a.train.recipe, reason);
         if (t.version) latest.set(spec.world, t.version);
-        return { kind: 'records', what: 'training', summary: { state: t.state, ...(t.version ? { version: t.version } : {}), ...(t.reason ? { reason: t.reason } : {}), steps: t.steps ?? null, gpu_hours: t.gpu_hours ?? null, ...(t.job ? { job: t.job } : {}) }, rows: [] };
+        return { kind: 'records', what: 'training', summary: { state: t.state, ...(t.version ? { version: t.version } : {}), ...(t.reason ? { reason: t.reason } : {}), steps: t.steps ?? null, gpu_hours: t.gpu_hours ?? null, ...(t.job ? { job: t.job } : {}), ...(t.report !== undefined ? { report: t.report as Record<string, unknown> } : {}) }, rows: [] };
       }
       if ('dataset' in a) {
         const r = await spec.world.dataset(a.dataset.examples, a.dataset.admits);

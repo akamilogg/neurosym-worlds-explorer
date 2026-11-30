@@ -78,13 +78,21 @@ export interface DeletionRecipe {
   readonly profile: string;
   readonly layers: readonly number[];
   readonly bounds: import('./mask.ts').MaskBounds;
-  /** The fraction of each module's weights whose logit starts below zero (Wanda's lowest): within its bound per module. */
+  /** The fraction of each output row's weights whose logit starts below zero (Wanda's lowest of the row): within its bound
+      per module. */
   readonly init_fraction: number;
+  /** The forward pass it trains with: "soft" (the default, the published method: each weight times sigmoid(beta * logit),
+      hardening as beta rises) or "hard" (the mask as served, 0 or 1, its gradient through that sigmoid). What is measured
+      and kept is the hard mask either way. */
+  readonly forward?: 'soft' | 'hard';
+  /** The share of the dataset's rows kept apart, never trained on: the mask kept is the one whose loss on them is lowest
+      (default 0.1; 0, none - the last mask). */
+  readonly holdout?: number;
   readonly epochs: number;
   readonly batch: number;
   readonly max_length: number;
   readonly learning_rate: number;
-  /** The mask's slope, rising linearly over the steps. */
+  /** The slope of the mask's sigmoid, rising linearly over the steps. */
   readonly beta: { readonly start: number; readonly end: number };
   readonly seed: number;
   readonly mask: 'answer';
@@ -98,8 +106,10 @@ export const isDeletionRecipe = (r: unknown): r is DeletionRecipe => !!r && (r a
 export function deletionRecipeProblems(raw: unknown, pkg: JuniorPackage, authorized?: import('./mask.ts').MaskBounds | null): string[] {
   const r = raw as DeletionRecipe;
   const e: string[] = [];
-  const known = ['format', 'method', 'signal', 'profile', 'layers', 'bounds', 'init_fraction', 'epochs', 'batch', 'max_length', 'learning_rate', 'beta', 'seed', 'mask', 'admits', 'max_gpu_hours'];
+  const known = ['format', 'method', 'signal', 'profile', 'layers', 'bounds', 'init_fraction', 'epochs', 'batch', 'max_length', 'learning_rate', 'beta', 'seed', 'mask', 'admits', 'max_gpu_hours', 'holdout', 'forward'];
   for (const k of Object.keys(r ?? {})) if (!known.includes(k)) e.push('"' + k + '": unknown');
+  if (r?.holdout !== undefined && !(typeof r.holdout === 'number' && r.holdout >= 0 && r.holdout <= 0.5)) e.push('"holdout": the share of rows kept apart, from 0 to 0.5');
+  if (r?.forward !== undefined && r.forward !== 'soft' && r.forward !== 'hard') e.push('"forward": "soft" (the mask hardening as it trains) or "hard" (the mask as served, its gradient passing through)');
   if (r?.signal !== 'sft') e.push('"signal": "sft" (GRPO with probe rewards is another stage, not built yet)');
   if (typeof r?.profile !== 'string' || !r.profile) e.push('"profile": the training profile it runs under');
   const chip = Number((pkg.execution.circuit as Record<string, unknown>).chip_layers);
@@ -124,10 +134,12 @@ export function deletionRecipeProblems(raw: unknown, pkg: JuniorPackage, authori
 
 /** The program a deletion@1 recipe runs, for its phase: the host's code, its parameters the recipe's - by content, so the
     same recipe is the same job. */
+/** The share of rows a deletion@1 keeps apart when its recipe does not say. */
+export const DELETION_HOLDOUT = 0.1;
 export const DELETION_PY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'programs', 'deletion_sft.py');
 export function deletionProgram(r: DeletionRecipe, phase: 'capacity' | 'train', backend: 'fake' | 'qwenputer'): import('./method-program.ts').MethodProgram {
   return { format: 'method-program@1', entrypoint: 'main.py', files: { 'main.py': fs.readFileSync(DELETION_PY, 'utf8') }, profile: r.profile, inputs: ['dataset.jsonl'],
-    parameters: { phase, backend, layers: r.layers, bounds: r.bounds, init_fraction: r.init_fraction, epochs: r.epochs, batch: r.batch, max_length: r.max_length, learning_rate: r.learning_rate, beta: r.beta },
+    parameters: { phase, backend, layers: r.layers, bounds: r.bounds, init_fraction: r.init_fraction, epochs: r.epochs, batch: r.batch, max_length: r.max_length, learning_rate: r.learning_rate, beta: r.beta, forward: r.forward ?? 'soft', holdout: r.holdout ?? DELETION_HOLDOUT },
     seed: r.seed, output_format: phase === 'capacity' ? 'capacity@1' : 'mask@1' };
 }
 

@@ -801,11 +801,26 @@ sigue es lo que ese programa y su importador deben cumplir:
 
 - **Qué entrena.** Un logit por peso de `gate_proj` en las capas de Qwen a partir de `chip_layers`; el circuito nunca
   (la misma regla que `recipeProblems` aplica hoy a LoRA). Los logits arrancan de Wanda, calculada con la captura de
-  §15.5 sobre los propios datos de entrenamiento. La pendiente de la máscara sube de forma lineal; al final se umbraliza
-  en cero.
+  §15.5 sobre los propios datos de entrenamiento y comparada **dentro de cada neurona de salida** (cada fila del peso),
+  como hace Wanda. Un peso se borra donde su logit queda por debajo de cero.
+- **Con qué pasada entrena** (`forward`, revisión del 16/11/2026):
+  - `"soft"`, por defecto: el método publicado. Cada peso se multiplica por `sigmoid(β·s)` y `β` sube de forma lineal,
+    de modo que la máscara se endurece mientras entrena.
+  - `"hard"`: la pasada usa la máscara tal como se servirá (0 o 1) y el gradiente pasa por esa sigmoide (un estimador
+    *straight-through*).
+  - Una máscara suave entrena un modelo y sirve otro salvo que `β` acabe alto: un peso conservado que se entrenó
+    multiplicado por 0,6 se sirve multiplicado por 1. Por eso, se elija la que se elija, **lo que se mide es la máscara
+    dura**.
+- **Con qué elige la máscara.** Una parte de las filas (`holdout`, por defecto 0,1, escogidas por la semilla y su id) no
+  se entrena nunca. Al empezar y al final de cada época se mide en ellas la pérdida de la máscara dura (y, entrenando en
+  suave, la de la suave: su brecha), y se queda la de menor pérdida. Sin filas apartadas, la última. El informe
+  (`report.json`) da cada medida, la época elegida y la pérdida sin borrar nada; llega al investigador con la respuesta
+  de su entrenamiento. Es una medida de sus propios datos, nunca un veredicto del mundo.
 - **Cuánto puede borrar.** Sin objetivo de dispersión, pero con una cota: la receta declara la fracción máxima de pesos
-  borrados por módulo y en total, nunca más laxa que la del manifiesto de la condición. Una máscara que la supera no es
-  una versión.
+  borrados por módulo y en total, nunca más laxa que la del manifiesto de la condición. El entrenamiento **se mantiene
+  dentro de ella**: tras cada paso proyecta los logits a la cota, tal como la cuenta el host (por módulo, y en total
+  sobre los módulos que borran), devolviendo los borrados más cercanos a cero. El host la comprueba igualmente al
+  importar: una máscara que la supera no es una versión.
 - **Con qué señal**, en dos etapas:
   - **SFT** sobre un dataset verificado de MA4, igual que LoRA: la primera, porque no necesita nada nuevo fuera del
     entrenador.
@@ -944,19 +959,26 @@ campo `masks` del manifiesto; una cota declarada sólo puede ser más estricta.
   al investigador: el prompt del mundo no cambia.
 - **La receta `deletion@1`:** `signal: "sft"`, el perfil de entrenamiento, las capas (nunca las del circuito), su cota
   (nunca más laxa que `masks`), `init_fraction` dentro de ella, épocas, lote, longitud, tasa, `beta` {start, end},
-  semilla, `mask: "answer"`, `admits` y `max_gpu_hours`.
+  semilla, `mask: "answer"`, `admits` y `max_gpu_hours`; opcionales, `forward` (`"soft"` o `"hard"`) y `holdout`.
 - **Cómo se ejecuta:** el host la convierte en dos `method-program@1` con su propio código
   (`lib/src/junior/programs/deletion_sft.py`). La fase `capacity` (formato `capacity@1`) se ejecuta primera, y una receta
   que no cabe se rechaza. La fase `train` emite `mask@1`, que se importa con la cota de la receta, `learned: "trained"` y
   las realizaciones. Se paga en horas de GPU y se registra la receta tal como se pidió. Pedida otra vez, es el mismo
   trabajo.
-- **El programa:** un logit por peso de `gate_proj`, que arranca de Wanda sobre los propios datos con `init_fraction`
-  por debajo de cero. La máscara es `sigmoid(β·s)`, con `β` lineal, y al final se umbraliza en cero. Guarda su estado en
-  `checkpoint/`.
+- **El programa** (revisado el 16/11/2026, §15.3):
+  - un logit por peso de `gate_proj`, que arranca de Wanda sobre los propios datos, por fila de salida, con
+    `init_fraction` de cada fila por debajo de cero;
+  - la pasada suave publicada o la dura con gradiente a través (`forward`);
+  - la proyección a la cota tras cada paso;
+  - las filas apartadas con las que elige la máscara, y su informe;
+  - las filas se ordenan por la semilla y su id, así que el mismo trabajo da la misma máscara venga el fichero en el
+    orden que venga;
+  - guarda su estado en `checkpoint/` al final de cada época, no en cada paso.
 - **Imitación:** en Python puro y determinista: la pérdida es cuánto cambia la salida del módulo al borrar. Con
-  aprendizaje nulo, la máscara es exactamente el cuartil más bajo de Wanda.
+  aprendizaje nulo, la máscara es exactamente la fracción más baja de Wanda en cada fila.
 - **Real:** torch con transformers, la pérdida SFT sobre la respuesta y su capacidad medida con un paso. **Sin ejecutar
-  en la máquina real.**
+  en la máquina real.** Una prueba de paridad, que se salta donde no hay torch, comprueba en la máquina de
+  entrenamiento que la proyección en tensores es la de Python puro y que cada pasada y su gradiente son los esperados.
 - **Anuncio:** se dice al investigador sólo donde la condición autoriza máscaras, hay entrenador y perfiles.
 - **Pruebas:** `lib/test/deletion.test.ts` (aceptación 9 y la receta de punta a punta), con un backend que ejecuta Python
   sin aislar, como en IE5. Con el backend aislado, sólo en Linux.
