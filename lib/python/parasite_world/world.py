@@ -58,7 +58,7 @@ class Physics:
     climate_rate: float = 0.01
     # "offspring": below the minimum, mutated children of survivors chosen uniformly (random newcomers only if none
     # survive); "fitness": the same, parents chosen in proportion to their energy (§17.8); "random": newcomers with
-    # random species and code, as before §17.3.
+    # random species and code, as before §17.3; "none": no repopulation (a world may die out: SPEC-MUNDO-COLONIAS).
     repopulation: str = "offspring"
     # The shared state of §17.5: slots in use (at most SLOTS) and how much of it a token keeps from the last.
     shared_slots: int = 8
@@ -103,6 +103,9 @@ ARMS = {
     "c4": dict(shadow=False, noise=False, social=False, lamarck=True, learn=True),
     "c5": dict(shadow=False, noise=False, social=True, lamarck=False, learn=True),
     "c6": dict(shadow=False, noise=False, social=True, lamarck=True, learn=False),
+    # selection without signals: the colony world's control where each one responds only to the food
+    # (SPEC-MUNDO-COLONIAS §16.3)
+    "c7": dict(shadow=False, noise=False, social=False, lamarck=True, learn=False),
 }
 
 # How a world decides within a tick (§17.5). delayed: before the host's forward, on last tick's climate, with
@@ -165,8 +168,8 @@ class World:
             raise ValueError(f"modes: one of {MODES} per world")
         if "shared_shuffled" in modes and B < 2:
             raise ValueError("shared_shuffled reads another world's state: at least two worlds")
-        if physics.repopulation not in ("offspring", "fitness", "random"):
-            raise ValueError("repopulation is offspring, fitness or random")
+        if physics.repopulation not in ("offspring", "fitness", "random", "none"):
+            raise ValueError("repopulation is offspring, fitness, random or none")
         if not 1 <= physics.shared_slots <= SLOTS or any(not 0 <= p.shared_decay < 1 for p in phs):
             raise ValueError(f"shared_slots in 1..{SLOTS}, shared_decay in [0, 1)")
         if any(not 0 <= p.channel_credit <= 1 for p in phs):
@@ -190,6 +193,9 @@ class World:
         if fused is None:
             fused = device.type == "cuda" and _triton_available()
         self.fused = fused
+        # the population's kernels (pairs by the node's table, newborns): with the fused tick, or on their own in a
+        # world whose tick is otherwise PyTorch (SPEC-MUNDO-COLONIAS)
+        self.kernels = fused
         # the keyed draws on CUDA come from Philox (a Triton launch), whether or not the world's tick is fused, so a
         # reference world and a fused one on the same device are born and draw alike; elsewhere from a hash
         self.philox = device.type == "cuda" and _triton_available()
@@ -432,7 +438,7 @@ class World:
         src = src[:M]
         new = src >= 0
         p = src.clamp_min(0)
-        if isinstance(code, dict) and self.fused:
+        if isinstance(code, dict) and self.kernels:
             # every field of the newborns, and only theirs, in one launch (§17.13)
             from . import fused
             fused.newborn(self, src, new.long().cumsum(0) - 1, code, node, energy, species, eta, explore, parent,
@@ -504,10 +510,10 @@ class World:
         parent = (torch.arange(B, device=self.dev)[:, None] * N + pick.clamp_max(N - 1)).view(-1)
         slot = self._free_slots(req)
         has = req & (slot >= 0)
-        node1 = torch.where(fresh, (self._u(S_REP_NODE, key) * G).long().clamp_max(G - 1), self.node[parent])
+        node1 = torch.where(fresh, self._random_node(self._u(S_REP_NODE, key)), self.node[parent])
         ok1 = self._admit(has, wid * G + node1)
         # a child whose parent's node is full tries a random one; a newcomer has one try
-        node2 = torch.where(ok1 | fresh, node1, (self._u(S_REP_NODE2, key) * G).long().clamp_max(G - 1))
+        node2 = torch.where(ok1 | fresh, node1, self._random_node(self._u(S_REP_NODE2, key)))
         ok = self._admit(has & (ok1 | ~fresh), wid * G + node2)
         pool = self.species_pool
         sp_new = pool[(self._u(S_REP_SP, key) * len(pool)).long().clamp_max(len(pool) - 1)]
@@ -527,6 +533,10 @@ class World:
         """Initial population (§5.11): count (B,) newcomers per world, random species from the pool, random code."""
         self._recount()
         self._spawn(torch.as_tensor(count, device=self.dev).long(), True)
+
+    def _random_node(self, u):
+        """A node drawn uniformly by u in [0, 1): anywhere in the substrate (a world with a habitat narrows it)."""
+        return (u * self.G).long().clamp_max(self.G - 1)
 
     def repopulate(self, count):
         """Below the minimum (§5.11, §17.3): count (B,) per world, children of survivors (or, with repopulation
@@ -921,13 +931,36 @@ class World:
         self.energy -= mc
         self._add("costs", mc)
         self._count("moves", moved)
+        self._reproduce(live)
+
+        # age, deaths (§5.9), repopulation (§5.11)
+        node = self.node
+        self.age += live.long()
+        dead = live & ((self.energy <= 0) | (self.age >= self.q("age_max")))
+        self._add("lost", self.energy * dead)
+        self.alive &= ~dead
+        self.occ.index_add_(0, wid * G + node, -dead.int())
+        self._count("deaths", dead)
+        if self.ph.repopulation != "none":
+            alive = torch.zeros(B, device=self.dev, dtype=torch.long).index_add_(0, wid, self.alive.long())
+            short = torch.where(run, (self.pw["minimum"].long() - alive).clamp_min(0), torch.zeros_like(alive))
+            self._spawn(short, self.ph.repopulation == "random")
+        # a tick in which no world was answering changes nothing, not even the clock: the host may queue one after
+        # the last answer before it sees that it was the last (§17.12)
+        self.clock += run.any()
+
+    def _reproduce(self, live):
+        """Crossings, then births, of the living who want them and can afford them (§5.6, §5.7). Reads out[:, 4]
+        (reproduce) and out[:, 5] (cross)."""
+        G, wid, out = self.G, self.wid, self.out
         node = self.node
         key = self.rkey
 
         # crossings (§5.7) within a species at the same node: one child per pair, in a slot of its world, at the
         # node of the pair, a quarter of each parent's energy
         cand = live & (self.energy > self.q("cross_threshold")) & (torch.sigmoid(out[:, 5]) > .5)
-        if self.fused:
+        if self.kernels:
+            from . import fused
             first, partner = fused.pairs(self, cand)
         else:
             first, partner = self._pairs(cand, wid * (1 << 48) + node * (1 << 31) + (self.species & 0x7FFFFFFF))
@@ -964,20 +997,6 @@ class World:
         new = self._birth(ok, slot, node, gift, species, code, eta, explore, self.uid,
                           torch.where(fresh, torch.zeros_like(self.lineage), self.lineage))
         self._count("births", new)
-
-        # age, deaths (§5.9), repopulation (§5.11)
-        self.age += live.long()
-        dead = live & ((self.energy <= 0) | (self.age >= self.q("age_max")))
-        self._add("lost", self.energy * dead)
-        self.alive &= ~dead
-        self.occ.index_add_(0, wid * G + node, -dead.int())
-        self._count("deaths", dead)
-        alive = torch.zeros(B, device=self.dev, dtype=torch.long).index_add_(0, wid, self.alive.long())
-        short = torch.where(run, (self.pw["minimum"].long() - alive).clamp_min(0), torch.zeros_like(alive))
-        self._spawn(short, self.ph.repopulation == "random")
-        # a tick in which no world was answering changes nothing, not even the clock: the host may queue one after
-        # the last answer before it sees that it was the last (§17.12)
-        self.clock += run.any()
 
     # --- the verdict ---------------------------------------------------------------------------------
     def end_task(self, payoff):
