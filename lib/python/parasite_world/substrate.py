@@ -48,3 +48,20 @@ class Substrate:
         digest.update(self.nbr.cpu().numpy().tobytes())
         digest.update(self.w.cpu().numpy().tobytes())
         self.hash = digest.hexdigest()
+
+    FIELDS = ("layers", "H", "L", "k", "nodes", "nbr", "valid", "w", "layer_of", "depth", "hash")
+
+    def save(self, path):
+        """The graph alone, for worlds that live on it without the host (SPEC-MUNDO-COLONIAS §4.2)."""
+        torch.save({f: (getattr(self, f).cpu() if torch.is_tensor(getattr(self, f)) else getattr(self, f))
+                    for f in self.FIELDS}, path)
+
+    @classmethod
+    def load(cls, path, device):
+        """A substrate saved with save(), without loading the model it was extracted from."""
+        saved = torch.load(path, weights_only=False)
+        sub = cls.__new__(cls)
+        for f in cls.FIELDS:
+            v = saved[f]
+            setattr(sub, f, v.to(device) if torch.is_tensor(v) else v)
+        return sub
