@@ -1727,7 +1727,7 @@ class ColonyWorld(World):
             flegal = ((cand == fg[:, None]) & valid).any(1)
             give = torch.where(forced, torch.where((fg >= 0) & flegal, self.force_give, 0.), give) * live
             target = torch.where(forced & (fg >= 0) & flegal, fg, target)
-        way = (cand == target[:, None]).float().argmax(1)  # which of one's K + 1 ways the gift takes
+        way = ((cand == target[:, None]) & valid).float().argmax(1)  # which of one's K + 1 ways the gift takes
         if self.blocking:  # a cut (§7): the gift does not leave, and the donor keeps what it would have given
             give = torch.where(self.edge_block.view(-1)[gnode * (K + 1) + way], 0., give)
         amount = give * self.energy.clamp_min(0)

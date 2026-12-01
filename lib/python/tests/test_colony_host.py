@@ -164,6 +164,108 @@ class Conduction(unittest.TestCase):
         self.assertLess(float(k1.max()), k0 * .5, "without flow the conduit fades")
 
 
+class Fixes(unittest.TestCase):
+    """The tenth review's fixes (SPEC-COLONIA-HUESPED §29.3)."""
+
+    def test_midranks_give_ties_one_rank(self):
+        from colony_world.es import midranks
+        r = midranks(torch.zeros(32))
+        self.assertEqual(float((r[:16] - r[16:]).abs().max()), 0.)  # every candidate tied: no step at all
+        r = midranks(torch.tensor([0., 1., 0., 2.]))
+        torch.testing.assert_close(r, torch.tensor([-.5, 1 / 6, -.5, .5]) + torch.tensor([1 / 6, 0., 1 / 6, 0.]))
+        self.assertAlmostEqual(float(midranks(torch.arange(5.)).sum()), 0., places=6)
+
+    def test_the_centre_stays_in_the_codes_box(self):
+        from colony_world.es import project
+        base = torch.tensor([[.5, -1.], [0., .9]])
+        torch.testing.assert_close(project(torch.tensor([[1., -1.], [-3., .05]]), base),
+                                   torch.tensor([[.5, 0.], [-1., .05]]))
+        torch.testing.assert_close(project(torch.tensor([[3., -.5]]), base), torch.tensor([[2., -.5]]))
+
+    def test_a_paired_stream_keeps_its_scenes_whole(self):
+        from parasite_world.tasks import stream
+        t = stream("life", ["archivedp4", "archivedp8"], 8, start=2)
+        self.assertEqual(t[0]["scene"], t[2]["scene"])
+        with self.assertRaises(ValueError):
+            stream("life", ["archivedp4", "archivedp8"], 8, start=1)
+        with self.assertRaises(ValueError):
+            stream("life", ["archivedp4", "archivedp8"], 6)
+
+    def test_a_gift_to_ones_own_node_takes_ones_own_way(self):
+        from tests.test_colony_world import Network
+        w = Network().net()
+        with torch.inference_mode():
+            w.enable_conduction(tau=10.)
+            for _ in range(30):
+                w.advance()
+        K = w.g.nbr.shape[1]
+        c = w.conduct.view(w.B, w.G, K + 1)
+        self.assertGreater(float(c[..., K].sum()), 0., "some gifts stay home")
+        self.assertEqual(float(c[..., :K][:, ~w.g.valid].abs().sum()), 0., "nothing flows along a missing edge")
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class KernelLayers(unittest.TestCase):
+    def test_the_kernel_ignores_edges_outside_its_layers(self):
+        from colony_world.surrogate_kernel import CompactSurrogate
+        from colony_world.tools.surrogate_bench import problem
+        dev = torch.device("cuda")
+        rows, mu, sd, head, L, Hh = problem(6, dev, seed=3)
+        e, ind = rows[0]["edges"], rows[0]["heads"]
+        out = tuple(torch.cat([x, torch.as_tensor(y, dtype=x.dtype)]) for x, y in
+                    zip(e, ([L - 1, L], [1, 2], [L, L + 1], [3, 4], [.5, .5])))  # into and beyond the last layer
+        g = torch.Generator(device=dev).manual_seed(2)
+        T = 11
+        task = (torch.randn(L, T, Hh, device=dev, generator=g) * .5, torch.randn(L, T, Hh, device=dev, generator=g))
+        codes = ind["code"][None].to(dev)
+        got = []
+        for edges_ in (e, out):
+            k = CompactSurrogate(edges_, ind, head, list(range(L)), Hh, mu.to(dev), sd.to(dev), .05, 100., 3., dev)
+            got.append(k.evaluate([k.cache(*task)], codes, cable_rows=1))
+        torch.testing.assert_close(got[0], got[1])
+
+
+class B1(unittest.TestCase):
+    """The pieces of B1 (SPEC-COLONIA-HUESPED §30.3)."""
+
+    def test_a_genomes_directions_are_unit_and_in_the_row_space(self):
+        from colony_world.tools.host_b1 import directions, row_space_bases
+        model = tiny()
+        B = row_space_bases(model, [0, 2], 5, seed=1, dev=torch.device("cpu"))
+        self.assertEqual(tuple(B.shape), (2, 64, 5))
+        d = directions(B, torch.randn(3, 2, 5))
+        torch.testing.assert_close(d.norm(dim=2), torch.ones(3, 2))
+        for i, li in enumerate([0, 2]):
+            Wd = model.model.layers[li].mlp.down_proj.weight.detach()  # (32, 64)
+            row = torch.linalg.qr(Wd.T)[0]
+            torch.testing.assert_close(row @ (row.T @ d[:, i].T), d[:, i].T, atol=1e-5, rtol=1e-4)
+
+    def test_the_writer_adds_its_share_of_the_bound_and_spares_row_zero(self):
+        from colony_world.tools.host_b1 import Writer
+        model = tiny()
+        seen = []
+        h = model.model.layers[1].mlp.down_proj.register_forward_pre_hook(lambda m, i: seen.append(i[0].clone()))
+        ids = torch.randint(2, 48, (1, 7)).repeat(3, 1)
+        with torch.no_grad():
+            model(input_ids=ids)
+        h.remove()
+        w = Writer(model, [1], beta=.5)  # pre-hooks run in the order they were registered: the writer first
+        h = model.model.layers[1].mlp.down_proj.register_forward_pre_hook(lambda m, i: seen.append(i[0].clone()))
+        D = torch.nn.functional.normalize(torch.randn(3, 1, 64), dim=2)
+        w.arm(D, torch.tensor([0., 1., 2.]), start=4)
+        with torch.no_grad():
+            model(input_ids=ids)
+        w.disarm()
+        w.close()
+        h.remove()
+        before = seen[0]
+        torch.testing.assert_close(seen[1][0], before[0])
+        torch.testing.assert_close(seen[1][:, :4], before[:, :4])
+        for r, f in ((1, 1.), (2, 2.)):
+            want = before[r, 4:] + f * .5 * before[r, 4:].norm(dim=1, keepdim=True) * D[r, 0]
+            torch.testing.assert_close(seen[1][r, 4:], want)
+
+
 if __name__ == "__main__":
     unittest.main()
 

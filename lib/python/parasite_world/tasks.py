@@ -94,7 +94,11 @@ def make(partition, family, index):
 
 
 def stream(partition, families, count, start=0):
-    """Round robin over families, in a fixed order: task i of the stream is a pure function of i."""
+    """Round robin over families, in a fixed order: task i of the stream is a pure function of i. With a paired family
+    the stream keeps every scene whole (its two questions): an even start and an even count per family."""
+    if any(f in PAIRED for f in families) and (start % 2 or count % (2 * len(families))):
+        raise ValueError(f"a paired family's stream needs an even start and an even count per family "
+                         f"(start {start}, count {count}, {len(families)} families)")
     return [make(partition, families[i % len(families)], start + i // len(families)) for i in range(count)]
 
 

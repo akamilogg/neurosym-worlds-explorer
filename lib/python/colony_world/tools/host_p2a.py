@@ -35,6 +35,7 @@ os.environ.setdefault("CC", os.path.join(root, "runs", ".triton", "triton", "run
 os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "runs", ".triton-cache"))
 from colony_world.host_link import Conduits, conduit_edges  # noqa: E402
 from colony_world.run import Ticker  # noqa: E402
+from colony_world.es import midranks, project  # noqa: E402
 from colony_world.surrogate_kernel import CompactSurrogate  # noqa: E402
 from colony_world.tools.host_p0b import FAMILIES, colony, keep_only  # noqa: E402
 from colony_world.tools.host_probe import order  # noqa: E402
@@ -195,12 +196,12 @@ def main():
             batch = torch.randperm(len(caches), generator=torch.Generator().manual_seed(gstep))[:a.batch].tolist()
             f = evaluate(cand, batch)
             fp, fm, fc, fcable = f[:a.pairs], f[a.pairs:2 * a.pairs], f[2 * a.pairs], f[-1]
-            ranks = torch.cat([fp, fm]).argsort().argsort().float()
-            ranks = ranks / (len(ranks) - 1) - .5
+            ranks = midranks(torch.cat([fp, fm]))  # ties share their rank (§29.3)
             grad = ((ranks[:a.pairs] - ranks[a.pairs:])[:, None, None] * eps).sum(0) / (2 * a.pairs * sigma)
             m1 = .9 * m1 + .1 * grad
             m2 = .999 * m2 + .001 * grad * grad
             theta = theta + a.lr * (m1 / (1 - .9 ** (gstep + 1))) / ((m2 / (1 - .999 ** (gstep + 1))).sqrt() + 1e-8)
+            theta = project(theta, base)  # within the codes' box (§29.3)
             history.append(dict(generation=gstep, centre=float(fc), cable=float(fcable), best=float(f[:-1].max())))
             if gstep % 10 == 9 or gstep == a.generations - 1:
                 full_eval = evaluate([theta] * (R - 1), list(range(len(caches))))

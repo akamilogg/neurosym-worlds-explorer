@@ -1,6 +1,6 @@
 # SPEC · La colonia y su huésped: conexiones que la colonia aporta a Qwen
 
-Estado (30/11/2026): **validada por el usuario; P0 implementado y en ejecución (§12).**
+Estado (01/12/2026): **validada por el usuario; P0, P0b, P2a y C1 a primer orden hechos (§12–§28.6); hoja de ruta vigente en §29.6.**
 - Nace de una revisión externa, conciliada en §9.
 - Reescrita con la indicación del usuario sobre qué simbiosis espera (§1).
 - Una segunda revisión, conciliada en §11, elige el mismo acoplamiento y precisa P0.
@@ -1379,3 +1379,691 @@ emplazamiento, buscar mejores cabezas ahí no tiene objeto. No se toca código h
 7. ¿Los tres niveles R0/R1/R2 del oráculo, o sólo R1 y R2?
 8. ¿La sonda de C2, lineal y con la escritura del oráculo como objetivo, o un objetivo más simple, como el signo del
    empuje útil por pregunta?
+
+### 28.6 C1 a primer orden: resultado (01/12/2026)
+
+`runs/colony-host-c1` (`tools/host_c1.py`): 400 preguntas de desarrollo (`life`, archivedp4/p8), con β 0,05, κ 101 y
+S 3. La ruta tiene 15 orígenes y 27 destinos (por capa 0, 8, 1, 8, 3, 2, 2, 2, 1, 0, 0). Qwen solo falla 174 preguntas;
+la mediana del |margen| es 1,78.
+
+| nivel (primer orden) | falladas alcanzables | acertadas estropeables | mediana del alcance | margen por recuperar / alcance (falladas, mediana) |
+|---|---|---|---|---|
+| R0: cualquier vector (EP0) | 174/174 | 226/226 | 437 | 0,00 |
+| R1: los 27 destinos, valor libre | 172/174 | 222/226 | 6,15 | 0,25 |
+| R1 con destinos al azar (mediana de 5) | 172/174 | 223/226 | 6,23 | 0,25 |
+| R1 con la norma que escribe el cable | 125/174 | 145/226 | 2,42 | 0,64 |
+| **R2: el cableado de la colonia** | **157/174** | 183/226 | 3,34 | 0,45 |
+| referencia: el cable (sustituto) | 2 rescatadas | 4 dañadas | \|desplazamiento\| 0,077 | |
+| referencia: cabezas con códigos propios | 3 | 3 | 0,102 | |
+| referencia: la ganadora de §26 | 7 | 3 | 0,134 | |
+
+El óptimo de R2 nunca queda por debajo del desplazamiento de una referencia (0 de 400): la optimización encuentra al
+menos lo que ya hacen el cable y las cabezas.
+
+**Lectura (a primer orden, sin confirmar en Qwen):**
+
+- **El cableado actual tiene palanca de sobra.** Con envíos y ganancias elegidos token a token conociendo la respuesta,
+  la ruta real alcanzaría 157 de las 174 falladas. Lo que hace la colonia mueve el margen unas 25–40 veces menos que
+  ese óptimo (0,08–0,13 frente a 3,3).
+- **El límite no es el cableado** (R2 ≈ R1 en alcance útil), **ni el emplazamiento** (destinos al azar ≈ los del
+  anillo), **ni la magnitud** (incluso con la norma que ya escribe el cable, la mejor dirección alcanzaría 125/174). Es
+  la **dirección**: saber qué empujar en cada token. Eso es justo lo que pregunta C2.
+- **Corregido en §29.3:** los alcances incluyen escrituras en los tokens de las tablas, hechas sabiendo ya la
+  pregunta, lo que ninguna colonia causal puede hacer. "El límite es la dirección" queda pendiente del desglose por
+  ventanas causales (§29.4).
+- **Cautela grande:** son alcances de 2–6 logits, muy por encima del régimen en que se validó el sustituto
+  (desplazamientos de 0,1–0,5). La linealización puede sobreestimar mucho. Hasta el paso exacto, esto es una cota
+  optimista, no un resultado.
+
+**Siguiente (§28.5, paso 2): C1 exacto.**
+1. Aplicar en Qwen, tal cual, la escritura óptima de R2 a primer orden (los envíos y ganancias del óptimo, en bucle
+   abierto) y contar los rescates por decodificación exacta. Es barato: un forward por pregunta.
+2. Refinar por gradiente en Qwen exacto (como `oracle.py`) con la misma restricción R2, y R1 como contraste.
+3. Control: ruido de la misma norma en los mismos destinos.
+
+Si los rescates exactos se acercan a los de primer orden, la física lo permite y C2 pasa a ser la pregunta.
+
+**`host_c1.py` en lote (01/12).** R2 se optimiza con un solo Adam para todas las preguntas, rellenadas a la misma
+longitud (el objetivo es separable, así que coordenada a coordenada es lo mismo que una a una). El cable se recorre en
+lote sobre la unión de orígenes y destinos, en coma flotante en lugar del punto fijo de `Conduits`.
+- **Tiempo:** de 1 179 s a 86 s. De esos 86 s, 40 son cargar el modelo y 44 las trazas de Qwen; el cable y R2 juntos
+  tardan unos 2 s.
+- **Mismo resultado** (`runs/colony-host-c1-fast` frente a `runs/colony-host-c1`):
+  - R0, R1, márgenes y referencias, idénticos;
+  - la norma del cable, a 2·10⁻⁷ en relativo;
+  - el óptimo de R2, a 10⁻³ en relativo (otra semilla de la optimización);
+  - todos los recuentos de la tabla, iguales.
+
+## 29. Décima revisión externa (auditoría completa), conciliada con la hoja de ruta (01/12/2026)
+
+Una revisión de toda la spec, el acoplamiento, el huésped y los lanzadores. Cada afirmación se ha comprobado contra el
+código y los datos antes de aceptarla. Las cifras de este apartado son nuestras.
+
+### 29.1 El hallazgo central: A y B escalan los logits sin leer nada
+
+**La tesis de la revisión.** Las cabezas buscadas se comportan como un inyector casi constante: send ≈ ±S y ganancia ≈ 2,
+fijados por el sesgo y por las entradas congeladas. Un vector así, escalado sólo por β‖h‖, acaba multiplicando los
+logits por (1 + α). Eso empuja +α|m₀| cuando Qwen acierta y −α|m₀| cuando falla: amplifica sin leer z, nunca cruza el
+cero, y B no gana a A porque para emitir un vector constante sobran 64 parámetros.
+
+**Lo comprobado:**
+
+| run | ganadora frente a | r(m₀, desplazamiento) | pendiente α | DE residual | contraste de escena: \|media\| (DE) |
+|---|---|---|---|---|---|
+| en pareja, A | huésped solo / cable | 0,68 / 0,60 | 0,073 / 0,059 | 0,23 | 0,0019 (0,020) |
+| en pareja, B | huésped solo / cable | 0,75 / 0,69 | 0,083 / 0,069 | 0,21 | 0,0002 (0,015) |
+| cruces, A (§26) | huésped solo / cable | 0,31 / 0,15 | 0,025 / 0,012 | 0,21–0,24 | 0,0002 (0,014) |
+
+- **La fenomenología se confirma.** Con las fitness media y equilibrada, la ganadora multiplica el margen por
+  ≈ 1,06–1,08. Lo que lee de la escena apenas cuenta: cambiar toda su entrada por la de otra escena mueve el margen
+  0,014–0,020 de DE, frente a 0,29–0,32 de DE del desplazamiento.
+- **Con la fitness por cruces casi desaparece el escalado** (α 0,012 frente al cable). Queda un desplazamiento que
+  depende de la pregunta (DE ≈ 0,23) pero no de lo leído. Encaja con §27.7: 72/110 hacia lo correcto cuando Qwen
+  acierta, 41/90 cuando falla.
+- **El mecanismo concreto no está medido.** Que los envíos se saturen, y que el vector constante alinee la escritura
+  con −E[h] para bajar la temperatura vía la RMSNorm, es plausible, pero no está comprobado. Además, las escrituras
+  están en la entrada de `down_proj` de capas tempranas, y el argumento radial vale en la norma final. Se comprueba
+  con dos diagnósticos baratos (§29.4):
+  1. la dispersión de send y de la ganancia de las ganadoras entre preguntas y tokens;
+  2. la escritura media de la ganadora, inyectada como vector constante en Qwen exacto: ¿reproduce el desplazamiento?
+
+### 29.2 Cuellos de botella físicos
+
+- **El "anillo" es, de hecho, una cadena descendente.** Medido en el estado de P0 (t₀ 6 000 + Δ 1 000, τ 200):
+  - 16 conductos suben (capa l → l+1, mismo token), con k total 0,018, casi todos ≤ 0,005;
+  - 19 bajan (l → l−1, token siguiente), con k total 0,093; la cadena 8 → 7 → 6 → 5 → 4 → 3 → 2 lleva k 0,012–0,019
+    por salto.
+
+  Sin atajos fuertes dentro del token ni bucles cerrados, la señal sólo baja, con un token de retardo por salto.
+  - §5 proponía τ = un periodo (2 000).
+  - §12 eligió 200 para que los conductos de la copia cortada se apagasen dentro de los Δ. Fue una decisión de
+    medida de P0, y aquí cuesta la mitad ascendente.
+- **Geometría.** La ruta toca 27 neuronas de las 53 504 de sus 11 capas. Encaja con R0/R1 ≈ 71 en C1, y con que los
+  destinos al azar den lo mismo que los del anillo (§28.6): esas neuronas no son especiales.
+- **Escala de la tarea.** Qwen se equivoca con confianza (mediana \|m₀\| 1,5–1,8) y la colonia mueve 0,08–0,14.
+  Confirmado (§26, §28.6).
+- **Actuador.** La ganancia no tiene signo, en (0, 2), y cada origen emite un único escalar a todas sus salidas.
+  Confirmado (`host_link.py`).
+- **La ventana causal es muy corta.** En `archivedp4/p8` la pregunta ocupa los últimos 16 tokens. La tabla pedida
+  (`current` o `archived`, un solo token cada una) aparece 9 tokens antes del final. Una cadena descendente de 5
+  saltos tiene un token de retardo por salto: le quedan unos pocos tokens para actuar con la información decisiva.
+
+### 29.3 Errores en el código: veredicto
+
+| # | afirmación | veredicto | gravedad |
+|---|---|---|---|
+| 1 | `argsort().argsort()` rompe los empates con sesgo en la ES | **Confirmado.** En CUDA el orden de los empates no es estable, pero sí sistemático: con los 32 candidatos empatados, la diferencia media de rangos +ε/−ε es **+0,516** (la revisión decía −0,516; el signo da igual, el sesgo existe). Con dos cubos de empate, las diferencias son ±0,10–0,23 sin señal. Afecta a las búsquedas con fitness por cruces (§25–§26): más ruido y deriva en la búsqueda. No afecta a los juicios exactos en las reservadas. | alta para la ES |
+| 2 | θ no se proyecta a la caja del `clamp(-1, 1)` | **Parcial.** \|θ\| máximo 1,04–1,81 en los cuatro runs, no ±3–5. Algunas coordenadas de algunos individuos quedan saturadas, no una deriva masiva. Proyectar es barato y correcto. | media |
+| 3 | C1 suma escrituras en todos los tokens, también antes de que exista la pregunta | **Confirmado, y cambia la lectura de §28.6.** Las tablas (~60–115 tokens) van antes de la clave y de la tabla pedida. El óptimo por pregunta escribe ahí sabiendo lo que se preguntará, y ninguna colonia causal puede. | **crítica para C1** |
+| 4 | `CompactSurrogate` no filtra las aristas fuera de `layers` | **Confirmado en el código.** Hoy es latente (capas 0–10 cubren el hábitat); fallaría al cambiar de capas. | latente |
+| 5 | emparejamiento frágil en `stream`; desalineación de donantes | **Latente.** Con `start` impar o un número impar de escenas por familia, una escena se queda huérfana; nuestros runs usaron valores pares. `current` y `archived` son un token cada uno (comprobado: los pares tienen la misma longitud, desplazamiento 0). El gemelo de instrucción tiene los mismos dos valores y el mismo `kc`. Sólo el donante de otra escena puede diferir en `kc` (12 % de preguntas con decena compartida): un token de desalineación en el contraste de escena. | menor |
+| 6 | log del enriquecido; evaluación repetida ×4; `way` sin máscara `valid` en `world.py`; cabecera de la spec | Log: confirmado, imprime el máximo de las dos preguntas. Evaluación ×4 de 33 copias: confirmado, sólo coste. `way`: plausible, por comprobar al arreglarlo; `conduits()` filtra `valid`, así que no toca resultados. Cabecera: confirmada. | menor |
+
+**Corrección a §28.6.** "El límite es la dirección" no se puede afirmar todavía. Los alcances de R1/R2 incluyen
+escrituras en los tokens de las tablas, hechas sabiendo ya la pregunta. Hasta desglosar por ventanas causales (§29.4),
+el 157/174 es una cota no causal. Lo que sí se mantiene es que el emplazamiento del anillo no es especial: destinos al
+azar dan lo mismo.
+
+### 29.4 Lo que se acepta, y cómo entra en la hoja de ruta
+
+1. **C1 ampliado, en un solo run, con la misma traza y sin forwards extra:**
+   - **Ventanas temporales:** R0, R1, R1 al azar y R2 sobre todos los tokens (cota no causal), desde la clave (`k{q}`
+     de la pregunta), desde la tabla pedida, y sólo el último token.
+   - **R2 con ganancia con signo** (−2, 2) frente a la actual (0, 2).
+   - **Perfil de ‖g_l‖ por capa en las 24 capas** de Qwen, con unas 20 preguntas: ¿vive la decisión en capas que la
+     colonia no alcanza (12–22)?
+   - **Saturación de las ganadoras:** la dispersión de send y de la ganancia, y la inyección constante de §29.1.
+   - **Estados de colonia alternativos** con conductos vivos en los dos sentidos (τ = 2 000 o una ventana con k
+     ascendente apreciable). C1 sobre esos estados dice si el anillo bidireccional abre la ventana causal: atajos
+     dentro del token y bucles l ↔ l+1.
+2. **C2 directo y diferenciable** (sustituye a la sonda de la escritura del oráculo; responde a la pregunta 8):
+   - Sobre el sustituto compacto, en PyTorch con gradiente: se optimizan por gradiente los códigos de las cabezas (A y
+     B, con ganancia sin signo y con signo) en trazas de desarrollo, y se miden rescates menos daños en escenas nuevas.
+     Los ganadores se confirman en Qwen exacto.
+   - Es **causal por construcción:** las cabezas leen z hasta t.
+   - Apunta al objetivo del huésped, no a una solución concreta del oráculo, que no es única y puede depender de la
+     parte no causal.
+   - Es un diagnóstico de existencia del operador, como EP0: los códigos encontrados por gradiente nunca siembran la
+     colonia ni entran en su selección ni en su energía.
+   - Lectura:
+     - si ni con gradiente exacto aparecen rescates que se generalicen, las lecturas de esas neuronas o la arquitectura
+       de la cabeza no bastan, y no tiene sentido afinar la ES ni construir §27;
+     - si aparecen, hay existencia en el espacio de genomas, y se sabe qué tiene que encontrar la evolución.
+   - Hace falta una versión diferenciable del sustituto con cabezas (la de Triton no lo es), a partir de `Wiring` de
+     `host_c1.py` y de `Generator.forward`. Hay que comprobar que es diferenciable respecto al código.
+3. **Fitness suave para buscar:** φ(m) = σ(m/τ) − σ(m_cable/τ), con τ ≈ 0,3–0,5, para la ES y para C2.
+   - No tiene empates.
+   - Su derivada cae como e^{−\|m₀\|/τ}: pesa unas 100 veces menos en preguntas seguras (\|m₀\| 1,5) que cerca del
+     umbral, así que no premia la amplificación.
+   - Es simétrica alrededor de 0.
+   - El juez sigue siendo exacto: rescates y daños, 1[m > 0].
+4. **La tarea de memoria (§28.3), redefinida:**
+   - 1–2 bits de estado al principio, no ocho pares clave-valor: un modo binario, o una clave con 2–4 valores posibles;
+   - distractores de longitud ajustable;
+   - demora calibrada para que Qwen acierte un 50–70 %, con mediana \|m₀\| ≈ 0,2–0,5;
+   - **requisito topológico:** si el distractor dura 30–80 tokens, una cadena descendente olvida en ~5. Hace falta un
+     bucle vivo l ↔ l+1 (punto 1, estados alternativos) para que la señal reverbere. Entonces el corte sólo durante
+     la demora es una prueba causal limpia.
+5. **Reciprocidad (§28.4): pago localizado.** Si el pago de Qwen se reparte por igual a toda la colonia, un conducto
+   útil sin comida en su extremo sigue con flujo neto ~0 y se apaga. La energía pagada tiene que entrar en el extremo
+   que escribió o leyó, de modo que cree un gradiente que sostenga el conducto útil. El control es el mismo pago,
+   entregado sin relación con la ayuda.
+6. **Arreglos de código** (§29.3): 1, 2 y 4 con tests; la comprobación de pares en 5; los menores de 6, el de `way`
+   comprobándolo antes; la cabecera.
+
+**Lo que se matiza de la revisión:**
+- el mecanismo exacto del escalado está por medir (§29.1);
+- la deriva de θ es mucho menor de lo que temía la revisión;
+- el sesgo de empates tiene el signo contrario, pero es igual de real;
+- C1 ya había corrido. Lo que corrige no es un resultado futuro sino la lectura de §28.6.
+
+### 29.5 Respuestas a las preguntas abiertas (propuesta, a validar)
+
+- **6 (orden):** sí, C1 → C2 → memoria antes de §27. Si C1 causal o C2 dicen que no, §27 optimizaría en vacío.
+- **7 (niveles de C1):** los tres, más R2 con signo, las ventanas causales y el perfil por capas.
+- **8 (C2):** directo sobre el objetivo del huésped, con cabezas diferenciables entrenadas con φ y una sonda lineal como
+  contraste; no la escritura del oráculo.
+- **1–5 (§27, cuando C1 y C2 den que sí):**
+  - se mantienen los umbrales de §27.2 y los cruces recuperados de §27.7;
+  - `--ungated` sólo marcando el JSON como exploratorio, nunca en runs de decisión;
+  - en la selección en vivo (k = 4, m = 4, cada 10 generaciones), el archivo en vivo actúa como elitismo y
+    conservación. Si el centro salta a otro candidato, se reinician los momentos de Adam.
+
+### 29.6 Hoja de ruta, en orden
+
+1. **Arreglos** (§29.3: 1, 2, 4, comprobaciones de 5 y 6) con sus tests. No necesita GPU, salvo los tests.
+2. **C1 ampliado** (§29.4.1) sobre el estado de P0 y sobre uno o dos estados bidireccionales. Unos minutos con
+   `host_c1.py` en lote.
+3. **C1 exacto en la ventana causal:** el óptimo causal de R2, aplicado en Qwen; después refinado por gradiente; con
+   control de ruido.
+4. **C2 directo** (§29.4.2), con la fitness suave.
+5. **Tarea de memoria** de 1–2 bits con un estado bidireccional, y el corte por ventana (§29.4.4).
+6. **Reciprocidad con pago localizado** (§29.4.5).
+7. **§27** (puerta y selección en vivo), sólo si 2–4 dicen que sí.
+
+### 29.7 Arreglos hechos y C1 ampliado: resultado (01/12/2026)
+
+**Arreglos de §29.3.**
+- `colony_world/es.py`:
+  - `midranks`: los empates comparten rango; con todos empatados, el paso es nulo;
+  - `project`: θ por individuo dentro de [−1, 1] sumado a la base; el desplazamiento común, en [−2, 2];
+  - los dos se usan en `host_p2a.py` y en `host_p2a_pairs.py`.
+- `CompactSurrogate` descarta, como `Conduits`, las aristas fuera de sus capas.
+- `stream` rechaza una familia en pareja con `start` impar o con un número impar de preguntas por familia.
+- En `world.py`, `way` se calcula con la máscara `valid`. El test nuevo falla con el código anterior: ningún regalo
+  propio llegaba a la columna K, todos caían en la primera ranura inválida. La otra coincidencia del patrón (en
+  `move`, con `drafting`) no tiene el error: allí sólo cuentan los movimientos a otro nodo.
+- El log del enriquecido y la evaluación del centro: una fila en vez de 33.
+- `Conduits.head_log`: registro opcional de lo que deciden las cabezas, sólo para diagnósticos.
+- Tests: 5 nuevos (`Fixes`, `KernelLayers`); 117 en verde en total.
+
+**C1 ampliado** (`runs/colony-host-c1x`, estado de P0; `runs/colony-host-c1x-tau2000`, τ = 2 000). Son 400 preguntas
+de desarrollo, de las que Qwen solo falla 174. La mediana de tokens que quedan desde la clave es 19, y desde la tabla
+pedida, 14 (incluida la plantilla del chat).
+
+Falladas alcanzables a primer orden por ventana (mediana del alcance entre paréntesis):
+
+| nivel | todos los tokens | desde la clave | desde la tabla pedida | último token |
+|---|---|---|---|---|
+| R0 | 174 (437) | 174 (133) | 174 (105) | 174 (19) |
+| R1, destinos de la ruta | 172 (6,2) | 96 (1,8) | 83 (1,4) | 13 (0,21) |
+| R1, destinos al azar | 172 (6,2) | 96 (1,8) | 83 (1,4) | 13 (0,22) |
+| R1 con la norma del cable | 125 (2,4) | 39 (0,77) | 34 (0,67) | 6 (0,08) |
+| **R2** (ganancia en [0, 2]) | 157 (3,3) | 51 (0,96) | **40 (0,79)** | 4 (0,03) |
+| R2, ganancia con signo | 159 (3,5) | 51 (1,0) | 41 (0,82) | 4 (0,03) |
+| R2 con τ = 2 000 | 164 (3,8) | 59 (1,1) | **45 (0,90)** | 7 (0,08) |
+| R2 con signo, τ = 2 000 | 164 (3,9) | 63 (1,1) | 47 (0,92) | 7 (0,08) |
+
+Referencias (sustituto, sobre todos los tokens): el cable rescata 2 y daña 4, con mediana \|desplazamiento\| 0,077;
+las ganadoras de §24 y §26 rescatan 4–7 y dañan 3, con 0,13–0,17.
+
+**El perfil de Qwen por capas.** Media de 20 preguntas, R0 por capa:
+- con todos los tokens: 51, 35, 36, 35, 39, 44, 46, 47, 51, 50, 49, 49, 44, 35, 31, 21, 12, 9, 7, 7, 5, 4, 2, 7;
+- desde la tabla pedida: 11, 8, 8, 8, 9, 10, 11, 11, 12, 13, 13, 13, 12, 10, 9, 8, 5, 4, 3, 3, 2, 2, 2, 7.
+
+Las capas 0–10 de la colonia reúnen el 67 % (todos los tokens) y el 59 % (desde la tabla) de ese alcance. La palanca no
+está sobre todo en las capas 12–22.
+
+**Las ganadoras** (50 preguntas):
+
+| cabezas | \|send\|/S > 0,95 | ganancia media (DE) | ganancia > 1,9 | su desplazamiento (sustituto) | su escritura media como vector constante (Qwen exacto) | r entre ambos |
+|---|---|---|---|---|---|---|
+| códigos propios | 0 % | 0,96 (0,26) | 0 % | −0,025 | −0,019 | 0,96 |
+| cruces A (§26) | 0 % | 1,00 (0,39) | 0 % | +0,019 | +0,024 | 0,97 |
+| en pareja A (§24) | 1 % | 0,91 (0,43) | 0 % | +0,055 | +0,043 | 0,96 |
+| en pareja B (§24) | 1 % | 0,99 (0,30) | 0 % | +0,068 | +0,048 | 0,97 |
+
+**Lectura.**
+
+1. **Causalmente, la ruta conserva palanca, pero mucha menos.**
+   - Con escrituras sólo desde la tabla pedida, R2 alcanzaría 40 de las 174 falladas (45 con τ = 2 000), con una
+     mediana de 0,8–0,9 logits. Es 6–10 veces lo que mueve hoy la colonia.
+   - Esos alcances están mucho más cerca del régimen validado del sustituto que los 3–6 logits de la ventana completa.
+   - El 157/174 de §28.6 era sobre todo no causal, como señaló la revisión.
+   - En el último token no queda casi nada (4–7). La palanca causal está en los ~14 tokens que siguen a la tabla
+     pedida.
+2. **El emplazamiento sigue sin ser especial:** destinos al azar dan lo mismo en todas las ventanas. **La ganancia con
+   signo apenas añade:** 1–2 preguntas.
+3. **El anillo bidireccional ayuda un poco, no mucho.** Con τ = 2 000, la conductancia queda repartida (subida 0,052,
+   bajada 0,048, frente a 0,018 y 0,093). En la ventana causal R2 pasa de 40 a 45, y en el último token, de 4 a 7. El
+   cable escribe menos (mediana 0,036).
+4. **El mecanismo de la revisión no se confirma, pero su fenomenología sí.**
+   - Las ganadoras **no** están saturadas: envíos al máximo en el 0–1 % de los casos, ganancia media ≈ 1, ninguna
+     cerca de 2.
+   - Sin embargo, **su escritura media, inyectada como vector constante en Qwen exacto, reproduce su efecto** pregunta
+     a pregunta: r 0,96–0,97, con medias parecidas. También con los códigos propios.
+   - Todo lo que la colonia ha hecho hasta ahora equivale a un vector fijo por capa. La variación de lo que envía no
+     cambia el efecto. No hay lectura útil, sólo un sesgo.
+
+**Siguiente (§29.6, paso 3): C1 exacto en la ventana causal.**
+- En Qwen exacto, aplicar el óptimo de R2 restringido a escribir desde la tabla pedida (bucle abierto) y contar los
+  rescates. Después, refinarlo por gradiente con la misma restricción, con control de ruido de la misma norma.
+- Se hace en el estado de P0 y con τ = 2 000.
+- Si los rescates exactos se acercan a los 40–45 de primer orden, la física lo permite de forma causal, y C2 (§29.4.2)
+  pasa a ser la pregunta: si las cabezas pueden dejar de ser un vector constante y leer lo que necesitan.
+
+## 30. Revisión de objetivos, alineada: qué tiene valor, qué lo sabotea y cuál es la pregunta (01/12/2026, pendiente de decisión del usuario)
+
+**Lo que se adopta como objetivo.** El valor de la línea está en un mecanismo de **especialización solo hacia delante
+(sin retropropagación), segura y con señal no diferenciable**, sobre un LLM congelado en inferencia masiva.
+
+- **Huésped congelado y escritura acotada (β‖h‖).** Un simbionte que falla o daña nunca toca los pesos base.
+- **Genoma ultracompacto,** de decenas a cientos de números:
+  - se evalúa por lotes en vivo, como filas extra que apenas añaden latencia (SPEC-ECOSISTEMA-PARASITOS);
+  - se criba en masa fuera de línea con el sustituto (`CompactSurrogate`, `host_c1.py` en lote).
+- **Economía contrafactual.** Sólo persisten los genomas con rescates netos verificados frente al huésped solo. Eso
+  permite nichos de especialistas sin olvido catastrófico.
+- **Ciclo criba fuera de línea → verificación en vivo,** con élite y muestra diversa (§27.7).
+- **La señal, la del mundo:** un verificador (el veredicto exacto, un test, un esquema), nunca una pérdida
+  diferenciable. Es donde la evolución tiene sentido frente al gradiente, y coincide con "aprendizaje sólo de fuentes
+  propias".
+
+**La lección que la revisión subraya, y que nuestros datos confirman.** La evolución encuentra el atajo más barato que
+permite la física:
+- un sesgo hacia `current` (§22);
+- un vector fijo por capa (§24–§26). §29.7 lo confirma: la escritura media de las ganadoras, como vector constante,
+  reproduce su efecto con r 0,96–0,97, y eso sin saturación. El mecanismo concreto (la RMSNorm) no está comprobado;
+  el atajo, sí.
+
+Si el sustrato hace la solución real mucho más cara que el atajo, más generaciones no la encuentran.
+
+**Dos objetivos que hasta ahora iban mezclados:**
+
+| | A · vida artificial en el grafo de Qwen | B · simbiontes evolutivos sobre un LLM congelado |
+|---|---|---|
+| pregunta | ¿puede una colonia que transporta energía por el grafo \|W·W\| ayudar a Qwen? | ¿puede una población de genomas compactos mejorar un LLM congelado con criba fuera de línea y selección en vivo? |
+| interfaz | las neuronas MLP donde la ecología puso la ruta (hoy 27, capas 1–8), ganancia sin signo, un token por salto hacia abajo | donde Qwen computa y decide: puentes de bajo rango en el flujo residual, entre capas elegidas por su efecto, con signo |
+| qué la limita | la interfaz la fija la comida, no el huésped | hay que elegir la interfaz y la tarea con medidas |
+
+**Lo que dicen ya nuestras medidas sobre la crítica a la interfaz** (§29.7):
+
+- **El agujero es estrecho.** En la ventana causal, escribir en cualquier dirección de esas capas (R0) alcanza una
+  mediana de 105, y en las 27 neuronas de la ruta (R1), 1,4: unas 70 veces menos. Destinos al azar dan lo mismo: las
+  neuronas del anillo no son especiales.
+- **"El piso equivocado" no se confirma del todo.** En el perfil de Qwen, las capas 0–10 reúnen el 59–67 % del alcance
+  y las 11–22, el 32–38 %, con el máximo en las capas 8–10. Las capas tempranas y medias tienen palanca. Lo estrecho
+  es tocar pocas neuronas, no el piso.
+- **Falta lo decisivo para B:** el alcance de una interfaz **fija** de bajo rango, es decir r direcciones elegidas
+  una vez para todas las preguntas, como haría un genoma, con coeficientes por token. Con libertad total por pregunta,
+  cualquier interfaz es R0 y no dice nada.
+
+**La propuesta: C1 de interfaces, que arbitra A frente a B con datos.** Es el mismo `host_c1.py`, a primer orden y en
+las ventanas causales, en minutos:
+
+1. **Subespacios fijos de rango r** (1, 4, 16) por capa, en la escritura de `down_proj` (equivale a escribir en el
+   flujo residual, porque W_down cubre sus 896 dimensiones).
+   - Las direcciones se aprenden en una mitad de las preguntas de desarrollo: las principales de g en la ventana
+     causal.
+   - Se miden en la otra mitad, con la misma cota β‖h‖: alcance = cota × ‖P_r g‖.
+2. **Las capas:** tempranas (0–10, las de la colonia), medias y tardías (12–22), y todas.
+3. **Las referencias:**
+   - las 27 neuronas de la ruta (R1 y R2);
+   - el mismo número de neuronas en capas medias y tardías;
+   - R0, el techo.
+
+**Qué decide:**
+- **Si una interfaz fija de bajo rango alcanza en la ventana causal muchas más falladas que la ruta** (las 40–45 de
+  R2), la interfaz es el cuello de botella. Entonces B (o una A cuyos conductos lean y escriban por esa interfaz) es el
+  camino.
+- **Si no alcanza más,** el límite está en la tarea o en la ventana, y conviene cambiar antes la tarea.
+
+En los dos casos C2 sigue haciendo falta: que algo compacto sepa qué coeficiente poner en cada token.
+
+**Una síntesis posible de A y B,** coherente con §1, que habla de "conexiones adicionales o atajos entre regiones de
+Qwen":
+- la colonia conserva su ecología: energía, conductos que se mantienen si salen a cuenta, y pago localizado (§29.4.5);
+- sus conductos dejan de ser neuronas sueltas y pasan a ser **puentes de bajo rango entre capas**;
+- un conducto sería literalmente un atajo nuevo en Qwen, y su conductancia, cuánto se usa.
+
+**La tarea, según la revisión:**
+- Qwen cerca del umbral (la memoria con demora de §29.4.4), o un dominio con un verificador automático (JSON con
+  esquema, extracción con reglas, SQL con ejecutor, código con tests);
+- no tablas en las que Qwen se equivoca o acierta con 1,5 logits de confianza.
+
+**Decisión pendiente del usuario:** A (exprimir la colonia en el grafo MLP con C1, C2 y la memoria), B (abrir la
+interfaz a puentes y genomas compactos), o la síntesis. El C1 de interfaces sirve a las tres.
+
+### 30.1 C1 de interfaces: resultado (01/12/2026)
+
+`runs/colony-host-c1-interfaces` (`tools/host_c1_interfaces.py`): primer orden sobre las 24 capas de Qwen. Las
+interfaces se aprenden en 100 escenas de desarrollo y se miden en las otras 100 (200 preguntas, de las que Qwen solo
+falla 89). La medida comparable entre interfaces es la **fracción de la cota (β‖h‖) que haría falta** para cruzar el
+umbral: mediana en las falladas, menor es mejor. Las fracciones pequeñas son además donde el primer orden es fiable;
+a cota completa todas las interfaces dan alcances de decenas de logits, sin sentido.
+
+Ventana causal (desde la tabla pedida). Celdas: fracción de la cota necesaria (falladas alcanzables con 1/10 de la
+cota, de 89):
+
+| interfaz | capas 0–10 | capas 11–22 | todas |
+|---|---|---|---|
+| cualquier vector (techo) | 0,016 (89) | 0,023 (89) | 0,009 (89) |
+| rango 1, del gradiente de las respuestas | 0,081 (51) | 0,079 (57) | 0,038 (89) |
+| rango 4, ídem | 0,037 (85) | 0,047 (85) | 0,020 (89) |
+| rango 16, ídem | 0,024 (89) | 0,033 (89) | 0,013 (89) |
+| rango 1, de las activaciones de Qwen (sin respuestas) | 1,06 (7) | 1,64 (5) | 0,62 (11) |
+| rango 4, ídem | 0,47 (12) | 0,79 (8) | 0,30 (18) |
+| rango 16, ídem | 0,24 (22) | 0,39 (12) | 0,15 (34) |
+| rango 1, al azar | 1,39 (6) | 1,96 (4) | 0,76 (7) |
+| rango 4, al azar | 0,59 (11) | 0,87 (7) | 0,35 (14) |
+| rango 16, al azar | 0,28 (18) | 0,41 (12) | 0,16 (29) |
+| 27 neuronas sueltas al azar en esas capas (las de la ruta) | 0,84 (8) | 1,30 (6) | 0,87 (7) |
+
+**Un vector constante por capa** (sin coeficientes: un sesgo), aprendido del gradiente de las respuestas en la mitad de
+aprendizaje y medido en preguntas nuevas, en la ventana causal:
+
+| escala de la cota | capas 0–10: rescates / daños | capas 11–22 | todas |
+|---|---|---|---|
+| 1 % | 8 / 0 | 4 / 1 | 8 / 2 |
+| 3 % | 10 / 2 | 9 / 2 | 12 / 3 |
+| 10 % | 19 / 3 | 12 / 5 | 25 / 5 |
+
+Su desplazamiento correlaciona con m₀ (r 0,55–0,78): amplifica en parte, pero el saldo neto es positivo.
+
+**Lectura (a primer orden):**
+
+1. **Sin saber las respuestas, una interfaz vale lo que sus dimensiones.**
+   - 27 neuronas sueltas (unas 2,5 por capa) quedan entre el rango 1 y el 4 al azar.
+   - Las direcciones principales de las activaciones de Qwen son sólo un 20 % mejores que el azar.
+   - Ni las neuronas del anillo ni el flujo residual tienen nada especial. El alcance crece con la dimensión que se
+     toca, más o menos como su raíz.
+2. **Las capas tempranas son tan buenas o mejores que las medias y tardías,** en todas las interfaces. El piso no es
+   el problema.
+3. **La gran palanca es conocer la dirección útil.** Un subespacio aprendido del gradiente de las respuestas necesita
+   entre 10 y 35 veces menos cota que uno al azar del mismo rango, y se generaliza a escenas nuevas. Basta un vector
+   constante así para rescatar más de lo que daña en preguntas nuevas, con el 1–3 % de la cota.
+   - Es el atajo real que la evolución tendría que encontrar.
+   - Nuestras búsquedas encontraron otro: un vector que amplifica (§29.7).
+4. **Para A frente a B,** lo que da ventaja a B no es el flujo residual en sí, sino que **el genoma pueda elegir sus
+   direcciones de escritura**, en lugar de que la ecología las fije en coordenadas sueltas. La síntesis correspondiente:
+   las direcciones de escritura de los conductos forman parte de lo que evoluciona.
+
+**Cautelas:**
+- Es primer orden.
+- Las direcciones del gradiente son conocimiento del operador sobre las respuestas, como el oráculo. Sirven de prueba
+  de existencia y de objetivo, nunca se dan a la colonia ni al genoma ("aprendizaje sólo de fuentes propias").
+- Codificar 4 864 números por dirección no es un genoma compacto. La pregunta abierta es si una parametrización
+  compacta, buscada sólo con el veredicto (cruces exactos o la fitness suave), encuentra direcciones de ese tipo.
+
+**Siguiente, barato:**
+- Inyectar en Qwen exacto el vector constante del gradiente, al 1–3 % de la cota, en las preguntas de medida. Si hay
+  rescates netos exactos, existe una dirección fija útil.
+- Después, la pregunta evolutiva: si una búsqueda con verificador, sobre una parametrización compacta de direcciones
+  (por ejemplo, combinaciones de las direcciones principales de las activaciones de Qwen), la encuentra.
+
+### 30.2 La prueba exacta de la dirección fija: resultado (01/12/2026)
+
+`runs/colony-host-c1-constant` (`tools/host_c1_constant.py`):
+- Una dirección por capa, aprendida del gradiente de las respuestas en 100 escenas de desarrollo.
+- Se escribe en Qwen **exacto** desde la tabla pedida, como f · β‖h‖ · u en cada capa del conjunto y en cada token.
+- Se mide en 200 preguntas nuevas (89 falladas, 111 acertadas).
+- Control: tres direcciones al azar por capa, a la misma escala.
+
+| capas | f (fracción de la cota) | rescates / daños, exacto | primer orden: rescates / daños (r con el exacto) | al azar (3 sorteos) |
+|---|---|---|---|---|
+| 0–10 | 0,01 | 8 / 0 | 8 / 0 (1,00) | 0 / 0 |
+| 0–10 | 0,03 | 12 / 3 | 10 / 2 (0,97) | 0–1 / 0 |
+| 0–10 | 0,10 | **29 / 5** | 19 / 3 (0,72) | 0–1 / 0–1 |
+| 11–22 | 0,01 | 4 / 1 | 4 / 1 (1,00) | 0 / 0 |
+| 11–22 | 0,03 | 10 / 2 | 9 / 2 (0,99) | 0 / 0 |
+| 11–22 | 0,10 | 24 / 7 | 12 / 5 (0,94) | 0–1 / 0 |
+| todas | 0,01 | 8 / 2 | 8 / 2 (0,99) | 0 / 0 |
+| todas | 0,03 | 17 / 3 | 12 / 3 (0,95) | 0–1 / 0 |
+| todas | 0,10 | **50 / 13** | 25 / 5 (0,60) | 0–1 / 0–1 |
+
+**¿Es un sesgo hacia una tabla o una corrección?**
+
+| capas, f | r(m₀, desplazamiento) | desplazamiento medio: falladas / acertadas | preguntas por el actual: rescates / daños | por el archivado: rescates / daños |
+|---|---|---|---|---|
+| 0–10, 0,10 | −0,02 | +0,87 / +0,67 | 20/50, 4/50 | 9/39, 1/61 |
+| 11–22, 0,10 | 0,58 | +0,09 / +1,44 | 16/50, 5/50 | 8/39, 2/61 |
+| todas, 0,10 | 0,03 | +2,24 / +1,78 | 31/50, 6/50 | 19/39, 7/61 |
+
+**Lectura:**
+
+1. **Existe una dirección fija que ayuda a Qwen en preguntas nuevas, en exacto.**
+   - En las capas tempranas, con el 10 % de la cota (escribir el 0,5 % de ‖h‖ por capa y token), rescata 29 de 89 y
+     estropea 5 de 111.
+   - Con todas las capas, 50 / 13.
+   - Las direcciones al azar a la misma escala no hacen nada.
+   - Hasta el 3 % de la cota, el primer orden coincide con el exacto (r 0,95–1,00). Más allá, el exacto rescata más
+     de lo que predice.
+2. **Es una corrección, no un sesgo de tabla.**
+   - Mejora tanto las preguntas por el actual como por el archivado.
+   - En las capas tempranas empuja más a las falladas que a las acertadas, sin correlación con m₀.
+   - En las capas medias y tardías, en cambio, es sobre todo amplificación (r 0,58; las falladas apenas se mueven).
+3. **No hace falta leer nada para ayudar en esta tarea.** Un sesgo fijo bien orientado basta. El problema de nuestras
+   colonias no era la falta de lectura: su sesgo apuntaba mal. Amplificaba porque sólo podía escribir en 27 coordenadas
+   fijadas por la ecología, y esa búsqueda lo premiaba.
+4. **Cautelas:**
+   - La dirección es conocimiento del operador (el gradiente de las respuestas): prueba que existe, no un método, y
+     nunca se da al genoma.
+   - Se generaliza a escenas nuevas de las mismas familias. No está probado en otras tareas.
+   - Una dirección por capa son 4 864 números: no es un genoma compacto.
+
+**La pregunta evolutiva que queda** (B, o la síntesis con direcciones de escritura evolutivas): ¿puede una búsqueda
+guiada sólo por el veredicto, sobre una parametrización compacta de la dirección, encontrar una dirección de este tipo?
+
+Antes de construirla conviene medir, sin GPU nueva, **cuánto de la dirección útil cabe en cada parametrización
+compacta candidata**:
+- las k direcciones principales de las activaciones de Qwen por capa;
+- las filas de W_down o de la matriz de salida (unembedding) asociadas a los tokens de la tarea;
+- un subespacio al azar.
+
+Si cabe poco, la búsqueda no puede encontrarla, por buena que sea la selección.
+
+### 30.3 Cuánto de la dirección útil cabe en una parametrización compacta: resultado (01/12/2026)
+
+`runs/colony-host-c1-fit` (`tools/host_c1_fit.py`). Para cada base de k direcciones por capa se mide la mejor
+dirección que permite, es decir la proyección de u sobre su espacio. Se da qué parte del efecto medio de u conserva
+(a primer orden, en 200 preguntas nuevas) y sus rescates y daños. Ninguna de estas bases conoce las respuestas.
+
+| base por capa | capas 0–10: efecto conservado | rescates / daños al 3 % de la cota | √(k/dim), lo que daría el azar |
+|---|---|---|---|
+| u (referencia) | 100 % | 10 / 2 | — |
+| espacio de filas de W_down (896) | **100 %** | 10 / 2 | — |
+| 16 al azar en ese espacio | 13 % | 3 / 0 | 0,13 (896) |
+| 64 al azar en ese espacio | 26 % | 5 / 0 | 0,27 |
+| 256 al azar en ese espacio | 53 % | 8 / 1 | 0,53 |
+| activaciones de Qwen, k 16 / 64 / 256 | 7 / 13 / 26 % | 1 / 3 / 5 (0 daños) | 0,06 / 0,11 / 0,23 (4 864) |
+| al azar, k 16 / 64 / 256 | 6 / 11 / 23 % | 1 / 3 / 5 (0 daños) | ídem |
+| direcciones de los tokens de la tarea (20), a través de W_down | 10 % | 1 / 0 | 0,15 |
+
+Con todas las capas, las proporciones son las mismas.
+
+**Lectura:**
+
+1. **La dirección útil vive entera en el espacio de filas de W_down,** como cualquier gradiente en ese punto. Por
+   capa importan 896 dimensiones (las del flujo residual), no 4 864. Lo que se escriba fuera de ese espacio no tiene
+   efecto.
+2. **Ninguna base "natural" se alinea con ella mejor que el azar.**
+   - Las direcciones principales de las activaciones de Qwen conservan lo mismo que k direcciones al azar en 4 864
+     dimensiones.
+   - Las direcciones de los tokens de la tarea, algo menos que el azar en el espacio de filas.
+   - La mejor base sin respuestas es el azar dentro del espacio de filas, y conserva √(k/896).
+3. **La compacidad no bloquea, porque la cota sobra.** Bastan 64 coeficientes por capa en una base al azar del espacio
+   de filas (704 números en las capas 0–10) para conservar un 26 % del efecto. Como la dirección útil sólo necesita
+   el 1–10 % de la cota, multiplicar la escala por 4 recupera el efecto completo (por ejemplo, el 12 % de la cota
+   equivale a u al 3 %). Las direcciones ortogonales que sobran no hacen nada: las direcciones al azar no movieron
+   nada en §30.2.
+4. **Así, la pregunta evolutiva es concreta:** con un genoma de unos 700 números (coeficientes sobre una base al azar
+   fija, que es parte del mundo y no conocimiento) y sólo el veredicto, ¿se encuentra una dirección con rescates netos
+   en preguntas nuevas?
+   - A primer orden, la fitness media es lineal en los coeficientes, así que una ES debería encontrar la dirección
+     rápido.
+   - La fitness de cruces o la suave no son lineales, pero sí suaves.
+   - El juicio exacto ya es barato: un forward con 37 filas por pregunta tarda unos 25 ms, así que se puede buscar
+     **en exacto**, sin sustituto, en unos 3 s por generación con 100 preguntas.
+
+**Propuesta B1 · el piloto evolutivo** (pendiente de validar; no se toca código hasta entonces):
+
+- **El genoma:** k = 64 coeficientes por capa, en las capas 0–10. La escritura es f · β‖h‖ · normalize(B_l · c_l),
+  con B_l una base fija al azar del espacio de filas de W_down, sembrada por el mundo. f está fijo (por ejemplo, el
+  10 % de la cota) o es un gen más, acotado por la cota.
+- **Dónde escribe:** en todos los tokens (lo natural para un genoma) frente a desde la tabla pedida (la ventana
+  causal de §30.2, que usa la estructura de la tarea). Se comparan las dos.
+- **La búsqueda:**
+  - una ES con `midranks` y `project` (§29.3), y la fitness suave φ (§29.4.3) sobre los rescates del huésped exacto
+    en escenas de búsqueda;
+  - con selección periódica de élite en exacto. Si toda la búsqueda es exacta, no hace falta puerta del sustituto
+    (§27).
+- **El juez:** escenas reservadas nuevas (`confirmation`) en exacto, con rescates y daños frente al huésped solo, la
+  generación libre y estos controles:
+  - direcciones al azar de la misma norma;
+  - el genoma sin buscar;
+  - la dirección u del gradiente como techo de referencia, sólo para comparar.
+- **Lo que decide:**
+  - si la ES encuentra rescates netos que se generalizan, B1 demuestra la parte "especialización hacia delante con
+    verificador" del objetivo de §30;
+  - después vendría la transferencia a otras familias de tareas, y la síntesis: estas direcciones como lo que escribe
+    un conducto de la colonia.
+
+### 30.4 B1 con sustituto: ¿cuánto se pierde cribando fuera de línea? (validada por el usuario, 01/12/2026)
+
+**La pregunta.** El ciclo de §30 consiste en cribar fuera de línea con trazas y luego verificar en vivo. Con una
+dirección fija, el sustituto es trivial:
+- s_q(c) = f · Σ_l A_{q,l} · ĉ_l, con A_{q,l} = B_lᵀ Σ_t cota · g;
+- la base es ortonormal, así que ‖B_l c_l‖ = ‖c_l‖;
+- evaluar miles de candidatos es una multiplicación de matrices pequeña, en segundos y sin Qwen.
+
+Pero el sustituto se construye con el gradiente de la respuesta correcta. Con la fitness media, el óptimo tiene forma
+cerrada: ĉ_l ∝ Σ_q A_{q,l}, la proyección del gradiente. Además, el primer orden sólo vale hasta el 3 % de la cota, y
+no ve la generación libre.
+
+**Qué se compara.** Las mismas preguntas, la misma base y el mismo juez exacto de B1, con las dos ventanas:
+1. la ES de B1 sobre el sustituto, al 3 % y al 30 % de la cota;
+2. la forma cerrada (la proyección del gradiente);
+3. la ES en exacto de B1.
+
+Para cada dirección juzgada:
+- los rescates y daños exactos, en elección forzada y en generación libre;
+- la predicción del sustituto en las reservadas frente al exacto (correlación y signo), a cada escala;
+- los cosenos entre las direcciones.
+
+**Qué decide:**
+- **si el sustituto lleva al mismo sitio que la búsqueda exacta,** la criba fuera de línea basta en este régimen;
+- **si la ES sobre el sustituto no supera a la forma cerrada,** con trazas y respuestas conocidas no hace falta
+  evolución. Su papel queda donde no hay gradiente: el veredicto sin respuestas conocidas, la generación libre y los
+  nichos;
+- **si lo elegido con el sustituto no aguanta el exacto al 30 % o en libre,** hace falta la verificación en vivo,
+  como en §27.7.
+
+### 30.5 B1: resultado (01/12/2026)
+
+`runs/colony-host-b1` (`tools/host_b1.py`): genoma de 704 números, búsqueda evolutiva en Qwen exacto guiada sólo por el
+veredicto (100 generaciones, 50 preguntas por generación, unos 14 s por generación) y juez exacto en 200 preguntas
+reservadas nuevas (`confirmation` desde la 1 200). Qwen solo acierta 109 en elección forzada y 96 en generación libre.
+
+**Escritura en todos los tokens** (la variante que no usa la estructura de la tarea). Rescates / daños frente a Qwen
+solo:
+
+| dirección | fuerza (fracción de la cota) | elección forzada | generación libre | actual / archivado (forzada) |
+|---|---|---|---|---|
+| **buscada (sólo veredicto)** | 0,1 | **14 / 1** | **13 / 1** | 10/0, 4/1 |
+| **buscada** | 0,3 (la de la búsqueda) | **29 / 3** | **30 / 3** | 16/2, 13/1 |
+| **buscada** | 1,0 | **66 / 21** | **69 / 24** | 25/11, 41/10 |
+| sin buscar (genoma inicial) | 0,3 | 2 / 4 | 2 / 5 | — |
+| 3 genomas al azar | 0,3 | 3–7 / 0–3 | 4–7 / 1–9 | — |
+| gradiente de las respuestas (referencia) | 0,1 | 50 / 9 | 48 / 13 | 22/5, 28/4 |
+| ídem | 0,3 | 76 / 26 | **45 / 60** | — |
+| ídem | 1,0 | 49 / 45 | **0 / 96** | — |
+
+**Escritura desde la tabla pedida:** la buscada da 12 / 0 (0,1), 23 / 2 (0,3) y 54 / 23 (1,0) en elección forzada, y
+11 / 0, 22 / 2 y 53 / 36 en libre. Los controles quedan en 0–5 / 0–5.
+
+La dirección buscada tiene coseno ≈ 0,1 con la del gradiente en cada capa. La base al azar de 64 sólo permitía ≈ 0,26
+(§30.3), así que la búsqueda llegó a una dirección distinta que también funciona.
+
+**Lectura:**
+
+1. **Primer resultado positivo de la línea.**
+   - Una búsqueda que sólo ve el veredicto, sobre un genoma de 704 números, encuentra una escritura fija que rescata en
+     preguntas nuevas mucho más de lo que estropea: 29 / 3 al 30 % de la cota, frente a 2 / 4 del genoma sin buscar y
+     3–7 / 0–3 de los genomas al azar.
+   - El efecto se mantiene en generación libre, que la búsqueda nunca midió: 30 / 3.
+   - Mejora tanto las preguntas por la tabla actual como por la archivada: no es un sesgo de tabla.
+2. **La búsqueda es más robusta que el gradiente.** La dirección del gradiente rescata más en elección forzada, pero a
+   fuerza media o alta destroza la generación libre (45 / 60 al 0,3; 0 / 96 al 1,0). La dirección buscada en exacto
+   mantiene la generación libre sana incluso al 1,0 (69 / 24). Es la ventaja de evaluar en el huésped real frente a
+   optimizar un margen a primer orden.
+3. **Escribir en todos los tokens funciona mejor que desde la tabla pedida** (29 / 3 frente a 23 / 2). El genoma no
+   necesita conocer la estructura de la tarea.
+4. **El sobreajuste fue leve.** En la búsqueda, el máximo fue 32 / 3 (generación 70) y el final 25 / 5. En las
+   reservadas, 29 / 3.
+
+**Cautelas:**
+- una sola familia de tareas (las tablas emparejadas) y una sola semilla de la base;
+- falta la transferencia a otras tareas, y repetir con otras semillas;
+- las pruebas de significación sobre rescates frente a daños no se han hecho aún. 29 frente a 3 es claro, pero conviene
+  calcularlas.
+
+### 30.6 B1 con sustituto: resultado (01/12/2026)
+
+`runs/colony-host-b1-surrogate` (`tools/host_b1_surrogate.py`): las mismas preguntas, la misma base y el mismo juez
+exacto que B1.
+- Las trazas tardan 65 s. Cada búsqueda sobre el sustituto tarda **0,2–0,3 s**, frente a ~23 min de la búsqueda exacta
+  de B1 (unas 5 000 veces más rápido). Todo, con el juez, tarda 277 s.
+
+Escritura en todos los tokens. Juicio exacto en 200 preguntas reservadas; entre paréntesis, la predicción del sustituto
+para las mismas preguntas:
+
+| dirección | juzgada al 0,1: forzada | juzgada al 0,3: forzada | al 0,3: libre | r sustituto–exacto al 0,3 (signos) |
+|---|---|---|---|---|
+| forma cerrada (proyección del gradiente en la base) | 20 / 2 (16 / 2) | **41 / 6** (31 / 3) | 43 / 11 | 0,75 (183/200) |
+| ES sobre el sustituto al 0,03 | 15 / 2 | 33 / 7 (29 / 7) | 35 / 9 | 0,95 (194/200) |
+| ES sobre el sustituto al 0,3 | 15 / 1 | **34 / 4** (39 / 5) | **38 / 4** | 0,98 (190/200) |
+| ES exacta de B1 | 14 / 1 | 29 / 3 (29 / 3) | 30 / 3 | 0,96 (198/200) |
+| sin buscar | 2 / 1 | 2 / 4 | 2 / 5 | 0,99 |
+
+Con escritura desde la tabla pedida el orden es el mismo: forma cerrada 30 / 3, ES sobre el sustituto 19 / 3–4, ES
+exacta 23 / 2.
+
+Cosenos entre direcciones (mediana por capa): las dos ES sobre el sustituto, 0,81–0,97 entre sí; con la forma cerrada,
+0,28–0,35; con la ES exacta, 0,18–0,26; la forma cerrada con la ES exacta, 0,40–0,43.
+
+**Lectura:**
+
+1. **Cribar fuera de línea con el sustituto no pierde nada en este régimen, y es ~5 000 veces más barato.** La ES sobre
+   el sustituto al 0,3 rescata 34 / 4 (libre 38 / 4), algo más que la ES exacta (29 / 3; libre 30 / 3). Dentro de la
+   base, el sustituto predice bien incluso al 30 % de la cota: r 0,95–0,98, con 190–198 de 200 signos acertados. Con
+   la dirección completa del gradiente ya no era así (§30.2), porque una dirección restringida a la base tiene menos
+   fuerza efectiva por unidad de cota.
+2. **Con trazas y respuestas conocidas, la evolución apenas aporta sobre la forma cerrada.**
+   - La forma cerrada rescata más (41) pero daña más, sobre todo en libre (11).
+   - La ES con fitness suave daña menos (4) a cambio de algunos rescates menos.
+   - La ventaja de la evolución queda donde §30.4 la situaba: donde no hay gradiente (un veredicto sin respuesta
+     conocida, la generación libre) y en el perfil de daños que impone la fitness.
+3. **La ES exacta de B1 no supera al sustituto en estas preguntas,** pero es la única que no necesita conocer la
+   respuesta correcta: sólo el veredicto. Por eso sigue siendo el resultado de fondo de B1 (§30.5).
+4. **Hay muchas direcciones útiles.** Las cuatro se parecen poco entre sí (cosenos 0,2–0,4) y todas rescatan.
+5. **Corrección a §30.5, punto 2.** Que el gradiente completo destroce la generación libre se debe sobre todo a su
+   fuerza efectiva: es unas 4 veces más fuerte por unidad de cota que una dirección dentro de la base. La proyección
+   del gradiente dentro de la base, al 0,3, no la destroza (43 / 11). Aun así, la ES exacta al 1,0 (libre 69 / 24) sigue
+   siendo más sana que el gradiente completo a una fuerza efectiva parecida (0,3: libre 45 / 60).
+
+**El ciclo de §30 queda probado en pequeño:** criba fuera de línea con trazas en segundos, verificación exacta en vivo
+sobre preguntas nuevas, y una búsqueda guiada sólo por el veredicto que también funciona sin trazas.
+
+**Siguiente (por validar):**
+- significación (prueba de signo de rescates frente a daños) y otras semillas de la base;
+- transferencia a otras familias de tareas, y una tarea con verificador sin respuesta única;
+- la síntesis con la colonia: direcciones como éstas escritas por conductos que se mantienen si compensan (§29.4.5).

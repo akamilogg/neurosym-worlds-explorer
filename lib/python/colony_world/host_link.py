@@ -96,6 +96,7 @@ class Conduits:
         self._heads(rows, head)
         self.stats = None
         self.trace_row, self.trace = None, []  # what one row would write before the bound, over the bound (for kappa)
+        self.head_log = None  # a list to record what the heads decide (diagnostics, never in a captured tick)
         # the buffers a tick changes, made once
         T = self.T = int(tokens)
         self.fwd_in = torch.zeros(L, self.B, H, device=device, dtype=torch.long)
@@ -232,6 +233,8 @@ class Conduits:
             o = self.head.forward(x, self.head_species[idx], self.head_code[idx])
             send = self.S * torch.tanh(o[:, 0])
             g_i = 2 * torch.sigmoid(o[:, 1])
+            if self.head_log is not None:
+                self.head_log.append((li, r, send, g_i))
             tot = torch.zeros(2, self.B * self.H, device=self.dev, dtype=torch.long)
             tot[0].index_add_(0, flat, (send * self.FX).round().long())
             tot[1].index_add_(0, flat, (g_i * self.FX).round().long())

@@ -97,6 +97,8 @@ class CompactSurrogate:
         self.L, lo = len(layers), layers[0]
         self.beta, self.S, self.head = float(beta), float(saturation), head
         sl, sn, dl, dn, k = (torch.as_tensor(x) for x in edges)
+        inside = (sl >= lo) & (sl < lo + self.L) & (dl >= lo) & (dl < lo + self.L)  # as Conduits: the hooked layers
+        sl, sn, dl, dn, k = sl[inside], sn[inside], dl[inside], dn[inside], k[inside]
         keys = sorted({(int(a), int(b)) for a, b in zip(sl, sn)} | {(int(a), int(b)) for a, b in zip(dl, dn)},
                       key=lambda x: (x[0], x[1]))
         self.nodes = keys

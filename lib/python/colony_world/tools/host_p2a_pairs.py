@@ -45,6 +45,7 @@ os.environ.setdefault("CC", os.path.join(root, "runs", ".triton", "triton", "run
 os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "runs", ".triton-cache"))
 from colony_world.host_link import Conduits, conduit_edges  # noqa: E402
 from colony_world.run import Ticker  # noqa: E402
+from colony_world.es import midranks, project  # noqa: E402
 from colony_world.surrogate_kernel import CompactSurrogate  # noqa: E402
 from colony_world.tools.host_p0b import colony, keep_only  # noqa: E402
 from colony_world.tools.host_probe import order  # noqa: E402
@@ -170,9 +171,8 @@ def main():
     scene_list = list(scenes.values())
     if a.enrich:  # the scenes nearest the threshold (by the nearer of their two questions), both questions kept
         scene_list = sorted(scene_list, key=lambda js: float(base_m[js].abs().min()))[:a.search_scenes]
-        keep = sorted(j for js in scene_list for j in js)
         log(f"enriched: {len(scene_list)} of {len(scenes)} scenes, the host alone's |margin| at most "
-            f"{float(base_m[keep].abs().max()):.3f} on their nearer question")
+            f"{max(float(base_m[js].abs().min()) for js in scene_list):.3f} on their nearer question")
     log(f"colony: {n_ind} individuals, {len(e[4])} conduits; search: {len(scene_list)} scenes, {len(caches)} "
         f"questions; {time.time() - t_start:.0f}s")
     base = ind["code"].to(dev)
@@ -211,17 +211,17 @@ def main():
             batch = [j for s in pick.tolist() for j in scene_list[s]]  # both questions of every scene drawn
             f, _ = evaluate(cand, batch)
             crossing_rows.append(int((f[:2 * a.pairs] != 0).sum()) if a.fitness == "crossing" else None)
-            ranks = torch.cat([f[:a.pairs], f[a.pairs:2 * a.pairs]]).argsort().argsort().float()
-            ranks = ranks / (len(ranks) - 1) - .5
+            ranks = midranks(torch.cat([f[:a.pairs], f[a.pairs:2 * a.pairs]]))  # ties share their rank (§29.3)
             grad = ((ranks[:a.pairs] - ranks[a.pairs:])[:, None, None] * eps).sum(0) / (2 * a.pairs * sigma)
             m1 = .9 * m1 + .1 * grad
             m2 = .999 * m2 + .001 * grad * grad
             theta = theta + a.lr * (m1 / (1 - .9 ** (gstep + 1))) / ((m2 / (1 - .999 ** (gstep + 1))).sqrt() + 1e-8)
+            theta = project(theta, base)  # within the codes' box (§29.3)
             if gstep % 10 == 9 or gstep == a.generations - 1:
-                fa, cable = evaluate([theta] * (R - 1), everything)
-                fm, _ = evaluate([theta] * (R - 1), everything, "mean")
-                fb, _ = evaluate([theta] * (R - 1), everything, "balanced")
-                fc, _ = evaluate([theta] * (R - 1), everything, "crossing")
+                fa, cable = evaluate([theta], everything)  # one row: the centre, against the cable
+                fm, _ = evaluate([theta], everything, "mean")
+                fb, _ = evaluate([theta], everything, "balanced")
+                fc, _ = evaluate([theta], everything, "crossing")
                 history.append(dict(generation=gstep + 1, fitness=float(fa[0]), mean=float(fm[0]), balanced=float(fb[0]),
                                     crossings=float(fc[0]) * len(everything), cable=float(cable),
                                     rows_crossing=crossing_rows[-10:]))
