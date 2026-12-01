@@ -3125,3 +3125,77 @@ sobre el barajado:
 - base más compacta: k = 4–8 por capa (44–88 números);
 - 8–12 preguntas por tick, mitad tablas y mitad fuera;
 - objetivo: despegar en unos 300–500 ticks.
+
+### 31.13 Calibración de B3a-x sobre el sustituto (01/12/2026)
+
+`runs/colony-host-b3x-calib` (6 configuraciones × 3 semillas) y `runs/colony-host-b3x-calib2` (5 × 5). Todas con
+f = 1,0, recombinación, 500 ticks y N_max = 32. κ se escala con el lote (0,3 · 24 / lote), para que el pago pese lo
+mismo por tick. Cada configuración tarda unos 20 s.
+
+**Primera tanda** (ingreso basal 20, mortalidad 0,2, umbral 3): poblaciones de 7–15 individuos y extinciones en algunas
+semillas. Demasiado frágil.
+
+**Segunda tanda** (umbral 3, N₀ = 24, sin extinciones). La diferencia contingente − barajado es la ayuda propia total
+media en 700 reservadas:
+
+| configuración | vivos | contingente: tablas / fuera | barajado | ρ | diferencia en los ticks 100, 200, 300, 400, 500 | diferencia final por semilla |
+|---|---|---|---|---|---|---|
+| k 8, lote 8, basal 32, mort. 0,15 | 27 | +12,9 / −1,4 | +6,0 / −14,6 | +0,12 | +16, +20, +12, +23, +20 | +8, +28, +23, +24, +17 |
+| k 8, lote 12, basal 32, mort. 0,15 | 28 | +13,5 / +0,3 | +4,4 / −9,8 | +0,12 | +23, +24, +22, +25, +19 | +6, +19, +31, +19, +22 |
+| k 16, lote 12, basal 32, mort. 0,15 | 25 | +7,9 / −2,9 | +6,4 / −14,9 | +0,11 | +14, +13, +10, +13, +13 | +20, +1, +19, +12, +14 |
+| **k 8, lote 12, basal 36, mort. 0,10** | 32 | **+14,4 / +1,5** | +3,0 / −15,2 | +0,14 | **+18, +25, +28, +26, +28** | **+43, +19, +19, +41, +19** |
+| k 16, lote 12, basal 36, mort. 0,10 | 31 | +13,0 / −5,1 | +6,2 / −9,6 | +0,16 | +10, +17, +20, +15, +11 | +24, +9, +7, +12, +6 |
+
+**Lectura:**
+- Con **k = 8** (88 números por individuo), **lote de 12** (6 tablas y 6 fuera), **32 individuos**, vida de unos 10
+  ticks (mortalidad 0,1, ingreso basal 36) y umbral 3, el contingente **despega hacia el tick 100** (+18 sobre el
+  barajado) y se estabiliza en +25–28 **desde el tick 200**, con diferencia positiva en las 5 semillas (+19 a +43).
+  Ninguna población se extingue.
+- La base pequeña (k = 8) converge mejor que la de 16 con 32 individuos, como preveía la revisión.
+
+**El coste de B3a-x con esa configuración.**
+- **En cada tick sólo hace falta evaluar en exacto a las poblaciones que cobran por su propia ayuda:** la contingente y
+  la contingente sólo-nicho. Las acopladas (barajado, igualado) reciben los pagos de la contingente, y la sin pago no
+  necesita ninguna evaluación.
+- Así, cada pregunta del tick es un lote de 65 filas (32 + 32 + Qwen solo), con elección forzada y generación libre.
+  El pago sale del veredicto exacto de generación libre.
+- Con 12 preguntas por tick, mitad tablas (~3 s cada una con 65 filas) y mitad fuera (~1 s), son unos 25 s por tick.
+  300 ticks son unas **2 horas**, más unos 25 minutos del juez exacto final de las cinco poblaciones.
+
+**Propuesta B3a-x** (pendiente de validar):
+- `tools/host_b3_exact.py`, con la misma economía y la configuración calibrada;
+- el pago sale del veredicto exacto en generación libre (el verificador puro), con las mismas cinco condiciones;
+- 300 ticks y 1 semilla primero, ~2 h; si da positivo, 2 semillas más;
+- al final, el juez exacto de §31.11 sobre las reservadas.
+
+### 31.14 Decimoséptima revisión externa (cómo cerrar B3a-x en minutos), conciliada y construida (01/12/2026)
+
+**Lo que aporta B3a-x, aceptado.** En B3a-s la población sólo cobraba rescates y daños, pero el sustituto que los
+calculaba se construyó con gradientes de Qwen (∂m/∂h) y con el margen forzado frente a un token competidor. B3a-x
+cierra esa objeción: la vida entera en Qwen exacto, sin autograd, sin token competidor y sin margen forzado. Sólo el
+texto generado y `verdict(texto, respuesta)`. Además reacciona al daño de formato en generación libre, que el sustituto
+no veía. Lo que no aporta: sigue siendo la misma tarea sintética y el mismo vector fijo.
+
+**Las aceleraciones, comprobadas una a una:**
+
+| propuesta | qué se hizo | medida |
+|---|---|---|
+| caché de claves y valores en la generación libre; `Writer` escribiendo en los pasos de decodificación | `Writer` escribe entera la secuencia de un token (los pasos con caché están después de `start`), con la norma y la escritura en float32; `host_b1.generate`, un prellenado y un paso por token. Test nuevo: con la escritura puesta, la generación con caché da los mismos tokens que repetir el forward completo | 0,48 s por pregunta de tablas y 0,26 s por pregunta competente, con 65 filas en float32 (antes, unos 3 s y 1 s) |
+| bf16 durante la vida | medido: bf16 baja a 0,27 / 0,16 s, pero los veredictos coinciden con float32 sólo en el 97,2 %, y el de Qwen solo cambia en 4 de 80 preguntas | **se queda en float32:** ya es lo bastante rápido, y no se añade ruido a los veredictos |
+| `max_new = 4` | las respuestas son de 2–3 dígitos más el final | en la vida, `max_new = 4` |
+| 200 ticks | la diferencia ya estaba saturada en el tick 200 en la calibración (§31.13) | 200 ticks |
+| precalcular el veredicto de Qwen solo | se calcula una vez por pregunta del fondo de desarrollo | 98 / 200 tablas y 178 / 200 competentes |
+| sólo las condiciones que cobran por su propia ayuda necesitan forward | contingente y contingente sólo-nicho en el mismo lote; las acopladas y la sin pago, sin GPU | — |
+
+Resultado: **unos 3,5 s por tick** con las dos poblaciones evaluadas (hasta 64 filas), es decir unos 12 minutos para
+200 ticks. Más el juez exacto, que ahora también usa la caché.
+
+**`tools/host_b3_exact.py`:**
+- la economía de B3a-s con la configuración calibrada: k = 8, lote de 12, N_max = 32, N₀ = 24, ingreso basal 36,
+  mortalidad 0,1, umbral 3, κ = 0,6, recombinación y f = 1,0;
+- el pago sale del veredicto exacto en generación libre frente al de Qwen solo;
+- registra la ayuda en vivo por ventana de 25 ticks (lo que Qwen recibió de verdad durante la vida) y, por individuo,
+  su veredicto neto a lo largo de la vida y sus hijos;
+- guarda las poblaciones finales en el formato del juez (`host_b3_judge.py --run`).
+
+En marcha: la semilla 0 (`runs/colony-host-b3x`) y su juez exacto (`runs/colony-host-b3x-judge-s0`).

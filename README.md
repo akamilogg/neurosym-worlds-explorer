@@ -11,7 +11,7 @@ researcher chose to measure. **The world decides**: every model is checked on ca
 worlds that share its rule, and accepted only by worlds nobody has seen. Everything the researcher learns stays readable:
 its code, its rules in words, its beliefs with their evidence, and its notebook.
 
-Around that core the project has grown into a research platform, in four layers:
+Around that core the project has grown into a research platform, in five layers:
 
 1. **Investigating.** Worlds of hidden laws and generated games, worlds where the product is an **artifact** to build
    and optimize, and **living worlds** that change while they are investigated. Two researchers: one that learns only
@@ -24,12 +24,17 @@ Around that core the project has grown into a research platform, in four layers:
 4. **Learning to research and to learn.** A **research meta-policy** (procedures that advise the researcher, evaluated by
    whole investigations) and a **learning meta-policy**: a small model with a memory of its own (**Qwenputer**), improved
    by a strong model in a world whose artifact is the junior itself, until it can take over its own learning.
+5. **Symbionts on a frozen LLM** (Python, GPU). Evolution inside and around a model whose weights never change:
+   populations that live on Qwen's own graph, compact genomes that write into its activations within a bound, a linear
+   surrogate that screens them offline in seconds, and an economy in which **helping Qwen is what keeps a symbiont
+   alive** - judged, always, by Qwen's exact answers on questions never seen.
 
 > **Status: research prototype.** The results below come from dozens of runs with several models (Qwen, GPT-6 Luna and
 > Sol), most conditions with few repetitions: read them as strong signals, not established results. The newest layers -
 > living worlds, the research meta-policy's pilot and the learning meta-policy - are implemented and tested with
-> stand-in models (about 820 tests), and are waiting for their first real runs. Design documents and run reports are in
-> Spanish (`SPEC-*.md`, `INFORME.md`).
+> stand-in models (about 820 tests), and are waiting for their first real runs. The symbiont line runs for real on one
+> GPU with Qwen2.5-0.5B-Instruct (about 120 Python tests). Design documents and run reports are in Spanish (`SPEC-*.md`,
+> `INFORME.md`).
 
 ## Contents
 
@@ -41,6 +46,7 @@ Around that core the project has grown into a research platform, in four layers:
 - [Living worlds](#living-worlds): actors, events and reactive research
 - [Learning to research better](#learning-to-research-better): the research meta-policy
 - [Learning to learn: a junior that improves itself](#learning-to-learn-a-junior-that-improves-itself): the learning meta-policy
+- [Symbionts on a frozen LLM](#symbionts-on-a-frozen-llm): parasites, colonies on Qwen's graph, compact genomes that help it, and an economy that keeps the ones that do
 - [Measuring](#measuring): the outcome, the method, the climb, and evidence a person can check
 - [What we found](#what-we-found)
 - [Repository](#repository) · [Running it](#running-it) · [Documents](#documents)
@@ -208,6 +214,49 @@ artifact is the junior (`junior-competence@1`).
 from phase A's evidence. Phase A is waiting for its first real runs, on a machine with two GPUs
 ([setup guide](lib/examples/junior.setup.md)).
 
+## Symbionts on a frozen LLM
+
+A separate line, in Python (`lib/python`), asks whether **evolution can specialize a language model without touching
+its weights**: populations of small programs live in or beside Qwen2.5-0.5B-Instruct, write into its activations
+within a bound (a fraction of the activation's own norm, so a symbiont that fails can never break the model), and are
+kept or lost by what Qwen then answers. Nothing of the operator's knowledge is seeded into them; gradients, where they
+appear, belong to the operator's instruments only.
+
+- **Parasites** (`SPEC-ECOSISTEMA-PARASITOS.md`): artificial life on a frozen LLM, the world's verdict on each task
+  paid as energy; and **local plasticity** (`SPEC-PLASTICIDAD-LOCAL.md`), one plasticity rule shared by a swarm, found
+  by an outer evolution strategy.
+- **Colonies on Qwen's graph** (`SPEC-MUNDO-COLONIAS.md`, `SPEC-COLONIA-EN-RED.md`): a world whose substrate is the
+  graph of Qwen's MLP neurons; colonies that gather, persist, carry energy along routes of their own, under a single
+  dissipation law instead of ad-hoc rules.
+- **The colony and its host** (`SPEC-COLONIA-HUESPED.md`): the colony's conduits write into Qwen as it reads a task.
+  The way there, and what each step showed:
+  - **Instruments first.** A **linear surrogate** - one forward and backward of the host alone per task, then any
+    write's effect on the answer's margin as a dot product - matches the exact host (r 0.99 within its regime) and was
+    fused into a **Triton kernel**; screening thousands of candidates takes seconds. A **gate** says where it may be
+    trusted, and the exact host always judges.
+  - **Where the colony could help.** Measured, not assumed: the reach of a write per layer, per window of time (only
+    what a causal symbiont could know), per interface. A route of 27 neurons placed by the colony's food was a hole
+    ~70 times narrower than the layer it sat in; what mattered was being free to choose the **direction** of the write.
+  - **B1, a compact genome.** 704 numbers - a direction per layer over a fixed random basis of the space a write can
+    change - searched with no gradient, on Qwen's exact answers, rescue 29-36 of 200 new questions and damage 3, the
+    same in free generation, on three bases. Audited question by question, about two thirds of that is a calibration of
+    Qwen's recency bias between two tables and one third an improvement common to both questions of a scene. Searched on
+    the surrogate instead, the same comes out in 0.3 s.
+  - **A direction that harms nothing else.** Searched on a mix of its niche and five tasks where Qwen is competent, a
+    fixed direction improves the niche (59 rescued / 10 damaged) and the others (30 / 4 over 500 questions), where the
+    niche-only one damaged 39-43.
+  - **Reading the input** (a gate over what the symbiont reads, with memory) adds little over a good fixed direction in
+    these tasks: its causal ceiling is +15 net of 200, and the search does not find it.
+  - **B3, reciprocity.** A population of such genomes, starting at random, lives on energy: a basal income, and pay for
+    each rescue minus each damage against Qwen alone. With the **same total energy** handed out regardless of help
+    (shuffled, equalized, none), nothing is selected. Paid for its help, the population ends up helping: judged in exact
+    Qwen, +24.5 net per individual on 200 tables in free generation against +1.9 for the shuffled one (paired p ~ 1e-10),
+    and no net damage outside; paid for the tables alone, it learns them and damages the rest (-39). The life ran on the
+    surrogate; **B3a-x**, the life in the exact host with free-generation verdicts only and no gradient anywhere, is
+    running.
+- **Next** (`SPEC-ESPECIALIZACION-BENCHMARKS.md`, proposed): the same cycle - traces, surrogate screening, exact
+  judgment, a collateral benchmark - on public benchmarks (ARC-Challenge, GSM8K).
+
 ## Measuring
 
 Several metrics, read side by side and never combined into one mark:
@@ -258,6 +307,19 @@ condition. Run-to-run variance is large.
    error, contrasting it - though no artifact was accepted.
 9. **Generic method guidance changes behaviour without leaking the environment** *(signal)*, and the model matters more
    than the prompt for bottlenecks such as over-caution or long contexts.
+10. **A compact genome found with no gradient improves a frozen LLM on new questions** *(solid, one task family)*. 704
+    numbers rescue 29-36 and damage 3 of 200 reserved questions, in free generation too, on three random bases (p < 1e-5
+    each). Most of it corrects a systematic bias of the host; a third improves both sides of each scene.
+11. **Evolution takes the cheapest shortcut its physics allows** *(solid)*. Colony heads searched for a mean gain
+    amplified what Qwen already preferred; a genome searched on one niche calibrated a position bias and damaged other
+    tasks; a gene for write strength under damage-penalizing pay went quiet. Each time, the fix was in what the
+    selection could see, not in more generations.
+12. **A linear surrogate is a reliable screen inside its regime** *(solid)*: it orders candidates as the exact host
+    does and finds as much as an exact search thousands of times faster, but it misses format damage in free
+    generation and large writes, so the exact host keeps the last word.
+13. **Helping the host is what keeps the symbionts that help** *(solid on the surrogate's life, judged in the exact
+    host)*: with energy contingent on verified help a population evolves to help, and with the same energy paid
+    regardless of help it does not; what the pay does not see (other tasks) is what it damages.
 
 Failure modes seen: pretraining priors (an imagined Connect Four), over-caution with complete evidence, anchoring on a
 noisy score, understanding a rule without carrying it into the model, leaving instruments unused, stating as a fact what
@@ -287,6 +349,11 @@ science, and what they lack are instruments and a method like these. The full ac
 | `lib/src/view/`, `journal-viewer.html` | the journal viewer: an animated synthesis of a finished run |
 | `lib/scripts/` | runners, calibrators that find seeds worth learning, services (tank, Blender, c302, the junior's server, the providers' proxy), the console, the bundle |
 | `lib/examples/` | manifests, batches, policies and guides ready to run (`meta.pilot.md`, `junior.setup.md`, …) |
+| [`lib/python/`](lib/python/README.md) | the symbiont line (Python, PyTorch, CUDA, Triton) |
+| `lib/python/symbiont_runtime/` | local plasticity: Qwen as a reference host with a swarm of local codes |
+| `lib/python/parasite_world/` | the parasite ecosystem; the host (Qwen with hooks, static cache, CUDA Graph capture), its tasks and verdicts |
+| `lib/python/colony_world/` | the colony world on Qwen's graph, its conduits into the host, the linear surrogate and its Triton kernel, the evolution-strategy pieces; `tools/` holds every experiment (C1, interfaces, B1, B2, B3 and their exact judges) |
+| `lib/python/theatre/` | a live view of the parasite ecosystem |
 | `INFORME.md`, `EVAL-UNKNOWN-WORLD.md`, `SPEC-*.md` | the report and the specifications (Spanish) |
 
 ## Running it
@@ -398,6 +465,24 @@ a fixed cut of the record, an analyst of the record, and the **climb** of severa
 A finished journal becomes a self-contained animated page with `npm run view -- runs/<journal>.json`, or by dropping it on
 [`journal-viewer.html`](journal-viewer.html).
 
+### The symbiont line
+
+Needs Python ≥ 3.10 with PyTorch and CUDA (Triton for the fused kernels), and a local Hugging Face checkpoint of
+Qwen2.5-0.5B-Instruct in `runs/.models/qwen05` (see [`lib/python/README.md`](lib/python/README.md)). The tools look for
+a Triton install in `runs/.triton` and add it to their path; the tests need Triton importable (on `PYTHONPATH`) for the
+kernel suites. Every tool writes into a new directory under `runs/`, git-ignored; each one's docstring says what it
+measures.
+
+```bash
+cd lib/python
+python -m unittest tests.test_colony_host tests.test_colony_world tests.test_parasite_world
+python colony_world/tools/host_b1.py ../../runs/b1                        # B1: a genome searched on the exact host
+python colony_world/tools/host_b1_surrogate.py ../../runs/b1-sur          # the same search on the surrogate, judged exactly
+python colony_world/tools/host_b3_surrogate.py ../../runs/b3s --k 16 --recombine   # B3: the economy, on the surrogate
+python colony_world/tools/host_b3_judge.py ../../runs/b3-judge --run ../../runs/b3s  # its exact judge
+python colony_world/tools/host_b3_exact.py ../../runs/b3x                 # B3a-x: the life in the exact host
+```
+
 A laboratory can also be run as a call by another program:
 
 ```ts
@@ -434,6 +519,10 @@ top of each says how far it was built (some predate their implementation and lag
 | [SPEC-INVESTIGACION-EXTERNA.md](SPEC-INVESTIGACION-EXTERNA.md) | proposed: researchers and autonomous operators discovering sources, adapting methods and turning them into traceable experiments |
 | [SPEC-METAPOLITICA-INVESTIGACION.md](SPEC-METAPOLITICA-INVESTIGACION.md), [CATALOGO-METAPOLITICAS-INVESTIGACION.md](CATALOGO-METAPOLITICAS-INVESTIGACION.md) | learning a research meta-policy, and a catalogue of research methods |
 | [SPEC-METAPOLITICA-APRENDIZAJE.md](SPEC-METAPOLITICA-APRENDIZAJE.md), [SPEC-EDICION-PESOS.md](SPEC-EDICION-PESOS.md) | the learning meta-policy: a small model that learns to improve itself; editing its weights, and an evolutionary search over them |
+| [SPEC-PLASTICIDAD-LOCAL.md](SPEC-PLASTICIDAD-LOCAL.md), [SPEC-ECOSISTEMA-PARASITOS.md](SPEC-ECOSISTEMA-PARASITOS.md) | symbionts of local plasticity; a parasite ecosystem on a frozen LLM |
+| [SPEC-MUNDO-COLONIAS.md](SPEC-MUNDO-COLONIAS.md), [SPEC-COLONIA-EN-RED.md](SPEC-COLONIA-EN-RED.md) | the colony world on Qwen's graph; the colony as a network, and its dissipation law |
+| [SPEC-COLONIA-HUESPED.md](SPEC-COLONIA-HUESPED.md) | the colony and its host: conduits into Qwen, the linear surrogate, where help is possible, B1, B2 and B3 (reciprocity) |
+| [SPEC-ESPECIALIZACION-BENCHMARKS.md](SPEC-ESPECIALIZACION-BENCHMARKS.md) | proposed: forward-only specialization on public benchmarks |
 | [SPEC-AUDITORIA-METODO.md](SPEC-AUDITORIA-METODO.md), [SPEC-VISTA-ESCALADA.md](SPEC-VISTA-ESCALADA.md), [SPEC-CONSOLA-INVESTIGACION.md](SPEC-CONSOLA-INVESTIGACION.md) | the method audit; the climb view; the research observatory |
 | [SPEC-CONTROL-ARNES.md](SPEC-CONTROL-ARNES.md), [SPEC-RIESGO-MODELOS.md](SPEC-RIESGO-MODELOS.md) | the harness as a controlled process; model risk and validation evidence |
 | [REPASO-2026-11-10.md](REPASO-2026-11-10.md), [SPEC-VALIDEZ-MEDIDA.md](SPEC-VALIDEZ-MEDIDA.md), [SPEC-CONSOLIDACION.md](SPEC-CONSOLIDACION.md), [SPEC-CONTINUIDAD-CONTEXTO.md](SPEC-CONTINUIDAD-CONTEXTO.md), [PLAN-VALIDEZ-MEDIDA.md](PLAN-VALIDEZ-MEDIDA.md) | a review of the whole repository with a guide to continue; what judges a candidate, made sound (proposed); consolidating its contracts (proposed); measuring what is lost between rounds (proposed); the work plan, task by task, to fix the measure |

@@ -26,7 +26,7 @@ root = str(Path(__file__).resolve().parents[4])  # the repository
 sys.path.insert(0, os.path.join(root, "lib", "python"))
 from colony_world.host_link import Conduits  # noqa: E402
 from colony_world.tools.b1_stats import sign_test  # noqa: E402
-from colony_world.tools.host_b1 import Writer, directions, row_space_bases  # noqa: E402
+from colony_world.tools.host_b1 import Writer, directions, generate, row_space_bases  # noqa: E402
 from colony_world.tools.host_b2a_surrogate import NICHE, OUTSIDE, margin_ids  # noqa: E402
 from parasite_world.host import Host, cache_length  # noqa: E402
 from parasite_world.tasks import stream, verdict  # noqa: E402
@@ -119,31 +119,9 @@ def main():
                 forced[qi] = (rt - lg.max(1).values).cpu()
             else:
                 forced[qi] = (lg[:, right] - lg[:, wrong]).cpu()
-            pids = plain.encode(t["prompt"])
-            seqs = torch.tensor([pids] * R, device=dev)
-            done = torch.zeros(R, dtype=torch.bool, device=dev)
-            new = []
-            for _ in range(a.max_new):
-                writer.arm(D, F, start)
-                try:
-                    h_ = model.model(input_ids=seqs).last_hidden_state[:, -1]
-                finally:
-                    writer.disarm()
-                nxt = model.lm_head(h_).argmax(-1)
-                nxt = torch.where(done, torch.full_like(nxt, tok.eos_token_id), nxt)
-                new.append(nxt)
-                done |= torch.tensor([int(v) in eos for v in nxt.tolist()], device=dev)
-                seqs = torch.cat([seqs, nxt[:, None]], 1)
-                if bool(done.all()):
-                    break
-            toks_all = torch.stack(new, 1).tolist()
+            toks_all = generate(model, writer, plain.encode(t["prompt"]), D, F, start, a.max_new, eos)  # the cache
             for i in range(R):
-                toks = []
-                for v in toks_all[i]:
-                    if v in eos:
-                        break
-                    toks.append(v)
-                free[qi, i] = verdict(tok.decode(toks), t["answer"])
+                free[qi, i] = verdict(tok.decode(toks_all[i]), t["answer"])
             if qi % 100 == 99:
                 log(f"  {qi + 1} questions; {time.time() - t_start:.0f}s")
     writer.close()

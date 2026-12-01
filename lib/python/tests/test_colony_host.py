@@ -266,6 +266,37 @@ class B1(unittest.TestCase):
             torch.testing.assert_close(seen[1][r, 4:], want)
 
 
+class CachedGeneration(unittest.TestCase):
+    def test_the_cached_generation_is_the_full_one_with_the_write(self):
+        """Greedy generation with the key-value cache, the write applied on every decoding step, gives the tokens that
+        re-running the whole sequence every step gives (§31.14)."""
+        from colony_world.tools.host_b1 import Writer, generate
+        model = tiny()
+        w = Writer(model, [0, 2], beta=5.)
+        D = torch.nn.functional.normalize(torch.randn(3, 2, 64), dim=2)
+        F = torch.tensor([0., 1., 2.])
+        ids = torch.randint(2, 48, (9,)).tolist()
+        got = generate(model, w, ids, D, F, start=3, max_new=6, eos={47})
+        seqs = torch.tensor([ids] * 3)
+        want = [[] for _ in range(3)]
+        done = [False] * 3
+        with torch.no_grad():
+            for _ in range(6):
+                w.arm(D, F, 3)
+                nxt = model.lm_head(model.model(input_ids=seqs).last_hidden_state[:, -1]).argmax(-1)
+                w.disarm()
+                for r in range(3):
+                    if not done[r]:
+                        if int(nxt[r]) == 47:
+                            done[r] = True
+                        else:
+                            want[r].append(int(nxt[r]))
+                seqs = torch.cat([seqs, nxt[:, None]], 1)
+        w.close()
+        self.assertEqual(got, want)
+        self.assertNotEqual(got[0], got[2], "the write changes the generation")
+
+
 if __name__ == "__main__":
     unittest.main()
 

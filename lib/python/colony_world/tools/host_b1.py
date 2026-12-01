@@ -53,7 +53,9 @@ def directions(B, c):
 
 class Writer:
     """Forward pre-hooks on the down_proj of the genome's layers: while armed, row r gets F[r] * beta * ||h|| * D[r, l]
-    added at every position from `start` (row 0 of a batch is the host alone: F[0] = 0)."""
+    added at every position from `start` (row 0 of a batch is the host alone: F[0] = 0). A forward of one position is a
+    decoding step with the key-value cache (its position is past `start`): it gets the write whole (§31.14). The norm
+    and the write are computed in float32 whatever the host's dtype."""
 
     def __init__(self, model, layers, beta):
         self.beta, self.D, self.F, self.start = beta, None, None, 0
@@ -63,8 +65,10 @@ class Writer:
                 if self.D is None or inputs[0].shape[0] != self.D.shape[0]:
                     return None
                 y = inputs[0].clone()
-                seg = y[:, self.start:]
-                seg += (self.F[:, None, None] * self.beta * seg.norm(dim=2, keepdim=True)) * self.D[:, i][:, None, :]
+                seg = y[:, self.start:] if y.shape[1] > 1 else y
+                h = seg.float()
+                seg += ((self.F[:, None, None] * self.beta * h.norm(dim=2, keepdim=True)) *
+                        self.D[:, i][:, None, :]).to(y.dtype)
                 return (y,)
             self.handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
 
@@ -77,6 +81,41 @@ class Writer:
     def close(self):
         for h in self.handles:
             h.remove()
+
+
+@torch.no_grad()
+def generate(model, writer, ids, D, F, start, max_new, eos):
+    """Greedy free generation of every row (D: (R, L, H), F: (R,)) from the prompt ids, with the key-value cache: one
+    prefill, then one position per step, the write armed throughout. Returns each row's new tokens, up to its end."""
+    R = D.shape[0]
+    dev = D.device
+    writer.arm(D, F, start)
+    try:
+        o = model.model(input_ids=torch.tensor([ids] * R, device=dev), use_cache=True)
+        past = o.past_key_values
+        nxt = model.lm_head(o.last_hidden_state[:, -1]).argmax(-1)
+        done = torch.zeros(R, dtype=torch.bool, device=dev)
+        new = []
+        for step in range(max_new):
+            new.append(nxt)
+            done |= torch.isin(nxt, torch.tensor(sorted(eos), device=dev))
+            if bool(done.all()) or step == max_new - 1:
+                break
+            o = model.model(input_ids=nxt[:, None], past_key_values=past, use_cache=True)
+            past = o.past_key_values
+            nxt = model.lm_head(o.last_hidden_state[:, -1]).argmax(-1)
+    finally:
+        writer.disarm()
+    toks = torch.stack(new, 1).tolist()
+    out = []
+    for row in toks:
+        cut = []
+        for v in row:
+            if v in eos:
+                break
+            cut.append(v)
+        out.append(cut)
+    return out
 
 
 def main():
