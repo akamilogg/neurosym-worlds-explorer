@@ -2067,3 +2067,57 @@ sobre preguntas nuevas, y una búsqueda guiada sólo por el veredicto que tambi�
 - significación (prueba de signo de rescates frente a daños) y otras semillas de la base;
 - transferencia a otras familias de tareas, y una tarea con verificador sin respuesta única;
 - la síntesis con la colonia: direcciones como éstas escritas por conductos que se mantienen si compensan (§29.4.5).
+
+### 30.7 Significación y semillas (01/12/2026)
+
+**Prueba de signo** (`tools/b1_stats.py`). Entre las preguntas reservadas cuya decisión cambia frente a Qwen solo, se
+compara si son más los rescates que los daños; bajo la hipótesis nula, cada cambio es un rescate con probabilidad ½.
+Escritura en todos los tokens, al 30 % de la cota:
+
+| dirección | elección forzada | p (una cola) | generación libre | p |
+|---|---|---|---|---|
+| ES exacta de B1 (sólo veredicto) | 29 / 3 | 1,3·10⁻⁶ | 30 / 3 | 7·10⁻⁷ |
+| ES sobre el sustituto | 34 / 4 | 3·10⁻⁷ | 38 / 4 | 3·10⁻⁸ |
+| forma cerrada | 41 / 6 | 9·10⁻⁸ | 43 / 11 | 7·10⁻⁶ |
+| sin buscar | 2 / 4 | 0,89 | 2 / 5 | 0,94 |
+| al azar 0 / 1 / 2 | 5 / 3, **7 / 0**, 3 / 2 | 0,36 / **0,008** / 0,5 | 5/9, 7/1, 4/2 | — |
+
+Con escritura desde la tabla pedida, la ES exacta da 23 / 2 (p 10⁻⁵).
+
+**Uno de los tres genomas al azar sale algo positivo** (7 / 0, p 0,008; corrigiendo por tres comparaciones, 0,024).
+Algunas direcciones al azar ayudan un poco por suerte, y por eso hay que repetir con otras semillas de la base.
+
+**Semillas** (en marcha):
+- ES sobre el sustituto con 5 bases nuevas (semillas 47–51), escritura en todos los tokens y juez exacto al 0,1 y al
+  0,3;
+- ES exacta con 2 bases nuevas (47 y 48).
+
+Cada semilla cambia la base al azar, el genoma inicial y los genomas de control.
+
+**Semillas: resultado.** Escritura en todos los tokens, al 30 % de la cota; rescates / daños en 200 preguntas reservadas
+nuevas (entre paréntesis, generación libre):
+
+| semilla de la base | ES exacta (sólo veredicto) | ES sobre el sustituto | forma cerrada | sin buscar |
+|---|---|---|---|---|
+| 46 | 29 / 3 (30 / 3) | 34 / 4 (38 / 4) | 41 / 6 | 2 / 4 |
+| 47 | **33 / 3 (35 / 3)** | 29 / 2 (29 / 2) | 42 / 7 | 8 / 1 |
+| 48 | **36 / 3 (36 / 3)** | 33 / 3 (35 / 3) | 44 / 7 | 4 / 5 |
+| 49 | — | 31 / 3 (35 / 3) | 42 / 6 | 3 / 4 |
+| 50 | — | 38 / 3 (39 / 3) | 47 / 9 | 7 / 0 |
+| 51 | — | 33 / 3 (35 / 3) | 44 / 8 | 2 / 4 |
+
+- **La ES exacta** da p ≤ 1,3·10⁻⁶ en cada una de sus 3 semillas, tanto en elección forzada como en libre. Al 0,1 de la
+  cota da 14–15 / 0–1.
+- **La ES sobre el sustituto** da p ≤ 4·10⁻⁷ en cada una de sus 6 semillas.
+- **Los controles:** sin buscar, 2–8 / 0–5; al azar (3 por semilla exacta), 3–7 / 0–3. Dos de nueve controles salen
+  algo positivos (7–8 / 0–1). Algunas direcciones al azar ayudan un poco, pero siempre muy por debajo de la búsqueda.
+- **Todas mejoran las dos clases de pregunta,** por la tabla actual y por la archivada.
+
+**Conclusión de B1.** En esta familia de tareas, la especialización hacia delante de un LLM congelado con un genoma
+compacto guiado sólo por el veredicto funciona y es reproducible:
+- 29–36 rescates frente a 3 daños de 200 preguntas nuevas, con la base que sea;
+- el mismo efecto en generación libre, que la búsqueda no mide;
+- la criba fuera de línea con el sustituto llega a lo mismo en segundos.
+
+Lo pendiente es la transferencia a otras familias, una tarea con un verificador sin respuesta única, y la síntesis
+con la colonia.

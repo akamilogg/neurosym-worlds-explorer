@@ -38,9 +38,12 @@ def main():
     ap.add_argument("--b1", default=os.path.join(root, "runs", "colony-host-b1"))
     ap.add_argument("--sur-scales", default="0.03,0.3")
     ap.add_argument("--judge-scales", default="0.03,0.1,0.3")
+    ap.add_argument("--seed", type=int, default=None, help="another basis (B1's own if not given)")
+    ap.add_argument("--windows", default=None)
     a0 = ap.parse_known_args()[0]
     b1 = json.load(open(os.path.join(a0.b1, "b1.json")))["args"]  # B1's own arguments: the same setting
-    a = argparse.Namespace(**(b1 | vars(a0)))
+    a = argparse.Namespace(**(b1 | {k: v for k, v in vars(a0).items() if v is not None}))
+    same_basis = a.seed == b1["seed"]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     logf = open(out / "log.txt", "a", encoding="utf-8")
@@ -69,7 +72,7 @@ def main():
     B = row_space_bases(model, layers, a.k, a.seed, dev)
     eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
     wins = a.windows.split(",")
-    b1_theta = torch.load(os.path.join(a.b1, "theta.pt"), weights_only=True)
+    b1_theta = torch.load(os.path.join(a.b1, "theta.pt"), weights_only=True) if same_basis else {}
 
     # the surrogate: per question and window, A (L, k) and the host alone's margin; and the exact judge's preparation
     A, M0, prep = {w: {} for w in wins}, {}, {w: {} for w in wins}
