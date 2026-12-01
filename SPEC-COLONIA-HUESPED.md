@@ -3069,3 +3069,59 @@ en las que su pago también se juega.
 - calibrar sobre el sustituto el mínimo viable de B3a-x (N = 32, k = 16, recombinación, 12–16 preguntas por tick, y
   cuántos ticks hacen falta), para saber su coste y su potencia;
 - después, B3a-x en exacto, con el veredicto de la generación libre como pago.
+
+### 31.12 Decimosexta revisión externa (del juez de B3a-s), conciliada (01/12/2026)
+
+**1. Semilla a semilla** (media de los 8 individuos de cada semilla; forzada / libre):
+
+| semilla | contingente: tablas \| fuera | sólo-nicho: tablas \| fuera | barajado: tablas \| fuera | sin pago: tablas \| fuera |
+|---|---|---|---|---|
+| 0 | +24,2 / +29,2 \| **+13,4 / +17,1** | +22,8 / +24,4 \| −15,9 / −33,5 | +2,1 / −3,4 \| −13,4 / −23,1 | +2,4 / −4,5 \| −12,9 / −22,2 |
+| 1 | +17,8 / +22,1 \| −2,0 / **−17,2** | +18,5 / +19,2 \| −13,1 / −45,9 | +9,9 / +6,0 \| −14,5 / −29,0 | +7,4 / +7,5 \| −8,9 / −14,8 |
+| 2 | +17,8 / +22,0 \| +4,8 / +3,1 | +20,0 / +19,9 \| −15,5 / −38,1 | +2,4 / +3,1 \| −9,5 / −12,6 | +4,1 / +1,1 \| −4,6 / −7,2 |
+
+- **En tablas, el contingente gana al barajado y al sin pago en las 3 semillas,** en forzada y en libre (+22 a +29 en
+  libre, frente a −4,5 a +7,5).
+- **Fuera, gana al barajado y al sólo-nicho en las 3 semillas.** Pero **no siempre al sin pago:** en la semilla 1 queda
+  en −17,2 en libre frente a −14,8. El "+1,0" medio esconde una semilla buena (+17,1), una neutra (+3,1) y una que daña
+  (−17,2).
+
+**2. Fuera, rescates y daños por familia** (generación libre; por individuo, media de 24):
+
+| familia | contingente | sólo-nicho | barajado | sin pago |
+|---|---|---|---|---|
+| `table1` | 1,9 / 2,3 | 1,6 / 3,9 | 1,5 / 3,8 | 1,2 / 6,2 |
+| `update2last` | **7,9 / 5,2** | 4,3 / 9,6 | 2,2 / 14,6 | 4,6 / 7,8 |
+| `update2first` | 6,4 / 6,6 | 1,8 / **29,5** | 5,6 / 7,1 | 4,2 / 7,7 |
+| `add2` | 2,0 / 2,0 | 1,8 / 2,3 | 1,7 / 3,2 | 1,9 / 2,5 |
+| `compare2` | 0,5 / 1,7 | 0,1 / 3,5 | 0,5 / 4,2 | 0,4 / 2,9 |
+
+- El "+1,0" de fuera **no es inocuidad**: es un equilibrio. Cada individuo contingente cambia unas 39 respuestas de
+  500 fuera, unas 19 a mejor y unas 18 a peor, con mucho movimiento en las dos variables.
+- Lo que logra el pago contingente es **cancelar el daño neto,** no evitar la perturbación. El barajado, con el mismo
+  movimiento, daña mucho más de lo que rescata: unos 11 rescates frente a 33 daños por individuo.
+- Una mejora global segura en sentido estricto (pocos cambios y casi ninguno a peor) no está demostrada; la dirección
+  mixta de §30.15 (36 / 4 fuera) se acercaba más.
+
+**3. Diversidad.** El coseno medio entre los 8 individuos sorteados de cada semilla es de 0,30–0,39 en el contingente
+y de 0,22–0,40 en los demás, con 6–8 individuos distintos de 8. Ninguna población colapsó en un solo linaje.
+
+**4. Formulación precisa de lo cerrado** (se acepta):
+- **Cerrado:** la reciprocidad económica con un LLM congelado, con la vida sobre el sustituto y el juez exacto en Qwen
+  real.
+  - La población sólo recibió pagos de rescate o daño (sin ES, sin Adam, sin gradientes dentro de ella).
+  - Sus supervivientes mejoran a Qwen real en generación libre cuando, y sólo cuando, la energía es contingente. En
+    tablas, en las 3 semillas.
+  - Con el pago completo, el daño neto fuera desaparece en media, pero con variación entre semillas y con
+    perturbación.
+- **Lo que queda para B3a-x:** en los 4 000 ticks de vida de B3a-s, los pagos salieron del sustituto lineal sobre
+  trazas de desarrollo, no de la generación libre de Qwen en vivo. B3a-x comprueba la vida entera en vivo.
+
+**5. La calibración de B3a-x.** Hay que hacer las cuentas antes. Con 32 individuos más Qwen solo (33 filas), la
+generación libre cuesta unos 1 s por pregunta. Con 12–16 preguntas por tick son 12–16 s por tick: 400 ticks ya son
+~1,5 h, y 2 000, ~7–9 h. Por eso, sobre el sustituto, se busca el mínimo con el que el contingente despega claramente
+sobre el barajado:
+- relevo más rápido: vida media de 4–6 ticks, para 60–100 generaciones en 300–500 ticks;
+- base más compacta: k = 4–8 por capa (44–88 números);
+- 8–12 preguntas por tick, mitad tablas y mitad fuera;
+- objetivo: despegar en unos 300–500 ticks.
