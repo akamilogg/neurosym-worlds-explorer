@@ -2554,3 +2554,518 @@ La compuerta media por familia es de 0,51–0,59: no separa.
    La prueba de que hay conflicto es que la dirección fija mixta deje de estar cerca del óptimo de cada tarea por
    separado. Sin eso, el control obligatorio (la dirección fija mixta) siempre empatará con B2a.
 5. **B2b** (dos regímenes en el mismo formato) sigue siendo el caso en el que ningún vector fijo puede servir.
+
+### 30.16 El conflicto entre nichos, sobre el sustituto: resultado (01/12/2026)
+
+`runs/colony-host-conflict` (`tools/host_conflict.py`, 129 s en total). Son 11 nichos: cada familia, y las tablas
+emparejadas divididas según dónde está la tabla pedida (primera o segunda: mismo formato, necesidades opuestas, el caso
+B2b). Hay 40 preguntas de búsqueda y 40 reservadas por nicho, al 0,3 de la cota, a primer orden.
+
+**1. Oposición.** El coseno entre las direcciones propias de cada nicho (mediana por capa):
+
+| pareja | coseno |
+|---|---|
+| tablas, pedida primera / pedida segunda | **−0,89** |
+| `archived8` / tablas pedida primera | −0,39 |
+| `archived4` / tablas pedida primera | −0,36 |
+| `archivedq8` / tablas pedida primera | −0,27 |
+| `compare2` / tablas pedida primera | −0,26 |
+| tablas pedida primera / `update2last` | −0,25 |
+| `update2first` / `update2last` | −0,20 |
+| las más alineadas: `archived4` / tablas pedida segunda, `archived4` / `archived8` | +0,58 |
+
+**2. ¿Un vector fijo para todos?** Totales en las 440 preguntas reservadas, rescates / daños:
+
+| k por capa (números) | selector perfecto (la dirección de cada nicho sólo en él) | dirección fija (ES, todos) | forma cerrada (todos) | B2a (ES, lee) |
+|---|---|---|---|---|
+| 1 (11) | 15 / 1 (+14) | 8 / 8 (0) | 12 / 4 (+8) | 11 / 4 (+7) |
+| 4 (44) | 34 / 5 (+29) | 29 / 3 (+26) | 19 / 6 (+13) | 28 / 2 (+26) |
+| 16 (176) | 45 / 4 (+41) | 32 / 3 (+29) | 20 / 7 (+13) | 32 / 3 (+29) |
+| 64 (704) | 69 / 8 (+61) | 45 / 1 (+44) | 28 / 11 (+17) | 37 / 3 (+34) |
+
+Casi toda la diferencia entre el selector perfecto y la dirección fija está en un nicho, **las tablas con la pedida en
+primer lugar:** con k = 64, 29 / 1 frente a 7 / 0, y con k = 16, 15 / 1 frente a 3 / 0. En los demás nichos la
+dirección fija iguala o supera al selector. La compuerta de B2a queda en 0,45–0,66 en todos los nichos: no separa.
+
+**Lectura:**
+1. **Entre formatos distintos apenas hay conflicto.** Las direcciones útiles de familias distintas son casi
+   ortogonales o se oponen poco (−0,2 a −0,4). Con k ≥ 4, una dirección fija se acerca al selector perfecto en todas
+   salvo una, así que B2a (una compuerta de nicho por formato) apenas tiene margen. Sólo con k = 1 la lectura ayuda
+   algo: +7 frente a 0 de la dirección fija, sobre +14 del selector.
+2. **El conflicto fuerte está dentro de un mismo formato:** la tabla pedida primera frente a la segunda, con coseno
+   −0,89. Es justo el caso B2b. Un vector fijo no puede servir a las dos (empuja hacia la primera y daña la segunda),
+   y es donde el selector perfecto saca su mayor ventaja.
+3. **La compuerta de B2a no lo resuelve.** Por dos motivos:
+   - una compuerta σ ∈ (0, 1) sólo puede apagar, no invertir, y estas dos necesidades son opuestas;
+   - la ES no encontró una compuerta selectiva.
+
+   Falta saber cuál de las dos cosas pesa: si la información "la tabla pedida va primera" no está en lo que lee la
+   cabeza (32 proyecciones al azar de h/‖h‖), o si la búsqueda no la encuentra.
+
+**Siguiente, sobre el sustituto (B2b):**
+1. **¿Está la información?** Una sonda lineal del operador predice la posición de la tabla pedida desde las lecturas
+   por token: 32 al azar, más, o las componentes principales de las activaciones. Se mide su acierto en reservadas, y
+   en qué capas y tokens. Es un diagnóstico, nunca parte del genoma.
+2. **¿La encuentra la búsqueda?** Una compuerta con signo, tanh(v · lectura + b), que puede invertir la dirección,
+   sobre los dos nichos de tablas. Se compara con el selector perfecto y con la dirección fija.
+3. Lo que salga se confirma con el juez exacto.
+
+### 30.17 B2b sobre el sustituto: resultado (01/12/2026)
+
+`runs/colony-host-b2b-surrogate` (`tools/host_b2b_surrogate.py`, 81 s). Son las tablas emparejadas: 200 preguntas de
+búsqueda y 200 reservadas (100 con la tabla pedida primera y 100 segunda). Fuerza 0,3, k = 64, lectura de 32
+proyecciones al azar de h/‖h‖ por capa.
+
+**1. ¿Está la información?** Una sonda lineal del operador (regresión logística con L2, entrenada en búsqueda) predice
+si la tabla pedida va primera. Acierto en reservadas por capa, de 0 a 10 (el azar es 0,50):
+
+| lectura | sólo el último token | media desde la tabla pedida |
+|---|---|---|
+| 32 proyecciones | 0,48–0,69 | 0,48 en las capas 0–4; **0,94, 0,78, 0,62, 0,80, 0,95, 1,00** en las capas 5–10 |
+| 128 | 0,50–0,82 | **1,00** desde la capa 3 (0,93–1,00) |
+| 512 | 0,49–0,84 | **1,00** desde la capa 3 |
+
+**2. ¿La encuentra la búsqueda?** Rescates / daños en las reservadas:
+
+| | pedida primera | pedida segunda | total (neto) |
+|---|---|---|---|
+| selector perfecto (la dirección de cada caso, sólo en él) | 66 / 1 | 5 / 0 | 71 / 1 (+70) |
+| oráculo con signo (una dirección: +1 si primera, −1 si segunda) | 63 / 2 | 5 / 0 | 68 / 2 (+66) |
+| dirección fija (ES) | 42 / 0 | 2 / 9 | 44 / 9 (+35) |
+| compuerta sigmoide (ES) | 36 / 0 | 2 / 4 | 38 / 4 (+34) |
+| compuerta tanh, con signo (ES) | 36 / 0 | 3 / 5 | 39 / 5 (+34) |
+
+La compuerta media es la misma en los dos casos: sigmoide 0,56 / 0,56, tanh 0,13 / 0,13.
+
+**Lectura:**
+1. **La información está, y es lineal.** Con lo que podría leer una cabeza (32 proyecciones al azar), la media de las
+   lecturas desde la tabla pedida separa los dos casos con un 94–100 % de acierto en las capas 5 y 9–10. Con 128
+   proyecciones, desde la capa 3. Pero no está en un token suelto: en el último token sólo llega al 0,6–0,8. Hay que
+   **acumularla en el tiempo.**
+2. **Leer podría doblar la ganancia:** el oráculo con signo da +66 netos frente a +35 de la dirección fija. Basta una
+   sola dirección con el signo correcto.
+3. **La búsqueda no la encuentra.** Las compuertas buscadas no distinguen los casos. Dos explicaciones posibles, y la
+   primera es la más probable:
+   - **expresividad:** una compuerta que lee un solo token no ve la información, porque ésta sólo aparece al acumular;
+   - **búsqueda:** la ES en ~1 100 dimensiones no la encuentra.
+
+**Siguiente, sobre el sustituto y en segundos:**
+1. **Una compuerta con memoria:** lee la media acumulada de las lecturas, desde el principio o con un olvido
+   exponencial, en lugar del token suelto. Es lo que §28.3 pedía para la tarea de memoria; en la colonia, la memoria
+   la darían los conductos y la energía acumulada.
+2. **Separar expresividad de búsqueda:** ajustar por gradiente sobre el sustituto los parámetros de cada compuerta.
+   Es un diagnóstico de expresividad del operador, como C2 directo (§29.4.2), nunca el método.
+   - Si el ajuste por gradiente llega cerca del oráculo y la ES no, el límite es la búsqueda: más pares, más
+     generaciones, mejor inicio.
+   - Si ni el gradiente llega, el límite es la parametrización.
+3. Lo que funcione, al juez exacto.
+
+### 30.18 B2b con memoria, y el techo causal (01/12/2026)
+
+`runs/colony-host-b2b-memory`, `-causal`, `-causal2`. Las compuertas leen la media acumulada (`cum`) o una media
+exponencial (`ema0.1`, `ema0.3`) de sus lecturas. Cada una se busca con ES y se ajusta por gradiente: el diagnóstico de
+expresividad del operador, nunca el método.
+
+**Corrección importante: el oráculo de §30.17 no era causal.** Invertía la escritura en todos los tokens, también en
+los de las tablas, antes de que exista la pregunta, y ninguna cabeza puede saber ahí qué tabla se pedirá. Los techos
+causales sólo pueden distinguir los casos desde la tabla pedida (§29.3). Netos (rescates − daños) en las 200
+reservadas, al 0,3 de la cota, k = 64:
+
+| | primera | segunda | neto |
+|---|---|---|---|
+| selector perfecto en todos los tokens (no causal) | 66 / 1 | 5 / 0 | +70 |
+| oráculo con signo en todos los tokens (no causal) | 63 / 2 | 5 / 0 | +66 |
+| **techo causal:** dirección fija antes de la pregunta + signo perfecto desde la tabla pedida | 53 / 0 | 4 / 3 | **+54** |
+| selector perfecto causal (cada caso, sólo desde la tabla pedida) | 45 / 0 | 4 / 0 | +49 |
+| dirección fija (gradiente / ES) | 50 / 0, 42 / 0 | 3 / 14, 2 / 9 | +39 / +35 |
+| **compuerta tanh, media exponencial 0,3 (gradiente)** | 55 / 0 | 3 / 9 | **+49** |
+| compuerta tanh, media exponencial 0,1 (gradiente) | 54 / 0 | 2 / 9 | +47 |
+| compuerta tanh sin memoria (gradiente) | 50 / 0 | 3 / 9 | +44 |
+| compuertas sigmoides, con o sin memoria (gradiente) | 50–54 / 0–1 | 2–3 / 13–17 | +36 a +42 |
+| todas las compuertas por ES (sigmoide o tanh, con o sin memoria) | 36–42 / 0 | 2–4 / 4–7 | +34 a +40 |
+
+Media de la compuerta desde la tabla pedida (primera / segunda): con gradiente, tanh ema0,1 0,76 / 0,53 y tanh ema0,3
+0,61 / 0,54. Con ES, todas iguales en los dos casos.
+
+**Lectura:**
+1. **Lo que leer puede aportar de forma causal es bastante menos de lo que parecía.** El techo causal es +54 frente a
+   +39 de la mejor dirección fija: unos +15 netos en 200 preguntas, no +31. La gran ventaja del oráculo de §30.17 venía
+   de escribir con signo en los tokens anteriores a la pregunta.
+2. **La parametrización puede expresarlo.** La compuerta tanh con memoria, ajustada por gradiente, llega a +47–49 de
+   los +54. Lo hace con una separación moderada de la compuerta (0,76 frente a 0,53), que reduce sobre todo los daños
+   en la segunda posición. La memoria ayuda: +44 sin ella, +47–49 con ella. La compuerta con signo supera a la
+   sigmoide (+44–49 frente a +36–42).
+3. **La ES no lo encuentra.** Con cualquier compuerta y cualquier memoria se queda en +34 a +40, como la dirección
+   fija, y sus compuertas no separan. El límite es la búsqueda, no la expresividad: el diagnóstico por gradiente
+   separa las dos cosas.
+
+**Siguiente, sobre el sustituto:**
+- **Una búsqueda en dos etapas:** primero la dirección fija (c) y, con c fija, la ES sólo sobre la lectura (v, b, ~360
+  números). Es la forma natural en que aparecería un lector sobre un escritor ya útil.
+- Más pares o generaciones, y empezar la compuerta abierta.
+- Si la ES alcanza al gradiente (+47–49), se confirma con el juez exacto.
+
+**Lo que esto dice del objetivo:** en esta familia de tareas, leer aporta poco sobre un buen vector fijo (+10–15 netos
+de 200). Dónde importa de verdad leer es una pregunta abierta. Candidatos: la tarea de memoria (§29.4.4), donde ningún
+vector fijo sirve, o muchos nichos con poco espacio de escritura (§30.16, k = 1).
+
+### 30.19 B2b en dos etapas: resultado (01/12/2026)
+
+`runs/colony-host-b2b-two-stage` (`host_b2b_surrogate.py --two-stage`, 157 s). Primera etapa: la dirección fija c por
+ES (+35 netos). Segunda: con c fija, la ES sólo sobre la lectura (v, b) de una compuerta tanh con memoria exponencial.
+Barrido de pares {32, 128}, σ {0,1, 0,3}, generaciones {300, 1 000} y sesgo inicial {0,5, 2} (lo abierta que empieza).
+
+| | neto en las 200 reservadas | compuerta desde la tabla pedida (primera / segunda) |
+|---|---|---|
+| techo causal (§30.18) | +54 | — |
+| compuerta y dirección ajustadas a la vez por gradiente (§30.18) | +47 a +49 | 0,76 / 0,53 |
+| dirección fija (ES, primera etapa) | +35 | — |
+| lectura ajustada por gradiente con c fija (diagnóstico) | +36 a +38 | — |
+| ES de la lectura con c fija, memoria 0,3 (16 configuraciones) | +35 a +40 | 0,80–0,94 / 0,74–0,92 |
+| ES de la lectura con c fija, memoria 0,1 (16 configuraciones) | +35 a +40 | 0,84–0,90 / 0,70–0,80 |
+
+**Lectura:**
+1. **Las dos etapas no lo resuelven.** Con la dirección fija ya elegida, leer añade como mucho +5 netos, tanto con la ES
+   (+35 a +40) como ajustando la lectura por gradiente (+36 a +38). La ES no es aquí la que falla: con c fija no queda
+   casi nada que ganar.
+2. **Lo que el gradiente conseguía (+47–49) necesita que la dirección y la compuerta se adapten juntas:** que c cambie
+   sabiendo que la compuerta la modulará. Primero un escritor útil y después un lector encima no llega ahí; buscar las
+   dos cosas a la vez con ES (§30.18) tampoco lo encontró.
+3. **La compuerta sí aprende a leer algo:** con memoria 0,1 queda en 0,84–0,90 cuando la tabla pedida va primera y en
+   0,70–0,80 cuando va segunda. Pero el efecto en rescates y daños es pequeño.
+
+**Balance de B2 en las tablas:**
+- leer aporta poco sobre una buena dirección fija: el techo causal es +15 netos de 200;
+- la búsqueda recoge 0–5;
+- la parte grande del beneficio la da una dirección fija bien buscada: la mejora global segura de §30.15.
+
+**Lo que queda abierto, por orden de interés:**
+1. **B3 · la ecología sobre lo que ya funciona.** La pregunta de la simbiosis (§28.4) no necesita lectura: si una
+   población de direcciones fijas, con un pago ligado a los rescates frente a Qwen solo y localizado en quien escribe,
+   conserva las útiles y pierde las demás mejor que con el mismo pago desligado de la ayuda.
+2. **Una tarea donde leer sea imprescindible:** la memoria de 1–2 bits (§29.4.4) o muchos nichos con muy poco espacio
+   de escritura (k = 1, §30.16). Allí ningún vector fijo sirve, y la lectura tendría que aparecer.
+
+## 31. B3 · La reciprocidad: que ayudar a Qwen sea lo que mantiene vivo al simbionte (propuesta, 01/12/2026, pendiente de validar)
+
+**La pregunta** (§28.4, la mitad de la simbiosis que falta). B1 y §30.15 prueban que un genoma compacto puede ayudar a
+Qwen: una dirección fija buscada por ES, un optimizador externo. B3 pregunta otra cosa:
+
+> En una **población** de simbiontes que viven de energía, **¿el pago contingente a la ayuda verificada conserva a los
+> que ayudan y elimina a los que no, mejor que el mismo pago entregado sin relación con la ayuda?**
+
+Si es así, la ayuda al huésped deja de ser algo que el operador selecciona y pasa a ser lo que sostiene la vida en el
+mundo. Es la versión mínima de "una sola ruta que preste un servicio identificable y persista gracias a él" (§28.4).
+
+**Lo que B3 no necesita:**
+- **lectura:** §30.19 muestra que en estas tareas una dirección fija bien elegida da casi todo;
+- **la física completa de la colonia:** la ley de disipación y los conductos sobre el grafo vendrían en B3c, la
+  síntesis.
+
+B3a usa la economía mínima que permite responder la pregunta.
+
+### 31.1 El mundo B3a
+
+- **Individuos:** N individuos, como mucho N_max (64–256).
+  - Genoma: una dirección de escritura c (k coeficientes por capa sobre la base de B1, k = 64) y una fuerza
+    f ∈ [0, f_max], que también es un gen.
+  - Su escritura es la de B1: f · β‖h‖ · normalize(B_l c_l) en todos los tokens.
+  - Al empezar, genomas al azar (sin buscar): ni ayudan ni dañan en media (§30.5).
+- **Las tareas:** en cada tick llega un lote de preguntas de búsqueda (`life`): las tablas emparejadas y las familias
+  competentes de §30.13, mezcladas como en §30.15.
+- **El servicio:** cada individuo escribe en las preguntas que se le asignan, y se mide su veredicto frente a Qwen solo
+  en la misma pregunta: rescate +1, daño −1, nada 0.
+  - Es el veredicto binario de B1-bin, que basta (§30.12).
+  - En B3a-s, sobre el sustituto, cada individuo atiende todas las preguntas del lote.
+  - En B3a-x, en exacto, se reparten las preguntas entre los individuos por sorteo, y cada pregunta se evalúa en un
+    forward por lotes con Qwen solo en la fila 0.
+- **La economía** (energía E por individuo):
+  - **ingreso basal:** un recurso R_basal por tick, repartido a partes iguales entre los vivos. Depende de la densidad,
+    así que fija una capacidad de carga sin necesidad de sacrificar a nadie, como el flujo basal del mundo de colonias.
+  - **pago por servicio:** κ por cada rescate menos κ por cada daño, ingresado en el individuo que escribió (el pago
+    localizado de §29.4.5).
+  - **metabolismo:** μ por tick, más un coste de escritura λ · f por pregunta atendida. Escribir fuerte cuesta, y la
+    fuerza tiene que pagarse con ayuda.
+  - **reproducción:** con E > θ, se divide. El hijo hereda el genoma con mutación (σ_c en la dirección, σ_f en la
+    fuerza) y la mitad de la energía.
+  - **muerte:** con E ≤ 0. Si N > N_max, no hay reproducción.
+  - **Calibración:** bajo el control desacoplado, una población al azar tiene que persistir sin explotar. Es decir, el
+    ingreso basal cubre el metabolismo con N ≈ N_max / 2 y el pago por servicio es una fracción comparable del
+    ingreso.
+- **La siembra y el olvido:** nada del operador entra en el mundo. Ni gradientes, ni la dirección de §30.2, ni genomas
+  buscados por ES: sólo genomas al azar y el veredicto (aprendizaje de fuentes propias).
+
+### 31.2 Las condiciones (misma energía total, distinta contingencia)
+
+| condición | el pago por servicio de cada tick va a… |
+|---|---|
+| **contingente** | quien produjo cada rescate o daño |
+| **barajado** (el control principal) | los mismos importes, permutados al azar entre los individuos: la misma distribución de pagos, sin relación con la ayuda |
+| **igualado** | el total del tick repartido a partes iguales |
+| **sin pago** (referencia) | nadie: sólo el ingreso basal; deriva neutra |
+
+Cada condición se corre con 3 semillas, con el mismo flujo de tareas y la misma población inicial dentro de cada
+semilla.
+
+### 31.3 Lo que se mide
+
+Para la población a lo largo del tiempo, y al final en preguntas **reservadas nuevas**, en exacto:
+- **la ayuda servida:** rescates menos daños por 100 preguntas cuando cada pregunta la atiende un individuo sorteado
+  en proporción a su energía. Es la ayuda que Qwen recibiría de esa población;
+- **la ayuda media por individuo** y la fracción de individuos con ayuda neta positiva;
+- **los linajes:** la persistencia de cada linaje frente a su ayuda propia, medida en reservadas. Contingente: los
+  linajes que persisten ayudan. Barajado: persistencia y ayuda independientes;
+- **la fuerza f** de la población: si la ayuda paga, la fuerza crece hasta donde el daño la frena;
+- **la referencia:** la ES de B1-bin con un coste parecido en evaluaciones. La ecología no tiene por qué ganarle; se
+  mide qué fracción alcanza.
+
+### 31.4 Criterio
+
+1. **H1:** con pago contingente, la ayuda servida en reservadas sube sobre la población inicial y sobre los controles
+   barajado e igualado, en las 3 semillas. Prueba de signo en rescates frente a daños, y la diferencia entre
+   condiciones.
+2. **H2:** con pago contingente, la persistencia de los linajes correlaciona positivamente con su ayuda; con pago
+   barajado, no.
+3. **H3:** el daño fuera del nicho baja con el tiempo en la condición contingente, porque el pago neto ve los daños
+   en las familias competentes. La población no reproduce el error de B1.
+
+Si H1 y H2 se cumplen, es la primera demostración de que ayudar a un LLM congelado es lo que sostiene a sus simbiontes.
+
+### 31.5 Por fases (el sustituto primero, memoria `feedback-surrogate-first`)
+
+1. **B3a-s, sobre el sustituto.** El veredicto a primer orden, con f_max = 0,3, donde el sustituto vale (§30.6), y
+   todas las preguntas del lote para cada individuo. Miles de ticks en minutos. Se calibra la economía y se prueban las
+   condiciones y las semillas.
+2. **El juez exacto de B3a-s.** Las poblaciones finales de cada condición (la ayuda servida y los linajes) sobre
+   preguntas reservadas, en elección forzada y en generación libre.
+3. **B3a-x, en exacto,** si B3a-s da positivo. Población pequeña (32–64), preguntas repartidas por sorteo y veredicto
+   exacto en generación libre, que es el verificador puro. Confirma que la economía funciona sin el sustituto, en lo
+   que el sustituto no ve (§30.14).
+4. **B3b · nichos:** familias con necesidades opuestas y poco espacio de escritura (§30.16), para ver si la población
+   se divide en linajes especializados. Aquí podría reaparecer la lectura.
+5. **B3c · la síntesis con la colonia:** los individuos como colonia del grafo de Qwen, los pagos entrando por el nodo
+   donde escribe el conducto, y la ley de disipación (§16) moviendo esa energía.
+
+### 31.6 Lo que hay que construir para B3a-s (no se toca código hasta validar)
+
+- **`tools/host_b3_surrogate.py`:**
+  - las trazas de un fondo de preguntas: búsqueda para el mundo, reservadas para el juez;
+  - el mundo vectorizado sobre el sustituto: la población como un tensor de genomas, el veredicto 1[m₀ + s > 0] frente
+    a 1[m₀ > 0] por individuo y pregunta, y la economía de §31.1;
+  - las cuatro condiciones;
+  - el registro por tick (población, ayuda, fuerza, linajes);
+  - la exportación de las poblaciones finales para el juez exacto.
+- **Juez:** reutiliza `host_b1_audit.py` y `host_b2a.py --judge-only`, más la ayuda servida por sorteo proporcional a
+  la energía.
+
+### 31.7 Preguntas para validar
+
+1. ¿Economía mínima (ingreso basal + pago localizado + metabolismo con coste de fuerza) para B3a, y la ley de
+   disipación de la colonia sólo en B3c?
+2. ¿Barajado como control principal, con igualado y sin pago como referencias?
+3. ¿Fuerza como gen (la población decide cuánto escribir y paga por ello), o fija al 0,3 de la cota?
+4. ¿Población de 64–256 y unos 2 000–5 000 ticks en el sustituto, con 3 semillas?
+
+### 31.8 Decimocuarta revisión externa (de la spec de B3), conciliada (01/12/2026)
+
+**Respuestas a §31.7 (se aceptan):**
+1. **Economía mínima en B3a; la ley de disipación, en B3c.** Mezclarlas antes acoplaría dos incógnitas.
+2. **Controles:** barajado como principal, con igualado y sin pago como referencias, más dos precisiones:
+   - **barajado acoplado (yoked) al contingente.** En cada tick recibe la distribución de pagos que ganó la población
+     contingente en ese tick, no la que generaría su propia población, que no evoluciona a ayudar. Concretamente, una
+     muestra de ese vector de pagos (positivos y negativos) del tamaño de su población, reescalada al mismo total.
+     Igualado recibe el mismo total, a partes iguales. Así las condiciones sólo difieren en la contingencia, no en la
+     energía, el tamaño de población o los nacimientos;
+   - **un brazo contingente sólo-nicho:** paga sólo por las tablas e ignora las tareas competentes. Da mordida al
+     criterio 3 (abajo).
+3. **Fuerza:** primero fija (f = 1,0, y f = 0,3 como segundo punto), y como gen en un segundo brazo.
+4. **Tamaño:** lo que cuenta son las generaciones efectivas y las preguntas por vida, no los ticks (abajo).
+
+**Las trampas y cómo se evitan:**
+- **Colapso a f → 0 (gorrones).** Con genomas al azar el pago esperado por servicio es ≈ 0, así que cualquier mutante
+  que escriba menos ahorra coste y gana, y la población cae en un estado mudo del que no sale. Por eso f empieza fija.
+  En el brazo con f como gen, sin coste explícito por f, o con uno muy pequeño frente a κ: los daños ya cobran la
+  escritura fuerte en malas direcciones.
+- **Escalar 704 dimensiones por mutación asexual con un veredicto 0/1.** B1-bin necesitó 200 preguntas por generación
+  (§30.12), y un individuo que atiende una pregunta por tick no acumula señal suficiente. Por eso:
+  - **todos los vivos se evalúan en el mismo minilote** de m = 16–32 preguntas mezcladas por tick: una multiplicación
+    de matrices sobre el sustituto, que además elimina la varianza de "me tocó una pregunta fácil";
+  - el metabolismo y el umbral se calibran para una vida típica de 10–20 ticks (200–500 preguntas por vida), lo que da
+    150–300 generaciones en 3 000–5 000 ticks;
+  - se prueban dos tamaños de genoma: k = 64 (704 números) y k = 16 (176);
+  - una variante con recombinación (cruce entre dos padres con energía), que en muchas dimensiones cancela el ruido
+    ortogonal de linajes que ayudan por direcciones distintas.
+- **Los daños en la economía.** El pago neto de un tick puede ser negativo, y eso castiga el daño sin reglas
+  adicionales. El barajado permuta el vector completo, multas incluidas, y conserva el total y el suelo de energía 0.
+  La ayuda servida se mide siempre en preguntas reservadas, nunca en las de la vida de la población.
+- **El criterio 3 sin margen.** Al 0,3 de la cota, los genomas al azar apenas dañan fuera del nicho (§30.13), así que
+  el daño no tendría desde dónde bajar. Se trabaja **a f = 1,0**, donde una dirección sólo-nicho daña 40–124 en
+  `table1` y las variables, con el brazo **contingente sólo-nicho** al lado del **contingente mixto**. El criterio
+  queda demostrado si el sólo-nicho aprende a rescatar tablas dañando fuera y el mixto aprende a rescatarlas sin dañar.
+
+**Una cautela propia: el sustituto a f = 1,0.** El primer orden se valida hasta el 0,3 (§30.6). A 1,0 predijo
+razonablemente la elección forzada en §30.15 (dirección mixta: 63 / 18 frente a 59 / 10 exacto; B1 en `table1`: 1 / 21
+por 100 frente a 2 / 40 por 200), pero no ve el daño de formato en generación libre (§30.14). B3a-s a 1,0 sirve para
+calibrar y comparar condiciones; el juez exacto en forzada y en libre decide.
+
+**Para B3b y la exactitud (se anota):**
+- **B3b.** Con vectores fijos que atienden todas las tareas, dos nichos opuestos llevan a un generalista tibio o a un
+  único especialista, no a dos especialistas que coexistan. Para eso hará falta una compuerta por individuo (B2) o
+  bolsas de energía separadas por nicho (exclusión competitiva por nicho).
+- **B3a-x.** B3a-s dirá cuántos ticks y qué tamaño de lote mínimo hacen despegar la población (por ejemplo N = 32,
+  k = 16, f = 1,0), y con eso se estima el tiempo en exacto antes de lanzarlo.
+
+**B3a-s queda así** (pendiente de validar):
+- N = 128 (como mucho);
+- minilote común de 16–32 preguntas mezcladas por tick (tablas y competentes);
+- vida típica de unos 15 ticks;
+- 3 000–5 000 ticks;
+- k ∈ {16, 64};
+- f = 1,0 fija (y 0,3), más un brazo con f como gen sin coste explícito;
+- condiciones: contingente mixto, contingente sólo-nicho, barajado acoplado, igualado acoplado y sin pago;
+- variante con recombinación;
+- 3 semillas;
+- juez exacto (forzada y libre) en reservadas nuevas.
+
+### 31.9 B3a-s: resultado sobre el sustituto (01/12/2026)
+
+`tools/host_b3_surrogate.py`; `runs/colony-host-b3s-{k64-f1, k16-f1, k64-f03, k16-f1-recomb, k16-fgene}`. Son 4 000
+ticks y 3 semillas por configuración, a unos 60 s por semilla; las trazas, en caché (`runs/colony-host-b3-traces.pt`).
+- **Población:** hasta 128 individuos, unos 50 en equilibrio y unas 13 000–17 000 nacimientos por semilla (vidas de
+  unos 15 ticks).
+- **Servicio:** un minilote común de 24 preguntas por tick, mitad tablas y mitad competentes.
+- **Economía:** κ 0,3, ingreso basal 64, metabolismo 1, umbral 6, mortalidad 1/15.
+- **Medidas, sobre 200 tablas y 500 competentes reservadas, a primer orden:**
+  - **ayuda propia media:** el neto de cada individuo vivo, en tablas y fuera;
+  - **ayuda servida:** cada pregunta la atiende un individuo sorteado según su energía; rescates / daños (en la tabla,
+    sumados en las 3 semillas; corregido en §31.10);
+  - **ρ:** la correlación entre la ayuda al nacer (en un conjunto monitor) y los hijos, sobre todos los individuos.
+
+Medias de las 3 semillas:
+
+| configuración | contingente: ayuda propia (tablas / fuera), servida, ρ | sólo-nicho | barajado | igualado | sin pago |
+|---|---|---|---|---|---|
+| k 64, f 1,0 | +5,1 / −7,3; 63 / 85; +0,19 | +6,1 / −10,8; +0,13 | +3,8 / −14,6; −0,01 | +4,0 / −13,7; −0,01 | +3,7 / −13,9; 0,00 |
+| k 16, f 1,0 | +10,7 / −5,5; 74 / 83; +0,17 | +6,9 / −11,7; +0,11 | +5,2 / −12,5; −0,01 | +4,8 / −11,1; 0,00 | +4,4 / −12,5; +0,01 |
+| **k 16, f 1,0, recombinación** | **+17,7 / +2,5; 123 / 64; +0,15** | **+18,9 / −16,3**; 118 / 117; +0,12 | +3,4 / −11,6; 69 / 92; +0,01 | +3,5 / −13,9; 0,00 | +3,5 / −10,1; +0,01 |
+| k 64, f 0,3 | +3,5 / −1,3; 38 / 23; +0,11 | +2,9 / −1,3; +0,06 | +2,4 / −0,7; +0,01 | +3,2 / −1,1; 0,00 | +2,1 / −1,1; 0,00 |
+| k 16, f como gen (desde 0,5) | +1,6 / +0,1; 15 / 9; +0,08, **f → 0,10–0,22** | +8,4 / −10,0, f 0,77–0,91 | f 0,16–0,66 | f 0,23–0,72 | f 0,30–0,76 |
+
+**Lectura:**
+1. **H2 se cumple en todas las configuraciones.** Con pago contingente, los que ayudan tienen más hijos: ρ entre +0,08
+   y +0,21. Con los tres controles, ρ ≈ 0 (−0,04 a +0,05). Que persistir siga a ayudar depende sólo de que el pago sea
+   contingente, a igual energía.
+2. **H1, la ayuda sube, con fuerza sólo con recombinación.**
+   - Con k = 16, f = 1,0 y recombinación, la población contingente acaba con una ayuda propia de +17,7 en tablas y +2,5
+     fuera, frente a +3,4 y −11,6 de la barajada. La ayuda servida, por semilla, es de 25,3 / 10,7 en tablas y 15,7 / 10,7
+     fuera, frente a 13,7 / 8,7 y 9,3 / 22,0 de la barajada (§31.10).
+   - Sin recombinación, el efecto es pequeño: +5 a +11 en tablas y algo menos daño fuera.
+   - La recombinación hace lo que preveía la revisión: promediar linajes que ayudan por direcciones distintas cancela
+     el ruido.
+   - Al 0,3 de la cota todo es pequeño: hay poco que ganar y poco que perder.
+3. **H3 se cumple con recombinación.**
+   - El contingente sólo-nicho aprende a rescatar tablas (+18,9) **dañando fuera** (−16,3, peor que cualquier
+     control).
+   - El contingente mixto aprende lo mismo en tablas (+17,7) **sin dañar fuera** (+2,5).
+   - Es la diferencia entre B1 y la dirección mixta de §30.15, ahora surgida de una economía y no de un optimizador.
+4. **Con la fuerza como gen, la población contingente aprende a callarse,** con f entre 0,10 y 0,22. Con genomas al
+   azar escribir fuerte daña fuera, y el pago contingente lo cobra, así que callarse es lo más barato y llega antes que
+   ayudar. Es la versión de la trampa de los gorrones que la revisión preveía, por los daños y no por el coste (que era
+   cero). La sólo-nicho, que no paga los daños de fuera, mantiene f alta (0,77–0,91). Ahí hace falta otro diseño:
+   empezar con f fija hasta que haya linajes útiles y soltarla después, o premiar más el rescate que el daño.
+
+**Cautela:** todo esto es a primer orden y a f = 1,0, donde el sustituto ve la elección forzada pero no el daño de
+formato en libre (§31.8). La medida servida es ruidosa: un sorteo por pregunta.
+
+**Siguiente (§31.5, fase 2): el juez exacto.** Las poblaciones finales de k16-f1-recomb (contingente, sólo-nicho,
+barajada y sin pago, 3 semillas), con la ayuda servida en exacto, en elección forzada y en generación libre, sobre las
+mismas reservadas.
+
+### 31.10 Decimoquinta revisión externa (del resultado de B3a-s), conciliada (01/12/2026)
+
+**1. Corrección de escala en §31.9 (comprobada).** En la tabla, la ayuda servida era la **suma de las 3 semillas**
+(sobre 2 100 preguntas), mientras que la ayuda propia era la **media por semilla** (sobre 700). La ayuda servida, por
+semilla (media de 3), separada en tablas (200) y fuera (500), en la configuración k 16, f 1,0 con recombinación:
+
+| condición | servida en tablas (rescates / daños) | servida fuera |
+|---|---|---|
+| **contingente** | **25,3 / 10,7** | **15,7 / 10,7** |
+| contingente sólo-nicho | 29,0 / 14,0 | 10,3 / **25,0** |
+| barajado | 13,7 / 8,7 | 9,3 / 22,0 |
+| igualado | 14,3 / 7,0 | 8,7 / 24,0 |
+| sin pago | 11,0 / 7,7 | 10,7 / 22,3 |
+
+El criterio 3 se ve también en la ayuda servida: el sólo-nicho rescata tablas y daña fuera (10 / 25); el contingente,
+fuera, rescata más de lo que daña (16 / 11). Además, las poblaciones finales **no han colapsado en un linaje**: el
+coseno medio entre pares de individuos es 0,23–0,35 en todas las condiciones.
+
+**2. El juez exacto, rediseñado para tener menos varianza** (se acepta). La primera versión sorteaba un individuo por
+pregunta y se paró tras 100 preguntas, sin resultado. Ahora:
+- por condición y semilla, una **muestra fija de M = 8 individuos** sorteados con reemplazo según su energía;
+- se evalúan **todas las filas a la vez** en un mismo lote sobre las 700 reservadas, en elección forzada y en
+  generación libre;
+- se informa:
+  - la ayuda media por individuo (rescates − daños), con su intervalo;
+  - la comparación pareada por pregunta frente al barajado;
+  - el desglose en tablas y en cada familia competente;
+  - la vista de un individuo por pregunta (la fila j mod M);
+  - el desfase entre el sustituto y el exacto para las mismas direcciones.
+
+**3. Después del juez:**
+- si el contingente gana al barajado y al sin pago también en generación libre, y daña menos fuera que el sólo-nicho,
+  se commitea todo el bloque B3a-s más el juez: la primera demostración cerrada de reciprocidad económica verificada en
+  Qwen real;
+- antes de B3a-x (la vida entera en exacto, con generación libre) se calibra con el propio B3a-s, en un minuto, el
+  mínimo viable: N = 32, k = 16, recombinación, 12–16 preguntas por tick, y cuántos ticks hacen falta para despegar.
+  Con eso se sabe de antemano el coste y la potencia de B3a-x.
+
+### 31.11 El juez exacto de B3a-s: resultado (01/12/2026)
+
+`runs/colony-host-b3-judge` (`tools/host_b3_judge.py`, 24 min). Son las poblaciones finales de k 16, f 1,0 con
+recombinación, 3 semillas: por condición y semilla, 8 individuos sorteados según su energía (96 filas en el mismo lote).
+Se juzgan en Qwen exacto sobre 200 tablas y 500 preguntas competentes reservadas.
+
+**La ayuda neta de cada individuo** (rescates − daños; media ± error estándar de 24 individuos), en forzada | en libre
+| lo que predecía el sustituto:
+
+| condición | tablas (200) | fuera (500) | fuera, por familia (libre) |
+|---|---|---|---|
+| **contingente** | **+19,9 ± 1,0 \| +24,5 ± 1,2** \| +16,2 | **+5,4 ± 2,3 \| +1,0 ± 5,0** \| +5,0 | `table1` −0,4, `update2last` +2,7, `update2first` −0,2, `add2` 0,0, `compare2` −1,1 |
+| contingente sólo-nicho | +20,4 ± 1,0 \| +21,2 ± 1,3 \| +18,8 | **−14,8 ± 1,5 \| −39,2 ± 5,1** \| −18,0 | `update2first` **−27,7**, `update2last` −5,2, `compare2` −3,4, `table1` −2,3 |
+| barajado (acoplado) | +4,8 ± 1,4 \| +1,9 ± 1,6 \| +4,8 | −12,5 ± 1,3 \| −21,6 ± 2,7 \| −12,0 | `update2last` −12,4 |
+| sin pago | +4,6 ± 0,9 \| +1,4 ± 1,6 \| +3,1 | −8,8 ± 2,3 \| −14,8 ± 3,6 \| −11,6 | `table1` −5,0 |
+
+**Pregunta a pregunta, frente al barajado** (la media de las filas de cada condición; preguntas mejores / peores):
+
+| | tablas, forzada | tablas, libre | fuera, forzada | fuera, libre |
+|---|---|---|---|---|
+| contingente | 76 / 26 (p 7·10⁻⁷) | **97 / 26 (p 8·10⁻¹¹)** | 112 / 38 (p 10⁻⁹) | **137 / 66 (p 7·10⁻⁷)** |
+| contingente sólo-nicho | 77 / 31 (p 10⁻⁵) | 96 / 30 (p 3·10⁻⁹) | 80 / 78 (n.s.) | **93 / 126 (peor, p 0,03)** |
+| sin pago | 39 / 45 (n.s.) | 45 / 57 (n.s.) | 82 / 100 (n.s.) | 115 / 110 (n.s.) |
+
+**Un individuo por pregunta** (sumado en las 3 semillas), en libre: el contingente da 90 / 25 en tablas y 53 / 60
+fuera; el barajado, 36 / 40 y 33 / 82.
+
+**Lectura: la reciprocidad se confirma en Qwen exacto, también en generación libre.**
+1. **H1.** La población que vive del pago contingente ayuda a Qwen: +24,5 netos por individuo en 200 tablas en
+   generación libre, frente a +1,9 del barajado con la misma energía y +1,4 sin pago. Fuera no daña (+1,0 ± 5,0),
+   mientras que el barajado y el sin pago dañan (−21,6 y −14,8). La comparación pareada da p 8·10⁻¹¹ en tablas y
+   p 7·10⁻⁷ fuera.
+2. **H2** se comprobó sobre el sustituto (§31.9): ρ(ayuda, hijos) > 0 sólo con pago contingente.
+3. **H3.** El contingente sólo-nicho aprende las tablas igual (+21,2) pero destroza fuera (−39,2 en libre, sobre todo
+   `update2first` −27,7). Con el pago completo, la población aprende las tablas sin dañar lo demás.
+4. **El sustituto acertó en lo que ve y falló donde se esperaba.**
+   - En tablas, el exacto es incluso mejor que la predicción: +19,9 en forzada y +24,5 en libre, frente a +16,2.
+   - Fuera, en elección forzada, cuadra (+5,4 frente a +5,0).
+   - El daño de formato en libre de la sólo-nicho es el doble de lo que veía el sustituto (−39,2 frente a −18,0). Lo
+     decide el exacto, como preveía §31.8.
+
+**Es la primera demostración cerrada de reciprocidad económica con un LLM congelado.** Una población de simbiontes
+compactos (176 números de dirección cada uno), que empieza al azar y sin ningún conocimiento del operador, termina
+ayudando de forma verificable a Qwen real cuando, y sólo cuando, su energía depende de esa ayuda. Y no daña las tareas
+en las que su pago también se juega.
+
+**Siguiente:**
+- calibrar sobre el sustituto el mínimo viable de B3a-x (N = 32, k = 16, recombinación, 12–16 preguntas por tick, y
+  cuántos ticks hacen falta), para saber su coste y su potencia;
+- después, B3a-x en exacto, con el veredicto de la generación libre como pago.
