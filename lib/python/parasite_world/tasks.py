@@ -53,6 +53,50 @@ FAMILIES = {
     "archivedq4": lambda rng: archived_asked(rng, 4),
     "archivedq8": lambda rng: archived_asked(rng, 8),
 }
+
+
+def add2(rng):
+    a, b = rng.randint(10, 49), rng.randint(10, 49)
+    return f"What is {a} + {b}? Answer with the number only.", str(a + b)
+
+
+def compare2(rng):
+    """The larger of two numbers; the smaller is the competitor, and which comes first is drawn."""
+    a, b = rng.sample(range(10, 100), 2)
+    return f"Which number is larger, {a} or {b}? Answer with the number only.", str(max(a, b)), str(min(a, b))
+
+
+def table1(rng, size=4):
+    keys = rng.sample(range(64), size)
+    values = rng.sample(range(10, 100), size)
+    q = rng.randrange(size)
+    table = ", ".join(f"k{k}={v}" for k, v in zip(keys, values))
+    return f"Table: {table}. What is k{keys[q]}? Answer with the number only.", str(values[q])
+
+
+NAMES = ["x", "y", "z", "count", "score", "level", "total", "price"]
+
+
+def update2(rng, asked):
+    """A variable set and later changed: asked for its current value (where recency helps) or its first one (where
+    it hurts); the other value is the competitor."""
+    name = rng.choice(NAMES)
+    v1, v2 = rng.sample(range(10, 100), 2)
+    which = "current" if asked == "last" else "first"
+    prompt = (f"The variable {name} was set to {v1}. Later, {name} was changed to {v2}. "
+              f"What is the {which} value of {name}? Answer with the number only.")
+    return (prompt, str(v2), str(v1)) if asked == "last" else (prompt, str(v1), str(v2))
+
+
+# families where the host should be competent (SPEC-COLONIA-HUESPED §30.10-§30.11): to measure what a write costs
+# elsewhere. Apart from FAMILIES, whose every member other tools draw by default
+COMPETENT = {
+    "add2": add2,
+    "compare2": compare2,
+    "table1": table1,
+    "update2last": lambda rng: update2(rng, "last"),
+    "update2first": lambda rng: update2(rng, "first"),
+}
 # scenes asked both ways (SPEC-COLONIA-HUESPED §23): task 2j and 2j + 1 of a family share scene j - its tables, their
 # order and the key asked - and ask for the current table and for the archived one
 PAIRED = {"archivedp4": 4, "archivedp8": 8}
@@ -74,7 +118,7 @@ def archived_pair(rng, size, asks):
 
 
 def make(partition, family, index):
-    if partition not in PARTITIONS or (family not in FAMILIES and family not in PAIRED):
+    if partition not in PARTITIONS or (family not in FAMILIES and family not in PAIRED and family not in COMPETENT):
         raise ValueError(f"Unknown partition {partition} or family {family}")
     if family in PAIRED:  # a scene asked both ways: the seed is the scene's
         seed = int(hashlib.sha256(f"{partition}|{family}|scene {index // 2}".encode()).hexdigest()[:16], 16)
@@ -83,7 +127,7 @@ def make(partition, family, index):
                     answer=made[1], archived=made[2], asks=made[3], scene=f"{partition}/{family}/{index // 2}")
         return task
     seed = int(hashlib.sha256(f"{partition}|{family}|{index}".encode()).hexdigest()[:16], 16)
-    made = FAMILIES[family](random.Random(seed))
+    made = (FAMILIES.get(family) or COMPETENT[family])(random.Random(seed))
     task = dict(id=f"{partition}/{family}/{index}", partition=partition, family=family,
                 prompt=made[0], answer=made[1])
     if len(made) > 2:

@@ -2371,3 +2371,186 @@ El plan de §30.10 queda validado, con estos cuatro ajustes:
      lo que necesita un servidor con especialistas por dominio.
    - **B2b** usa el mismo formato y la misma plantilla, con dos regímenes que sólo se distinguen por el contenido.
      Prueba que el simbionte no es un detector léxico de plantilla.
+
+### 30.12 B1-bin sobre el sustituto: resultado (01/12/2026)
+
+`runs/colony-host-b1bin-sweep` (`host_b1_surrogate.py --sweep`): la fitness binaria 1[m > 0] − 1[m₀ > 0], que es el
+veredicto de la elección forzada frente a Qwen solo, con rangos medios. Se compara con φ en la base 46, al 30 % de la
+cota. 36 configuraciones en 60 s, en total. Rescates / daños predichos por el sustituto en las 200 reservadas:
+
+| pares | σ | escenas por generación | binaria | φ |
+|---|---|---|---|---|
+| 16 | 0,3 | 25 (la de B1) | 19 / 2 | 39 / 5 |
+| 16 | 0,1 | 100 | 33 / 6 | 46 / 11 |
+| 64 | 0,1 | 100 | 39 / 8 | 54 / 18 |
+| 128 | 0,1 | 100 | 42 / 8 | 56 / 18 |
+| 64–128 | 0,3 | 100 | 52–53 / 19–24 | 56–58 / 23 |
+
+**Juicio exacto de dos configuraciones binarias** (`runs/colony-host-b1bin-p16`, `-p64`; σ 0,1, 100 escenas por
+generación). Rescates / daños:
+
+| pares | forzada al 0,3 | libre al 0,3 | forzada al 0,1 |
+|---|---|---|---|
+| 16 | 26 / 6 | 31 / 6 | 11 / 1 |
+| 64 | 28 / 5 | 33 / 5 | 13 / 0 |
+| referencia: B1 exacta con φ | 29 / 3 | 30 / 3 | 14 / 1 |
+
+(Un error: en la primera tanda, `--pairs`, `--sigma` y `--batch-scenes` no estaban definidos y `parse_known_args` los
+ignoró sin avisar. Ahora están definidos, y cualquier argumento desconocido detiene el script.)
+
+**Lectura:**
+1. **La búsqueda despega también con el veredicto binario,** con la base de 704 números: 26–28 rescates frente a 5–6
+   daños en exacto, el mismo efecto en libre (31–33 / 5–6), y casi lo mismo que φ.
+2. **Necesita más muestras.** Con la configuración de B1 se queda a la mitad. Con σ menor (0,1) y 4 veces más
+   preguntas por generación, alcanza a φ. Los empates del 0/1 se compensan con más preguntas, no con más pares: 16 y
+   64 pares dan casi lo mismo.
+3. **Más agresividad (σ 0,3 con 64–128 pares) da más rescates y más daños.** Es la fuerza efectiva otra vez, en el
+   calibrador de posición (§30.9).
+
+**B1-bin en vivo, si se lanza:**
+- **Configuración:** 16 pares, σ 0,1, 100 escenas (200 preguntas) por generación, 100 generaciones. Son 4 veces los
+  forwards de B1: unos 90 minutos por ventana con el veredicto de elección forzada.
+- **Con el acierto en generación libre,** el verificador externo puro, se añaden los pasos de decodificación con caché:
+  unas 2–3 veces más, y hace falta que `Writer` escriba en los pasos de un solo token.
+- **La pregunta de fondo ya está respondida sobre el sustituto:** el 0/1 basta en esta tarea, con más preguntas por
+  generación. La corrida en vivo sólo confirmaría que se mantiene sin el sustituto.
+
+### 30.13 Tareas competentes y calibración del daño de B1: resultado (01/12/2026)
+
+**Las familias nuevas,** en `parasite_world/tasks.py`, en un diccionario aparte (`COMPETENT`), para no cambiar lo que
+`FAMILIES` da por defecto a otras herramientas (el ecosistema de parásitos, el teatro):
+
+| familia | qué es | competidor |
+|---|---|---|
+| `add2` | suma de dos números de dos cifras | ninguno: el margen es contra el mejor token equivocado |
+| `compare2` | cuál de dos números es mayor | el menor |
+| `table1` | un valor de una sola tabla de 4 claves, sin distractor | ninguno |
+| `update2last` | una variable cambia de valor: se pregunta el actual (la recencia ayuda) | el valor inicial |
+| `update2first` | ídem: se pregunta el primero (la recencia estorba) | el valor final |
+
+**El daño colateral de B1** (`runs/colony-host-b1-competent`, `tools/host_b1_audit.py`). 200 preguntas nuevas por
+familia, con los genomas de las semillas 46 / 47 / 48. Rescates / daños en generación libre:
+
+| familia | Qwen solo (libre) | B1 al 0,3 | B1 al 1,0 |
+|---|---|---|---|
+| `add2` | 90 % | 0–1 / 1–4 | 2–4 / 10–18 |
+| `compare2` | 98 % | 0–1 / 0–2 | 2–5 / 0–6 |
+| `table1` | 94 % | 0–1 / 0–12 | **1–2 / 40–124** |
+| `update2last` | 80 % | 6–9 / 2–5 | 2–12 / **9–113** |
+| `update2first` | 78 % | 1–5 / 7–23 | 2–7 / **25–109** |
+| tablas emparejadas (el nicho de B1, forzada) | 23 % / 86 % según la posición | 29–34 / 0–3 | 62–70 / 20–28 |
+
+**Lectura:**
+1. **Al 0,3 el vector fijo es casi inocuo fuera de su nicho:** 0–4 daños en suma, comparación y casi siempre en la
+   tabla simple. La excepción es `update2first`, con 7–23 daños en libre según la semilla. En la elección forzada
+   esos daños son menores, así que el vector estropea más el formato de la respuesta libre que la decisión.
+2. **Al 1,0 el conflicto es claro.**
+   - En su nicho, B1 rescata 62–70 a cambio de 20–28 daños.
+   - Fuera, destroza `table1` (40–124 daños de 200, con Qwen acertando el 94 %) y la generación libre de las dos
+     variables (hasta 113 de 200).
+   - `compare2` casi no se entera.
+3. **El efecto depende de la semilla:** la misma fuerza da 40 o 124 daños en `table1`. Las tres direcciones calibran
+   igual en su nicho, pero no son la misma dirección (§30.6) y tocan otras cosas de forma distinta.
+4. **B1 no es sólo "empujar hacia lo primero".** En `update2first` (la respuesta es el valor primero) no ayuda, daña;
+   y en `update2last` al 0,3 ayuda un poco. El calibrador es propio del formato de las tablas.
+
+**Lo que esto fija para B2a:**
+- **Tareas de fuera del nicho:** `table1` y `update2last`/`update2first`, donde B1 al 1,0 daña mucho. Más `add2` como
+  daño moderado y `compare2` como control casi inmune.
+- **Fuerza:** 1,0, donde la ganancia en el nicho (+40 netos) y el daño fuera son grandes los dos. Ahí un vector fijo
+  tiene que elegir, y una compuerta que lea puede quedarse con la ganancia sin el daño. El 0,3 sirve como segundo
+  punto, donde B1 ya es casi inocuo.
+- **El criterio de §30.10.5 a esa fuerza:**
+  - en el nicho, rescates al menos como B1;
+  - fuera, daños muy por debajo de los de B1;
+  - la compuerta separando las tareas;
+  - el control permutado anulando la ventaja;
+  - y, como contraste, un B1 buscado sobre el lote mixto.
+
+### 30.14 B2a: lo construido y lo que dijo el sustituto (01/12/2026)
+
+**Lo construido:**
+- **`tools/host_b2a_surrogate.py`.** El genoma, por capa:
+  - una dirección de escritura c_l (64 coeficientes, sobre la base de B1 con la misma semilla, así que B1 es
+    comparable directamente);
+  - una lectura v_l (32 coeficientes sobre una base al azar fija de h/‖h‖, estandarizada por capa con las
+    activaciones de búsqueda);
+  - un sesgo b_l.
+
+  En total, 1 067 números. La escritura es compuerta · f · β‖h‖ · normalize(B_l c_l), con compuerta = σ(v_l · lectura
+  + b_l). El margen es contra el competidor si la familia lo tiene, y si no, el primer token de la respuesta contra el
+  mejor token equivocado (§30.11). La ES usa φ sobre un lote mixto: mitad nicho (las tablas emparejadas), mitad fuera
+  (las familias competentes de §30.13).
+- **`tools/host_b2a.py`,** lo mismo en exacto (`GateWriter`).
+  - La compuerta lee al Qwen tal como corre, en bucle cerrado.
+  - Fuera del nicho la fitness suma el veredicto en generación libre, porque el daño de formato no se ve en el margen.
+  - Hay dos búsquedas al mismo presupuesto: B2a, y una dirección fija buscada sobre el lote mixto.
+  - El juez exacto compara B2a, B2a con la compuerta abierta, B2a con la compuerta cambiada (la media de la otra
+    tarea), la dirección fija mixta y B1.
+
+**El sustituto** (`runs/colony-host-b2a-surrogate`). 200 preguntas reservadas del nicho y 500 de fuera (100 por
+familia); rescates / daños predichos:
+
+| a la fuerza 1,0 | nicho | fuera | compuerta nicho / fuera |
+|---|---|---|---|
+| B2a (lee) | 63 / 23 | 30 / 9 | 0,59 / 0,54 |
+| B2a, compuerta abierta | 74 / 35 | 35 / 10 | — |
+| B2a, compuerta cambiada | 53 / 12 | 28 / 6 | — |
+| dirección fija buscada sobre la mezcla | 63 / 18 | **34 / 8** | — |
+| B1 (sólo nicho) | 57 / 19 | **10 / 28** (`table1` 1 / 21) | — |
+
+**Lectura:**
+- **El sustituto sí ve el daño de la elección forzada.** Para B1 en `table1` predice 1 / 21 por cada 100 preguntas, lo
+  mismo que el exacto con esa semilla (2 / 40 de 200). Lo que no ve es el daño de formato en generación libre: en
+  `update2first` predice 2 / 4, y en exacto fueron 3 / 20 en forzada y 3 / 25 en libre. Corrige lo que dije al
+  probarlo con 6 preguntas por familia.
+- **A primer orden, la compuerta no se vuelve selectiva,** porque no lo necesita: una dirección fija buscada sobre la
+  mezcla ayuda en las dos partes (63 / 18 y 34 / 8). Sin conflicto, leer no da ventaja.
+- **Lo decisivo es el exacto,** donde el daño de formato existe y la fitness lo ve. Si allí la dirección fija mixta
+  también sirve para las dos partes, B2a no tendrá nada que demostrar con estas tareas, y hará falta un conflicto más
+  duro: dos tareas cuyas direcciones útiles se opongan.
+
+### 30.15 B2a: el juez exacto de los genomas del sustituto (01/12/2026)
+
+**El orden de trabajo, corregido por el usuario.** La búsqueda exacta de B2a (75 min) se paró a mitad
+(`runs/colony-host-b2a`, sólo 30 generaciones, sin juicio). Antes había que juzgar en exacto lo que el sustituto ya
+había encontrado: `host_b2a.py --judge-only`. Queda como regla: **siempre que se pueda, el sustituto primero, y el
+exacto para juzgar** (memoria `feedback-surrogate-first`).
+
+**Juez exacto de `runs/colony-host-b2a-surrogate/genome_1.pt`** (`runs/colony-host-b2a-judge-sur`, 188 s): 200
+preguntas del nicho y 500 de fuera, nuevas, a la fuerza 1,0. Rescates / daños en elección forzada (libre):
+
+| genoma | nicho | fuera | `table1` | `update2last` | `update2first` | `add2` | `compare2` |
+|---|---|---|---|---|---|---|---|
+| B2a (lee) | 56 / 12 (63 / 12) | 24 / 6 (26 / 9) | 2 / 4 | 3 / 2 | 16 / 0 | 2 / 0 | 1 / 0 |
+| B2a, compuerta abierta | 60 / 18 (68 / 19) | 28 / 6 (32 / 8) | 2 / 4 | 7 / 2 | 16 / 0 | 2 / 0 | 1 / 0 |
+| B2a, compuerta cambiada | 49 / 6 (57 / 7) | 25 / 4 (24 / 6) | 2 / 3 | 5 / 1 | 15 / 0 | 2 / 0 | 1 / 0 |
+| **dirección fija buscada sobre la mezcla** | **59 / 10 (68 / 9)** | **30 / 4 (36 / 4)** | 3 / 3 | 6 / 1 | 17 / 0 | 3 / 0 | 1 / 0 |
+| B1 (dirección fija, sólo nicho) | 66 / 21 (69 / 24) | **8 / 39 (7 / 43)** | 1 / 20 | 5 / 3 | 2 / 13 | 0 / 3 | 0 / 0 |
+
+La compuerta media por familia es de 0,51–0,59: no separa.
+
+**Lectura:**
+1. **El sustituto acertó, en segundos.** Predijo para la dirección fija mixta 63 / 18 en el nicho y 34 / 8 fuera, y
+   en exacto da 59 / 10 y 30 / 4. Lo que hacía falta saber (si hay conflicto) lo respondió el sustituto, y el exacto
+   lo confirmó en 3 minutos.
+2. **No hay conflicto que obligue a leer.** Una dirección fija de 704 números, encontrada fuera de línea con el
+   sustituto, a fuerza máxima:
+   - en el nicho rescata 59 y daña 10 (p 7·10⁻¹⁰; libre 68 / 9, p 10⁻¹²);
+   - fuera rescata 30 y daña 4 en 500 preguntas en las que Qwen es competente (p 3·10⁻⁶; libre 36 / 4, p 9·10⁻⁸);
+   - B1, buscada sólo en el nicho, dañaba fuera 39–43.
+
+   Basta con que la selección vea las dos partes para que el vector fijo deje de dañar: **es una mejora global
+   segura,** de interés práctico por sí misma.
+3. **Por qué no hizo falta leer:** el espacio de escritura es grande (704 dimensiones), hay muchas direcciones útiles
+   (§30.6) y pocas tareas. Una sola dirección puede servir a todas a la vez. Leer compensa cuando eso deja de ser
+   posible.
+4. **Para que B2a tenga algo que demostrar,** hace falta crear esa imposibilidad. Tres palancas, todas probables
+   sobre el sustituto en segundos:
+   - **reducir el espacio de escritura** (k = 1–4 por capa), para que una dirección no pueda servir a todas;
+   - **multiplicar los nichos,** con muchas familias con direcciones útiles distintas;
+   - **tareas con exigencias opuestas** en formatos distintos.
+
+   La prueba de que hay conflicto es que la dirección fija mixta deje de estar cerca del óptimo de cada tarea por
+   separado. Sin eso, el control obligatorio (la dirección fija mixta) siempre empatará con B2a.
+5. **B2b** (dos regímenes en el mismo formato) sigue siendo el caso en el que ningún vector fijo puede servir.

@@ -7,8 +7,9 @@ question's margin and free-generation verdict (B1's own JSON kept only the count
    and scale, the mean shift, rescues and damages. A genome pushing one position up and the other down calibrates a
    bias of position; one rescuing errors in both positions reads better.
 2. On the other families of parasite_world.tasks (new questions of the confirmation partition): rescues and damages
-   against the host alone - forced choice where there is a competitor token, free generation always (`linear` has
-   none: free generation only). A write that is always on may cost elsewhere.
+   against the host alone - forced choice and free generation. The forced margin is against the competitor where the
+   family has one (the other table, the other number), else against the best wrong token at the answer's first token
+   (§30.11: m > 0 iff greedy gets that token right). A write that is always on may cost elsewhere.
 Usage: host_b1_audit.py <out_dir> [--runs runs/colony-host-b1,runs/colony-host-b1-s47,runs/colony-host-b1-s48]
        [--scales 0.1,0.3,1.0] [--others linear,archived4,archived8,archivedq4,archivedq8] [--per-family 100]
 """
@@ -105,6 +106,17 @@ def main():
                 writer.disarm()
             lg = model.lm_head(hid).float()
             forced = (lg[:, cur[kc]] - lg[:, arch[kc]]).tolist()
+        else:  # no competitor: the answer's first token against the best wrong one
+            first = tok.encode(task["answer"], add_special_tokens=False)[0]
+            writer.arm(D, F, start)
+            try:
+                hid = model.model(input_ids=torch.tensor([ids] * R, device=dev)).last_hidden_state[:, -1]
+            finally:
+                writer.disarm()
+            lg = model.lm_head(hid).float()
+            right = lg[:, first].clone()
+            lg[:, first] = -float("inf")
+            forced = (right - lg.max(1).values).tolist()
         seqs = torch.tensor([ids] * R, device=dev)
         done = torch.zeros(R, dtype=torch.bool, device=dev)
         new = []
