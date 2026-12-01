@@ -36,7 +36,7 @@ from .world import OTHERS0, OUT_C, P_C, PUBLISH
 @triton.jit
 def _decide(Bases, Alive, Running, Node, Energy, Age, Species, Code, Explore, Given, Received, Mem, Z, Out,
             R, Rprev, Emean, Count, Field, Nbr, Wn, Depth, SourceNode, Storage, Ptab, Rkey, Clock, seedkey, s_eps,
-            SharedS, SharedW, Source, Writes, Mute, Scripted, Read, Presence, Q, WBuf, Gate, AccS, AccW, PMu, PIsd,
+            SharedS, SharedW, Source, Writes, Mute, Quiet, Read, Presence, Q, WBuf, Gate, AccS, AccW, PMu, PIsd,
             Blind, Pres, Local, LocalS, LocalW, clip, M, N, G, node_cap, slots, OUTC: tl.constexpr, PUB: tl.constexpr, KK: tl.constexpr,
             TILE: tl.constexpr, TRACE: tl.constexpr, ONE_WORLD: tl.constexpr, ADAPT: tl.constexpr,
             OTH: tl.constexpr, LOOPS: tl.constexpr):
@@ -127,7 +127,7 @@ def _decide(Bases, Alive, Running, Node, Energy, Age, Species, Code, Explore, Gi
 
     # publishing (World._publish): the gate times the write keys, the content in four values, in fixed point
     wk = _softmax_slots(_dot(c1 * _signed_scale(s, 4), Bases, 6) + _dot(c2 * _signed_scale(s, 4, 32), Bases, 7), slots)
-    speaks = live & (tl.load(Writes + wid, live, 0) != 0) & (tl.load(Mute + i, live, 0) == 0) &         (tl.load(Scripted + i, live, 0) == 0)
+    speaks = live & (tl.load(Writes + wid, live, 0) != 0) & (tl.load(Mute + i, live, 0) == 0) &         (tl.load(Quiet + i, live, 0) == 0)
     weight = tl.where(speaks[:, None], tl.sigmoid(_column(out, PUB))[:, None] * wk, 0.)
     tl.store(WBuf + i[:, None] * 32 + k[None, :], weight, live[:, None])
     tl.store(Gate + i, tl.sum(weight, 1), live)
@@ -163,7 +163,7 @@ def decide(world):
         w.bases, w.alive, w.running, w.node, w.energy, w.age, w.species, w.code, w.explore, w.given, w.received,
         w.mem, w.ztrace, w.out, w.R, w.R_prev, w.emean, w.count, w.field, nbr32(w), w.g.w, w.g.depth, w.source_i8,
         w.cw["storage"], w.ptab, w.rkey, w.clock, w.seedkey, S_EPS, w.shared_s, w.shared_w, w.source, w.writes_i8,
-        w.mute, w.scripted, w.read, w.presence, w.qbuf, w.wbuf, w.gate, w.acc_s_fx, w.acc_w_fx,
+        w.mute, w.quiet, w.read, w.presence, w.qbuf, w.wbuf, w.gate, w.acc_s_fx, w.acc_w_fx,
         w.p_mu, w.adapted_scale() if w.adapting else w.p_mu, w.blind, w.pres, w.local_i8, w.local_s, w.local_w, float(w.ADAPT_CLIP * w.ph.adapt_gain), w.M, w.N, w.G,
         float(w.ph.node_cap), int(w.ph.shared_slots), OUTC=OUT_C, PUB=PUBLISH, KK=w.g.nbr.shape[1], TILE=TILE,
         TRACE=True, ONE_WORLD=w.N % TILE == 0, ADAPT=w.adapting, OTH=OTHERS0, LOOPS=int(w.ph.loops))

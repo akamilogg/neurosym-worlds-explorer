@@ -35,6 +35,21 @@ CHANNELS = ("shared", "silent", "shuffled", "off", "local")
 assert ACTIONS.index("reproduce") == 4 and ACTIONS.index("cross") == 5  # what World._reproduce reads
 S_TRANSFER = 101
 S_HAZARD = 102
+S_ROLE = 103
+# the reference roles of the network's calibration (SPEC-COLONIA-EN-RED §8, RN0), per individual and inherited by its
+# children: an operator's instrument, as World.policy is; 0 the world's policy (or the network) decides
+(ROLE_BASE, ROLE_RELAY, ROLE_RELAY_SIGNAL, ROLE_RELAY_ENERGY, ROLE_BASE_EMIT, ROLE_SHUTTLE, ROLE_MIGRANT,
+ ROLE_DIFFUSE) = range(7, 15)
+ROLES = {ROLE_BASE: "base", ROLE_RELAY: "relay (route)", ROLE_RELAY_SIGNAL: "relay (towards signal 0)",
+         ROLE_RELAY_ENERGY: "relay (towards energy)", ROLE_BASE_EMIT: "base, emitting", ROLE_SHUTTLE: "shuttle",
+         ROLE_MIGRANT: "migrant", ROLE_DIFFUSE: "diffusing on a network"}
+# where energy came from (SPEC-COLONIA-EN-RED §5), per class: basal, initial reserves, bootstrap injections, and the
+# peripheral one by where it is and how it got there - outside the basal region by its relay depth (0-3+: consecutive
+# gifts by residents towards the base since it was eaten or carried), inside it by how it crossed (in a body, or by a
+# gift at that relay depth)
+O_BASAL, O_INIT, O_BOOT, O_OUT, O_BODY, O_GIFT = 0, 1, 2, 3, 7, 8
+NCLS, DEPTHS = 12, 4
+CATEGORIES = ("basal", "initial", "bootstrap", "peripheral")
 FX = 2. ** 32
 
 
@@ -169,12 +184,30 @@ class ColonyPhysics(Physics):
     # the percepts and the code give and L a matrix of the world's (weights tied across passes: depth without more
     # genome); 1 - the network as always
     loops: int = 1
+    # the base (SPEC-COLONIA-EN-RED §4.1), per world: patch 0 (one end of the way) always gets this fraction of the
+    # flux, and the rest is shared as before (the draw among all the patches, the base included, unchanged). 0: the
+    # patches as they were, exactly
+    basal_flux: float = 0.0
+    # the dissipation law (SPEC-COLONIA-EN-RED §16), per world. Energy is free (a node's stock), a body's reserve, or
+    # embodied in its structure (`structure`, m0, the same for every body); every process degrades a share of what it
+    # handles into heat, by its kind and never by who does it:
+    # - keeping a body costs metabolism x (m0 + E) x [relief_floor + (1 - relief_floor) s] a tick, s = 1 / (1 +
+    #   company_relief company) the share of its surface exposed: contact shelters the surface, not the inside;
+    # - moving a hop costs transfer_loss x (m0 + E): the same share a gift loses a hop;
+    # - a child is built at build_efficiency: of what its parents hand over, m0 / build_efficiency makes its
+    #   structure (m0 of it stays in it, the rest is heat) and the rest is its reserve;
+    # - a body that dies goes back to its node's stock, structure and reserve (a debt paid from the structure).
+    # structure 0: none of it (the physics as it was). relief_floor alone: only the floor, on the physics as it was
+    relief_floor: float = 0.0
+    structure: float = 0.0
+    build_efficiency: float = 0.9
 
 
 COLONY = tuple(f.name for f in fields(ColonyPhysics) if f.name not in {g.name for g in fields(Physics)})
 COLONY_PER_WORLD = ("flux", "resource_decay", "uptake", "uptake_efficiency", "storage", "transfer_loss", "contrast",
                     "credit_loss", "company_relief", "hazard", "coop_uptake", "signal_log", "adapt", "presence",
-                    "presence_senses", "presence_fed", "draft", "presence_move")
+                    "presence_senses", "presence_fed", "draft", "presence_move", "basal_flux",
+                    "relief_floor", "structure", "build_efficiency")
 COLONY_STRUCTURAL = tuple(n for n in COLONY if n not in COLONY_PER_WORLD)
 
 
@@ -413,8 +446,9 @@ class ColonyWorld(World):
     SLOT_STATE = ("alive", "node", "age", "energy", "eta", "explore", "species", "code", "code_birth", "ztrace", "mem",
                   "read", "presence", "gate", "last_a", "elig", "base_r", "a", "uid", "parent", "lineage", "born",
                   "out", "eps", "given", "received", "e_mark", "repro_given", "qbuf", "wbuf", "wbuf_prev", "wuid",
-                  "wuid_prev", "ate", "credited", "given_total")
-    WORLD_STATE = ("R", "R_prev", "shared_s", "shared_w", "p_mu", "p_m2", "p_k")
+                  "wuid_prev", "ate", "credited", "given_total", "role", "loaded", "anchor", "anchor_t", "orig",
+                  "ate_total", "recv_total", "relay_t", "orig_S")
+    WORLD_STATE = ("R", "R_prev", "shared_s", "shared_w", "p_mu", "p_m2", "p_k", "orig_R", "relay_tR", "conduct")
     # the host's buffers a world without host never uses: freed (they are ~9 MB a world)
     UNUSED = ("mu", "var", "norm", "prev", "raw", "delta", "applied", "delta_fx", "deposit_fx", "x_pre", "cov",
               "contrib", "price", "after", "price_fx", "w_read", "w_start", "twin_occupancy", "occupancy", "scale",
@@ -576,6 +610,56 @@ class ColonyWorld(World):
             self.ledger[k] = torch.zeros(self.B, device=device, dtype=torch.float64)
         if ph.learn_every < 0 or ph.period < 1:
             raise ValueError("learn_every >= 0 and period >= 1")
+        # the base (SPEC-COLONIA-EN-RED §4.1): what patch 0 (or source A) gets of the flux in any period
+        self.basal_on = any(p.basal_flux > 0 for p in phs)
+        if any(not 0 <= p.basal_flux <= 1 for p in phs):
+            raise ValueError("basal_flux: a fraction of the flux")
+        self.basal_inject = (self.patch_inject[0] if self.patch_inject is not None else self.inject_a).clone()
+        # the reference roles (SPEC-COLONIA-EN-RED §8): per individual, inherited; what a role forces this tick (-2: not
+        # forced; -1: forced to stay, or to give nothing; else the node)
+        self.role = z(M, dtype=torch.long)
+        # who acts by a rule (a script, a role, a policy that is not the network's) and so neither publishes nor pays
+        # for it: set before each tick's decisions, read by the decision (World._publish, fused.decide)
+        self.quiet = z(M, dtype=torch.bool)
+        self.loaded = z(M, dtype=torch.bool)
+        self.roles_on = False
+        self.diffuse_net = None
+        # the acquired conductance (SPEC-COLONIA-HUESPED §3), per world, node and way (its neighbours, then itself): an
+        # exponential average, over `conduct_tau` ticks, of the energy given along it per tick (enable_conduction)
+        self.conducting = False
+        self.conduct = z(self.B, G, self.g.nbr.shape[1] + 1)
+        # what a captured tick bakes in: Python flags read while capturing. Every method that changes one counts a
+        # new version, and colony_world.run.Ticker captures anew when the version it captured is not the world's
+        self.graph_version = 0
+        self.force_move_to = torch.full((M,), -2, device=device, dtype=torch.long)
+        self.force_give_to = torch.full((M,), -2, device=device, dtype=torch.long)
+        self.force_give = z(M)
+        # the instruments of SPEC-COLONIA-EN-RED §5-§7 (enable_origin, block_edges): each one's energy and each node's
+        # stock by class of origin, where each one settled and since when, what it ate and received in its life
+        self.origin_on = False
+        self.blocking = False
+        self.orig = z(M, NCLS, dtype=torch.float64)
+        self.orig_R = z(self.B, G, NCLS, dtype=torch.float64)
+        self.anchor = z(M, dtype=torch.long)
+        self.anchor_t = z(M, dtype=torch.long)
+        self.ate_total, self.recv_total = z(M), z(M)
+        # when each one, and each node's stock, last received relayed energy (depth >= 1): a depth older than
+        # relay_window ticks lapses to 0 (§6, the chain's window)
+        self.relay_t = z(M, dtype=torch.long)
+        self.relay_tR = z(self.B, G, dtype=torch.long)
+        self._birth_ctx = "reproduce"
+        # the dissipation law (§16): which worlds have the floor, which the whole law; the structure's classes of origin
+        self.floored = any(p.relief_floor > 0 for p in phs)
+        self.lawful = any(p.structure > 0 for p in phs)
+        for q in phs:
+            if q.structure < 0 or not 0 <= q.relief_floor <= 1 or not 0 < q.build_efficiency <= 1:
+                raise ValueError("structure >= 0, relief_floor in [0, 1], build_efficiency in (0, 1]")
+            if q.structure > 0 and min(q.rep_threshold, q.cross_threshold) / 2 <= q.structure / q.build_efficiency:
+                raise ValueError("a child's structure must be affordable by anyone who may reproduce")
+        self.orig_S = z(M, NCLS, dtype=torch.float64)
+        if self.lawful:  # the founders' structures were put in with them
+            self.ledger["debt"] = torch.zeros(self.B, device=device, dtype=torch.float64)
+            self.ledger["injected"] += (self.cw["structure"].double() * self.alive.view(self.B, self.N).sum(1))
 
     def forward(self, x, species, code):
         """The individuals' network: the generator's, looped if the physics says so (§17.14)."""
@@ -583,8 +667,21 @@ class ColonyWorld(World):
             return looped_forward(self.gen, self.loop_L, self.ph.loops, x, species, code)
         return self.gen.forward(x, species, code)
 
+    @torch.inference_mode()
+    def state(self):
+        """As World.state, with the ledgers and gatherings of origin (SPEC-COLONIA-EN-RED §5) when they are kept."""
+        st = super().state()
+        if self.origin_on:
+            st["origin"] = {d: {k: v.clone() for k, v in getattr(self, d).items()} for d in ("oled", "oobs")}
+        return st
+
     def restore(self, st):
         """As World.restore; a state saved before the presence field (§17.8) has fewer outputs: they go first."""
+        if "origin" in st and self.origin_on:
+            with torch.inference_mode():
+                for d, kv in st["origin"].items():
+                    for k, v in kv.items():
+                        getattr(self, d)[k].copy_(v)
         t = st["tensors"]
         if "out" in t and t["out"].shape[1] < OUT_C:
             t = dict(t)
@@ -606,13 +703,28 @@ class ColonyWorld(World):
         return acc.float() / FX
 
     def total_energy(self):
-        """What lives in each world: its individuals' energy and the resource in its nodes."""
-        return (self.energy * self.alive).double().view(self.B, self.N).sum(1) + self.R.double().sum(1)
+        """What lives in each world: its individuals' energy and the resource in its nodes (and, under the dissipation
+        law, the energy embodied in its living bodies)."""
+        total = (self.energy * self.alive).double().view(self.B, self.N).sum(1) + self.R.double().sum(1)
+        if self.lawful:
+            total = total + self.cw["structure"].double() * self.alive.view(self.B, self.N).sum(1)
+        return total
 
     def expected_energy(self):
-        """The ledger since the world was made (P4 with sources and losses)."""
+        """The ledger since the world was made (P4 with sources and losses; under the law, a death's debt the
+        structure could not pay is counted as made)."""
         lg = self.ledger
-        return lg["injected"] + lg["supplied"] - lg["costs"] - lg["lost"] - lg["dissipated"]
+        out = lg["injected"] + lg["supplied"] - lg["costs"] - lg["lost"] - lg["dissipated"]
+        return out + lg["debt"] if "debt" in lg else out
+
+    @torch.inference_mode()
+    def declare_energy(self):
+        """The ledger restarted from what each world holds now: its whole energy, the structure of the living
+        included, counted as put in (§16.3: a world copied from a checkpoint into the law declares its bodies)."""
+        for k in self.ledger:
+            if k != "credit":
+                self.ledger[k].zero_()
+        self.ledger["injected"].copy_(self.total_energy())
 
     def place(self, nodes, worlds=None):
         """Puts the living of the given worlds (all by default) on `nodes` (a founders' group, §6), filling each node
@@ -679,7 +791,7 @@ class ColonyWorld(World):
         values; summed per world in fixed point, joining the state at the end of the tick."""
         wid = self.wid
         live = self.alive & self.running[wid]
-        speaks = live & self.writes[wid] & ~self.mute & ~self.scripted
+        speaks = live & self.writes[wid] & ~self.mute & ~self.quiet
         weight = torch.sigmoid(self.out[:, PUBLISH])[:, None] * wk * speaks[:, None]
         content = torch.tanh(self.out[:, PUBLISH + 1:PUBLISH + 5])
         self.wbuf.copy_(weight)
@@ -771,6 +883,8 @@ class ColonyWorld(World):
             self._local()
         if self.adapting:
             self._adapt()
+        p = self.policy[self.wid]
+        self.quiet.copy_(self.scripted | (self.role > 0) | ((p >= 1) & (p <= 5)))
         if self.kernels:
             from . import fused
             self._neighbourhood()
@@ -802,6 +916,8 @@ class ColonyWorld(World):
         others or who eats, is the world's presence physics), else by chance. Never gives, emits, publishes,
         reproduces nor crosses: it measures whether those same individuals live."""
         p = self.policy[self.wid]
+        if self.roles_on:  # a migrant (SPEC-COLONIA-EN-RED §8, (c)) follows who eats, as policy 3
+            p = torch.where(self.role == ROLE_MIGRANT, 3, p)
         # policy 5: one slot in four scouts (explores), the rest wait for the cue
         scout = (torch.arange(self.M, device=self.dev) % self.N) % 4 == 0
         p = torch.where(p == 5, torch.where(scout, 2, 4), p)
@@ -823,6 +939,382 @@ class ColonyWorld(World):
         net = p == 6  # the genome decides, but gives, reproduces and crosses as the rules do: never
         rule = torch.where(net[:, None] & ~((cols == 1) | (cols == 4) | (cols == 5)), o, rule)
         o.copy_(torch.where(on[:, None], rule, o))
+        if self.roles_on:
+            self._roles()
+
+    def _roles(self):
+        """The reference roles of SPEC-COLONIA-EN-RED §8, through the outputs a genome sets and, where a role needs a
+        place the outputs cannot name (a route's next node), through what it forces on give() and move(). Every role
+        reproduces by one rule - whenever the physics lets it (energy above rep_threshold, room on its node) - and
+        never crosses; its children have its role.
+        - base (and base, emitting: it also emits signal 0): stays; if its node is full and it could reproduce, it moves
+          to a node of the basal region next to it with room;
+        - relay (route): stays and gives `relay_give` of its energy each tick to its route's next node towards the base;
+        - relay (towards signal 0 / towards energy): stays and gives `relay_give` of its energy each tick where
+          World.give sends it, its destination weighed by `role_gain` times the signal 0 / the others' mean energy there;
+        - shuttle: loaded (energy >= shuttle_load, until <= shuttle_unload) it goes home along the route and, at the
+          basal region's edge, gives `shuttle_give` of its energy each tick into it; unloaded it stays where there is
+          food outside the region, else goes to a neighbour's food outside it, else out along the way to the far
+          patch;
+        - migrant: policy 3;
+        - diffusing (§16.9): stays (and, in the basal region, spreads as the base does) and gives to the poorest
+          occupied node it has an edge to within its world's network (`diffuse_net`, (B, G): the operator's mask, or
+          every node - then all it uses is local: who is there, which the presence field shows, and their mean
+          energy, which giving reads), when that node's mean energy is below its own, `diffusion` x the difference:
+          transport down the gradient, either way the edges allow."""
+        G, wid, node, ph = self.G, self.wid, self.node, self.ph
+        r = self.role
+        has = r > 0
+        o = self.out
+        rule = torch.full_like(o, -30.)
+        rule[:, 9:13] = o[:, 9:13]
+        mig = r == ROLE_MIGRANT
+        rule = torch.where(mig[:, None], o, rule)
+        rule[:, 4] = 30.  # reproduce whenever one can
+        rule[:, 5] = -30.
+        rule[:, 2] = torch.where(r == ROLE_BASE_EMIT, 30., torch.where(mig, rule[:, 2], -30.))
+        local = (r == ROLE_RELAY_SIGNAL) | (r == ROLE_RELAY_ENERGY)
+        rule[:, 1] = torch.where(local, math.atanh(self.relay_give), rule[:, 1])
+        rule[:, 6] = torch.where(local, 0., rule[:, 6])
+        rule[:, 7] = torch.where(r == ROLE_RELAY_ENERGY, self.role_gain, torch.where(local, 0., rule[:, 7]))
+        rule[:, 8] = torch.where(r == ROLE_RELAY_SIGNAL, self.role_gain, torch.where(local, 0., rule[:, 8]))
+        o.copy_(torch.where(has[:, None], rule, o))
+        fm = torch.where(has & ~mig, -1, -2)  # every role but the migrant stays, unless below
+        fg = torch.where(has & ~mig & ~local, -1, -2)  # and gives nothing, unless below (the local relays: give())
+        fv = torch.zeros_like(self.force_give)
+        # a base whose node is full moves, to reproduce, to a node of the region next to it with room
+        gnode = wid * G + node
+        count = self.count.view(-1)
+        nb = self.g.nbr[node]
+        nbok = self.g.valid[node] & self.habitat[nb]
+        base = (r == ROLE_BASE) | (r == ROLE_BASE_EMIT) | ((r == ROLE_DIFFUSE) & self.basal_region[node])
+        crowded = base & (count[gnode] >= ph.node_cap) & (self.energy > self.q("rep_threshold"))
+        room = nbok & self.basal_region[nb] & (count[wid[:, None] * G + nb] < ph.node_cap) & (nb != node[:, None])
+        u = self._u(S_ROLE, self.rkey, nb.shape[1])
+        pick = nb.gather(1, torch.where(room, u, -1.).argmax(1, keepdim=True)).squeeze(1)
+        fm = torch.where(crowded & room.any(1), pick, fm)
+        # diffusing: to the poorest occupied neighbour within the network, by the difference
+        dif = r == ROLE_DIFFUSE
+        if self.diffuse_net is not None:
+            em = self.emean.view(-1)[wid[:, None] * G + nb]
+            ok = nbok & self.diffuse_net[wid[:, None], nb] & (count[wid[:, None] * G + nb] > 0) & (nb != node[:, None])
+            low, at = torch.where(ok, em, float("inf")).min(1)
+            E0 = self.energy.clamp_min(1e-12)
+            down = dif & ok.any(1) & (low < self.energy)
+            fg = torch.where(down, nb.gather(1, at[:, None]).squeeze(1), torch.where(dif, -1, fg))
+            fv = torch.where(down, (self.diffusion * (self.energy - low) / E0).clamp(0, 1), fv)
+        # a relay along its route
+        relay = r == ROLE_RELAY
+        fg = torch.where(relay, self.route_in[node], fg)
+        fv = torch.where(relay, self.relay_give, fv)
+        # the shuttle
+        sh = r == ROLE_SHUTTLE
+        E = self.energy
+        self.loaded.copy_(sh & torch.where(E >= self.shuttle_load, True,
+                                           torch.where(E <= self.shuttle_unload, False, self.loaded)))
+        ld = sh & self.loaded
+        home = self.route_in[node]
+        inside = self.basal_region[node]
+        edge = ~inside & (home >= 0) & self.basal_region[home.clamp_min(0)]
+        deliver = ld & (edge | inside)
+        fg = torch.where(deliver, torch.where(inside, node, home), fg)
+        fv = torch.where(deliver, self.shuttle_give, fv)
+        fm = torch.where(ld & ~edge & ~inside, home, fm)
+        R = self.R.view(-1)
+        metabolism = self.q("metabolism")
+        food = ((self.ate > metabolism) | (R[gnode] > metabolism)) & ~inside  # a shuttle forages away from the base
+        nbR = torch.where(nbok & ~self.basal_region[nb], R[wid[:, None] * G + nb], -1.)
+        best, at = nbR.max(1)
+        seek = sh & ~self.loaded & ~food
+        fm = torch.where(seek, torch.where(best > metabolism, nb.gather(1, at[:, None]).squeeze(1),
+                                           self.route_out[node]), fm)
+        self.force_move_to.copy_(torch.where(has, fm, -2))
+        self.force_give_to.copy_(torch.where(has, fg, -2))
+        self.force_give.copy_(fv)
+
+    # --- the instruments of SPEC-COLONIA-EN-RED (§5-§8) ----------------------------------------------------
+    def _ofrac(self, X):
+        """Each row's classes as shares of its total (0 where it holds nothing)."""
+        t = X.sum(-1, keepdim=True)
+        big = t.abs() > 1e-15
+        return torch.where(big, X / torch.where(big, t, 1.), 0.)
+
+    def _oledger(self, name, X):
+        """Per world and category, the classes (M, NCLS) a ledger of origin adds."""
+        self.oled[name] += X.view(self.B, self.N, NCLS).sum(1) @ self.ocat
+
+    def _opay(self, name, amount):
+        """What one pays (M,) leaves its energy in the shares of its classes."""
+        out = amount.double()[:, None] * self._ofrac(self.orig)
+        self.orig -= out
+        self._oledger(name, out)
+
+    def _relabel(self):
+        """The class maps (NCLS, NCLS) of a gift or a move: one relay more, reset, crossing in (by a resident, by
+        another), going out, in a body."""
+        I = torch.eye(NCLS, dtype=torch.float64, device=self.dev)
+        m = {k: I.clone() for k in ("shift", "reset", "cross_r", "cross_n", "exit", "body")}
+        for d in range(DEPTHS):
+            o = O_OUT + d
+            for k in ("shift", "reset", "cross_r", "cross_n", "body"):
+                m[k][o, o] = 0.
+            m["shift"][o, O_OUT + min(d + 1, DEPTHS - 1)] = 1.
+            m["reset"][o, O_OUT] = 1.
+            m["cross_r"][o, O_GIFT + min(d + 1, DEPTHS - 1)] = 1.
+            m["cross_n"][o, O_GIFT + d] = 1.
+            m["body"][o, O_BODY] = 1.
+        for c in range(O_BODY, NCLS):
+            m["exit"][c, c] = 0.
+            m["exit"][c, O_OUT] = 1.
+        return m
+
+    def _ogive(self, amount, target, way, loss, K):
+        """A gift's classes (SPEC-COLONIA-EN-RED §5, §6): what leaves the donor, what the way loses, and what arrives,
+        relabelled - outside the basal region one relay deeper if a resident gives it towards the base, its depth
+        kept if another does, reset if it goes another way; crossing into the region, a gift at its depth (one more
+        if a resident gives it); leaving it, back to depth 0. Returns what arrives (M, NCLS)."""
+        B, N, wid, node = self.B, self.N, self.wid, self.node
+        self._lapse(self.orig, self.relay_t)
+        amt = amount.double()[:, None] * self._ofrac(self.orig)
+        self.orig -= amt
+        self._oledger("dissipated", loss.double()[:, None] * amt)
+        carry = (1 - loss).double()[:, None] * amt
+        reg = self.basal_region
+        din, tin = reg[node], reg[target]
+        along = target != node
+        res = (self.clock - self.anchor_t) >= self.resident_ticks
+        towards = along & (self.dist_base[target] < self.dist_base[node])
+        m = self.relabels
+        case = {"shift": ~din & ~tin & towards & res, "reset": ~din & ~tin & along & ~towards,
+                "cross_r": ~din & tin & res, "cross_n": ~din & tin & ~res, "exit": din & ~tin}
+        new = carry
+        for k, mask in case.items():
+            new = torch.where(mask[:, None], carry @ m[k], new)
+        cross = case["cross_r"] | case["cross_n"]
+        self.oobs["gift_in"] += (new[:, O_GIFT:] * cross[:, None]).view(B, N, DEPTHS).sum(1)
+        self.oobs["gift_out"] += (carry[:, O_OUT:].sum(1) * case["exit"]).view(B, N).sum(1)
+        flow = torch.stack([amount.double(), amt[:, O_OUT:].sum(1)], 1)
+        self.oobs["edge_flow"].view(-1, 2).index_add_(0, (wid * self.G + node) * (K + 1) + way, flow)
+        return new
+
+    def _lapse(self, X, since):
+        """A relay depth older than the chain's window lapses (§6): what X (rows) holds outside the region goes back to
+        depth 0 where its holder received no relayed energy for more than relay_window ticks. Only the label lapses:
+        the energy, and its return, are counted as ever."""
+        stale = (self.clock - since) > self.relay_window
+        X.copy_(torch.where(stale[:, None], X @ self.relabels["reset"], X))
+
+    def _omove(self, moved, prev, target):
+        """A move's classes: outside the region, carried energy is back at depth 0; into it, it came in a body; out of
+        it, back to depth 0. And where each one settled: a move beyond a hop of its anchor settles it anew."""
+        reg = self.basal_region
+        a, b = reg[prev], reg[target]
+        m = self.relabels
+        X = self.orig
+        oo, oi, io = moved & ~a & ~b, moved & ~a & b, moved & a & ~b
+        self.oobs["body_in"] += (X[:, O_OUT:O_BODY].sum(1) * oi).view(self.B, self.N).sum(1)
+        self.oobs["body_out"] += (X[:, O_BODY:].sum(1) * io).view(self.B, self.N).sum(1)
+        new = torch.where(oo[:, None], X @ m["reset"], X)
+        new = torch.where(oi[:, None], X @ m["body"], new)
+        new = torch.where(io[:, None], X @ m["exit"], new)
+        self.orig.copy_(new)
+        an = self.anchor
+        near = ((self.g.nbr[an] == target[:, None]) & self.g.valid[an]).any(1) | \
+            ((self.g.nbr[target] == an[:, None]) & self.g.valid[target]).any(1)
+        far = moved & (target != an) & ~near
+        self.anchor.copy_(torch.where(far, target, an))
+        self.anchor_t.copy_(torch.where(far, self.clock.expand(self.M), self.anchor_t))
+
+    def _hops_from(self, mask):
+        """(G,) hops from the nearest node of `mask` along the graph's edges, -1 where it cannot reach."""
+        dist = torch.where(mask, 0, -1).long()
+        frontier = mask.nonzero().squeeze(1)
+        d = 0
+        while frontier.numel():
+            d += 1
+            nxt = self.g.nbr[frontier][self.g.valid[frontier]].unique()
+            nxt = nxt[dist[nxt] < 0]
+            dist[nxt] = d
+            frontier = nxt
+        return dist
+
+    def _far_patches(self):
+        """(G,) the nodes of the patches other than the base's (source B without patches)."""
+        return self.patch_masks[1:].any(0) if self.patch_inject is not None else self.src_b
+
+    def set_base(self, radius=0):
+        """The basal region (SPEC-COLONIA-EN-RED §5), fixed before a run: the nodes within `radius` hops (either way)
+        of patch 0 (source A without patches); it may hold no node of another patch. And the routes of the references:
+        route_in, each node's next towards the region (-1 inside it or where it cannot reach); route_out, its next
+        towards the far patch (the last; source B)."""
+        base = self.patch_masks[0] if self.patch_inject is not None else self.src_a
+        far = self.patch_masks[-1] if self.patch_inject is not None else self.src_b
+        to, fro = distances_to(self.g, base), self._hops_from(base)
+        reg = ((to >= 0) & (to <= radius)) | ((fro >= 0) & (fro <= radius))
+        if bool((reg & self._far_patches()).any()):
+            raise ValueError(f"a basal region of radius {radius} holds another patch's nodes")
+        self.basal_region = reg
+        self.basal_radius = radius
+        BIG = 1 << 20
+        d = distances_to(self.g, reg)
+        self.dist_base = torch.where(d >= 0, d, BIG)
+        d = distances_to(self.g, far)
+        dist_far = torch.where(d >= 0, d, BIG)
+
+        def descend(dist):
+            nb = self.g.nbr
+            dn = torch.where(self.g.valid & self.habitat[nb], dist[nb], BIG)
+            best, at = dn.min(1)
+            return torch.where((best < dist) & (dist > 0) & (dist < BIG), nb.gather(1, at[:, None]).squeeze(1), -1)
+
+        self.route_in, self.route_out = descend(self.dist_base), descend(dist_far)
+        self.relabels = self._relabel()
+        self.ocat = torch.zeros(NCLS, 4, dtype=torch.float64, device=self.dev)
+        for c in range(NCLS):
+            self.ocat[c, min(c, 3)] = 1.
+        return reg
+
+    def branch_nodes(self, start=None):
+        """(G,) the nodes of the routes from `start` (a mask; every peripheral patch's node by default) to the basal
+        region, outside it: where the references (b1) and (b2) place their relays."""
+        start = self._far_patches() if start is None else torch.as_tensor(start, device=self.dev).bool()
+        tree = start & ~self.basal_region & (self.route_in >= 0)
+        frontier = tree.nonzero().squeeze(1)
+        while frontier.numel():
+            nxt = self.route_in[frontier]
+            nxt = nxt[nxt >= 0]
+            nxt = nxt[~self.basal_region[nxt] & ~tree[nxt]].unique()
+            tree[nxt] = True
+            frontier = nxt
+        return tree
+
+    def enable_origin(self, radius=0, resident_ticks=100, relay_window=100):
+        """The accounting of origin (SPEC-COLONIA-EN-RED §5-§6) from now on: what lives and lies in the worlds now is
+        'initial'; what enters, basal or peripheral by where it enters; a bootstrap's newcomer, 'bootstrap'. It changes
+        no decision and no draw. A resident has stayed within a hop of where it settled for `resident_ticks`; a relay depth
+        lapses when its holder has received no relayed energy for `relay_window` ticks."""
+        if self.credit:
+            raise ValueError("the accounting of origin does not follow the channel's credit")
+        self.set_base(radius)
+        self.resident_ticks = int(resident_ticks)
+        self.relay_window = int(relay_window)
+        self.relay_t.copy_(self.clock.expand(self.M))
+        self.relay_tR.fill_(int(self.clock))
+        self.orig.zero_()
+        self.orig[:, O_INIT] = (self.energy * self.alive).double()
+        self.orig_S.zero_()
+        if self.lawful:
+            self.orig_S[:, O_INIT] = (self.cq("structure") * self.alive).double()
+        self.orig_R.zero_()
+        self.orig_R[:, :, O_INIT] = self.R.double()
+        z = lambda *s: torch.zeros(*s, device=self.dev, dtype=torch.float64)
+        self.oled = {k: z(self.B, 4) for k in ("supplied", "costs", "dissipated", "lost")}
+        self.o_initial = z(self.B, 4)
+        self.o_initial[:, 1] = (self.orig + self.orig_S).view(self.B, self.N, NCLS)[:, :, O_INIT].sum(1) + \
+            self.orig_R[:, :, O_INIT].sum(1)
+        self.anchor.copy_(self.node)
+        self.anchor_t.copy_(self.clock.expand(self.M))
+        self.ate_total.zero_()
+        self.recv_total.zero_()
+        self.origin_on = True
+        self.graph_version += 1
+        self.origin_take()
+
+    @torch.inference_mode()
+    def origin_take(self):
+        """What the instruments gathered since the last take (on the host), and a fresh start: per world, the energy
+        that entered fixed and drawn; peripheral energy crossing into the basal region in a body and by gifts (by
+        relay depth, 0-3+) and out of it; the births in the region and their energy by class; the births by the
+        parent's role; what each role paid (metabolism, signals, moves); and per edge (world, node, way: its neighbours, then itself) the energy given and its
+        peripheral part."""
+        old = getattr(self, "oobs", None)
+        z = lambda *s: torch.zeros(*s, device=self.dev, dtype=torch.float64)
+        K = self.g.nbr.shape[1]
+        fresh = dict(fixed=z(self.B), drawn_in=z(self.B), drawn_out=z(self.B), body_in=z(self.B),
+                     body_out=z(self.B), gift_in=z(self.B, DEPTHS), gift_out=z(self.B), births_region=z(self.B),
+                     births_region_c=z(self.B, NCLS), births_role=z(self.B, 16), costs_role=z(self.B, 16),
+                     edge_flow=z(self.B, self.G, K + 1, 2))
+        if old is None:
+            self.oobs = fresh
+            return None
+        out = {k: v.cpu().clone() for k, v in old.items()}
+        for k, v in old.items():  # in place: a captured tick keeps adding to the same buffers
+            v.zero_()
+        return out
+
+    def origin_balance(self):
+        """(held, expected) per world and category (basal, initial, bootstrap, peripheral): what lives and lies in each
+        world by its origin, and what its ledger of origin says must."""
+        held = ((self.orig + self.orig_S) * self.alive.double()[:, None]).view(self.B, self.N, NCLS).sum(1) @ \
+            self.ocat + self.orig_R.sum(1) @ self.ocat
+        lg = self.oled
+        return held, self.o_initial + lg["supplied"] - lg["costs"] - lg["dissipated"] - lg["lost"]
+
+    def assign_roles(self, slots, role, relay_give=.05, role_gain=30., shuttle_load=.6, shuttle_unload=.3,
+                     shuttle_give=.2, diffusion=.1, network=None):
+        """Gives the individuals in `slots` a reference role (SPEC-COLONIA-EN-RED §8); its parameters are the batch's.
+        Needs the basal region and its routes (set_base, or enable_origin). `network` (G,): where a diffusing role
+        may give."""
+        if not hasattr(self, "basal_region"):
+            raise ValueError("a role needs the basal region: set_base or enable_origin first")
+        self.role[torch.as_tensor(slots, device=self.dev)] = int(role)
+        self.relay_give, self.role_gain = float(relay_give), float(role_gain)
+        self.diffusion = float(diffusion)
+        self.shuttle_load, self.shuttle_unload, self.shuttle_give = float(shuttle_load), float(shuttle_unload), \
+            float(shuttle_give)
+        self.graph_version += 1
+        if network is not None:  # (G,) for every world, or (B, G)
+            net = torch.as_tensor(network, device=self.dev).bool()
+            self.diffuse_net = net.expand(self.B, self.G).clone() if net.dim() == 1 else net.clone()
+        self.roles_on = True
+
+    def ring_nodes(self, start):
+        """(G,) a ring for transport both ways on a directed graph (§16.9): the routes from `start` (a mask) into the
+        basal region, and the way out of it along route_out from its node nearest the far patch."""
+        ring = self.branch_nodes(start)
+        BIG = 1 << 20
+        far = self.patch_masks[-1] if self.patch_inject is not None else self.src_b
+        d = distances_to(self.g, far)
+        d = torch.where((d >= 0) & self.basal_region, d, BIG)
+        n = int(d.argmin())
+        while n >= 0 and not bool(far[n]):
+            n = int(self.route_out[n])
+            if n >= 0 and not bool(self.basal_region[n]):
+                ring[n] = True
+        return ring
+
+    def enable_conduction(self, tau=200.):
+        """The acquired conductance of every way from now on (SPEC-COLONIA-HUESPED §3): what a conduit conducts is
+        the energy kept flowing along it, averaged over `tau` ticks; without flow it fades. An instrument for the
+        host: it changes nothing in the colony."""
+        self.conduct_tau = float(tau)
+        self.conducting = True
+        self.graph_version += 1
+
+    def conduits(self, world):
+        """(src, dst, k) of one world's ways between two different nodes with acquired conductance, from a node with
+        someone living on it to a node with someone living on it, in local nodes (as now)."""
+        K = self.g.nbr.shape[1]
+        cand = torch.cat([self.g.nbr, torch.arange(self.G, device=self.dev)[:, None]], 1)
+        valid = torch.cat([self.g.valid, torch.zeros(self.G, 1, dtype=torch.bool, device=self.dev)], 1)
+        occ = torch.zeros(self.G, dtype=torch.bool, device=self.dev)
+        al = self.alive.view(self.B, self.N)[world]
+        occ[self.node.view(self.B, self.N)[world][al]] = True
+        k = self.conduct[world]
+        keep = valid & (k > 0) & (cand != torch.arange(self.G, device=self.dev)[:, None]) & occ[:, None] & occ[cand]
+        src, way = keep.nonzero(as_tuple=True)
+        return src, cand[src, way], k[src, way]
+
+    def block_edges(self, block):
+        """A cut (SPEC-COLONIA-EN-RED §7): block (B, G, K + 1) marks, per world, the ways (a node's neighbours, then
+        itself) no gift can take; the donor keeps what it would have given. None lifts it."""
+        self.graph_version += 1
+        if block is None:
+            self.blocking = False
+            return
+        K = self.g.nbr.shape[1]
+        self.edge_block = torch.as_tensor(block, device=self.dev).bool().reshape(self.B, self.G, K + 1).clone()
+        self.blocking = True
 
     SHUFFLES = 64
 
@@ -848,6 +1340,7 @@ class ColonyWorld(World):
         self.signal_class = cls.to(dev)
         self.signal_shuffle.zero_()
         self.signal_shuffle[torch.as_tensor(worlds, device=dev)] = True
+        self.graph_version = getattr(self, "graph_version", 0) + 1
 
     def _shuffle_field(self):
         f = self.field.view(self.B, self.G, 2)
@@ -901,8 +1394,25 @@ class ColonyWorld(World):
             on_a = (self.clock // ph.period) % 2 == 0
             on, off = torch.where(on_a, self.inject_a, self.inject_b), torch.where(on_a, self.inject_b, self.inject_a)
         hi, lo = (1 + self.cw["contrast"]) / 2, (1 - self.cw["contrast"]) / 2
-        self.R += self.cw["flux"][:, None] * (hi[:, None] * on[None, :] + lo[:, None] * off[None, :])
+        drawn = hi[:, None] * on[None, :] + lo[:, None] * off[None, :]
+        if self.basal_on:  # SPEC-COLONIA-EN-RED §4.1: the base's share, always; the rest drawn as before
+            bf = self.cw["basal_flux"][:, None]
+            inj = self.cw["flux"][:, None] * ((1 - bf) * drawn + bf * self.basal_inject[None, :])
+        else:
+            inj = self.cw["flux"][:, None] * drawn
+        self.R += inj
         self.ledger["supplied"] += self.cw["flux"].double()
+        if self.origin_on:  # the origin by where it enters (§5), and apart what of it was fixed and what drawn
+            reg = self.basal_region
+            inj = inj.double()
+            self.orig_R[:, :, O_BASAL] += inj * reg
+            self.orig_R[:, :, O_OUT] += inj * ~reg
+            self.oled["supplied"][:, 0] += (inj * reg).sum(1)
+            self.oled["supplied"][:, 3] += (inj * ~reg).sum(1)
+            fixed = (self.cw["flux"] * self.cw["basal_flux"]).double()
+            self.oobs["fixed"] += fixed
+            self.oobs["drawn_in"] += (inj * reg).sum(1) - fixed
+            self.oobs["drawn_out"] += (inj * ~reg).sum(1)
         gnode = self.wid * G + self.node
         S, eff = self.cq("storage"), self.cq("uptake_efficiency")
         room = (S - self.energy).clamp_min(0)
@@ -915,6 +1425,18 @@ class ColonyWorld(World):
             uptake = uptake * (1 + a * here.float()) / (1 + a * (ph.node_cap - 1))
         share = torch.minimum(uptake, Rv[gnode] / eaters[gnode].clamp_min(1))
         take = torch.where(wants, torch.minimum(share, room / eff), 0.)
+        if self.origin_on:  # what is eaten carries its node's classes
+            OR = self.orig_R.view(B * G, NCLS)
+            self._lapse(OR, self.relay_tR.view(-1))
+            fR = self._ofrac(OR)
+            eaten = torch.zeros(B * G, device=self.dev, dtype=torch.float64).index_add_(0, gnode, take.double())
+            OR.sub_(fR * eaten[:, None])
+            got = take.double()[:, None] * fR[gnode]
+            self.relay_t.copy_(torch.where(got[:, O_OUT + 1:O_BODY].sum(1) > 0, self.clock, self.relay_t))
+            e = eff.double()[:, None] if torch.is_tensor(eff) else eff
+            self.orig += e * got
+            self._oledger("dissipated", (1 - e) * got)
+            self.ate_total += eff * take
         Rv.sub_(self._scatter(gnode, take, B * G)).clamp_(min=0)
         gain = eff * take
         self.energy += gain
@@ -926,10 +1448,21 @@ class ColonyWorld(World):
         emit = torch.sigmoid(self.out[:, 2:4]) * (self.social[self.wid] & live)[:, None]
         metabolism = self.q("metabolism")
         if self.company_physics:
-            metabolism = metabolism / (1 + self.cq("company_relief") * self.company()[1].float())
+            x = self.cq("company_relief") * self.company()[1].float()
+            if self.floored:  # §16: contact shelters the exposed surface, not the inside
+                b = self.cq("relief_floor")
+                metabolism = torch.where(b > 0, metabolism * (b + (1 - b) / (1 + x)), metabolism / (1 + x))
+            else:
+                metabolism = metabolism / (1 + x)
+        if self.lawful:  # §16: what keeping costs is in proportion to what is kept
+            m0 = self.cq("structure")
+            metabolism = torch.where(m0 > 0, metabolism * (m0 + self.energy.clamp_min(0)), metabolism)
         cost = (metabolism + self.q("signal_cost") * emit.sum(1) + self.q("publish_cost") * self.gate) * live
         self.energy -= cost
         self._add("costs", cost)
+        if self.origin_on:
+            self._opay("costs", cost)
+            self.oobs["costs_role"].view(-1).index_add_(0, self.wid * 16 + self.role, cost.double())
         return emit
 
     def credit_channel(self, live):
@@ -1187,11 +1720,25 @@ class ColonyWorld(World):
         # a scripted gift goes only along an edge (or to its own node): an impossible destination gives nothing
         legal = ((cand == scripted_to[:, None]) & valid).any(1)
         give = torch.where(fixed & ~legal, 0., give)
-        amount = give * self.energy.clamp_min(0)
         target = torch.where(fixed, scripted_to, target)
+        if self.roles_on:  # what a reference role forces (SPEC-COLONIA-EN-RED §8): only along an edge, or here
+            fg = self.force_give_to
+            forced = fg > -2
+            flegal = ((cand == fg[:, None]) & valid).any(1)
+            give = torch.where(forced, torch.where((fg >= 0) & flegal, self.force_give, 0.), give) * live
+            target = torch.where(forced & (fg >= 0) & flegal, fg, target)
+        way = (cand == target[:, None]).float().argmax(1)  # which of one's K + 1 ways the gift takes
+        if self.blocking:  # a cut (§7): the gift does not leave, and the donor keeps what it would have given
+            give = torch.where(self.edge_block.view(-1)[gnode * (K + 1) + way], 0., give)
+        amount = give * self.energy.clamp_min(0)
+        if self.conducting:  # a conduit conducts as far as it is kept (SPEC-COLONIA-HUESPED §3)
+            flow = torch.zeros(B * G * (K + 1), device=self.dev).index_add_(0, gnode * (K + 1) + way, amount)
+            self.conduct.view(-1).mul_(1 - 1 / self.conduct_tau).add_(flow / self.conduct_tau)
         self.energy -= amount
         loss = self.cq("transfer_loss")
         self._add("dissipated", loss * amount)
+        if self.origin_on:
+            carry = self._ogive(amount, target, way, loss, K)
         arriving = self._scatter(wid * G + target, (1 - loss) * amount, B * G)
         self.inflow += arriving
         self.obs["given"] += amount.double().view(B, self.N).sum(1)
@@ -1202,6 +1749,18 @@ class ColonyWorld(World):
         self.energy += received
         Rv.add_(torch.where(residents == 0, arriving, 0.))
         over = (self.energy - S).clamp_min(0) * live
+        if self.origin_on:  # what arrives carries its classes, shared as the energy is; what overflows, the receiver's
+            at = torch.zeros(B * G, NCLS, device=self.dev, dtype=torch.float64).index_add_(0, wid * G + target, carry)
+            self.orig += torch.where(live[:, None], at[gnode] / residents.clamp_min(1)[gnode, None], 0.)
+            OR = self.orig_R.view(B * G, NCLS)
+            OR.add_(torch.where((residents == 0)[:, None], at, 0.))
+            relayed = at[:, O_OUT + 1:O_BODY].sum(1) > 0
+            self.relay_t.copy_(torch.where(live & relayed[gnode], self.clock, self.relay_t))
+            self.relay_tR.view(-1).copy_(torch.where((residents == 0) & relayed, self.clock, self.relay_tR.view(-1)))
+            ov = over.double()[:, None] * self._ofrac(self.orig)
+            self.orig -= ov
+            OR.index_add_(0, gnode, ov)
+            self.recv_total += received
         self.energy -= over
         Rv.add_(self._scatter(gnode, over, B * G))
         self.given.copy_(torch.where(live, give, self.given))
@@ -1262,11 +1821,21 @@ class ColonyWorld(World):
         go = go & ((nbrs == scripted_to[:, None]) & ok[:, :nbrs.shape[1]]).any(1)  # a scripted move needs an edge
         will = torch.where(self.scripted, go, will)
         target = torch.where(go, scripted_to, target)
+        if self.roles_on:  # a role's move (SPEC-COLONIA-EN-RED §8), along an edge
+            fm = self.force_move_to
+            forced = fm > -2
+            fgo = forced & (fm >= 0) & ((nbrs == fm[:, None]) & ok[:, :nbrs.shape[1]]).any(1)
+            will = torch.where(forced, fgo, will)
+            target = torch.where(fgo, fm, target)
         moved = self._admit(will & live & (target != node) & self.habitat[target], wid * G + target)
+        prev = node.clone() if self.origin_on else None  # `node` is self.node, which moves below
         self.occ.index_add_(0, wid * G + node, -moved.int())
         self.occ.index_add_(0, wid * G + target, moved.int())
         self.node.copy_(torch.where(moved, target, node))
         mc = self.q("move_cost") * moved
+        if self.lawful:  # §16: moving a body loses what a gift loses a hop, on all the body moves
+            m0 = self.cq("structure")
+            mc = torch.where(m0 > 0, self.cq("transfer_loss") * (m0 + self.energy.clamp_min(0)), mc) * moved
         if self.drafting:  # §18.2: the others making the same move this tick
             Kc = cand.shape[1]
             way = (cand == target[:, None]).float().argmax(1)
@@ -1274,11 +1843,59 @@ class ColonyWorld(World):
             same = torch.zeros(self.B * G * Kc, device=self.dev, dtype=torch.long).index_add_(0, key, moved.long())
             mc = mc / (1 + self.cq("draft") * (same[key] - 1).clamp_min(0).float())
         self.energy -= mc
+        if self.origin_on:
+            self._opay("costs", mc)
+            self.oobs["costs_role"].view(-1).index_add_(0, wid * 16 + self.role, mc.double())
+            self._omove(moved, prev, target)
         into = moved & self.off_region()[target] & ~self.off_region()[node]
         self.obs["carried_in_off"] += (self.energy * into).double().view(self.B, self.N).sum(1)
         self._add("costs", mc)
         self._count("moves", moved)
         self.mem.copy_(torch.where(live[:, None], torch.tanh(out[:, 9:13]), self.mem))
+
+    def _birth(self, ok, slot, node, energy, species, code, eta, explore, parent, lineage):
+        """World._birth, and what the instruments of SPEC-COLONIA-EN-RED keep of a newborn: its energy's classes (its
+        parents', in the share it got; the bootstrap's if it was put back), its parent's role, where it settled."""
+        if not (getattr(self, "origin_on", False) or getattr(self, "roles_on", False)):
+            return super()._birth(ok, slot, node, energy, species, code, eta, explore, parent, lineage)
+        M = self.M
+        src = torch.full((M + 1,), -1, device=self.dev, dtype=torch.long)
+        src.scatter_(0, torch.where(ok, slot, M), torch.arange(M, device=self.dev))
+        p = src[:M].clamp_min(0)
+        spawn = self._birth_ctx == "spawn"
+        crossing = isinstance(code, dict) and code.get("block") is not None
+        if self.origin_on:
+            okd = ok.double()[:, None]
+            if spawn:  # a bootstrap's newcomer: injected
+                child = torch.zeros(M, NCLS, device=self.dev, dtype=torch.float64)
+                child[:, O_BOOT] = energy.double() * ok
+                self.oled["supplied"][:, 2] += (energy.double() * ok).view(self.B, self.N).sum(1)
+            elif crossing:  # a quarter of each parent's energy (World._reproduce)
+                j = code["b"]
+                child = (self.orig + self.orig[j]) / 4 * okd
+                keep = 1 - .25 * (ok | self._mark(j, ok)).double()
+                self.orig.mul_(keep[:, None])
+            else:  # half the parent's
+                child = self.orig / 2 * okd
+                self.orig.mul_(1 - .5 * okd)
+        role = self.role.clone()
+        new = super()._birth(ok, slot, node, energy, species, code, eta, explore, parent, lineage)
+        put = lambda t, v: t.copy_(torch.where(new.view(-1, *([1] * (t.dim() - 1))), v, t))
+        put(self.role, torch.zeros_like(role) if spawn else role[p])
+        put(self.loaded, torch.zeros_like(self.loaded))
+        put(self.anchor, self.node)
+        put(self.anchor_t, self.clock.expand(M))
+        put(self.ate_total, torch.zeros_like(self.ate_total))
+        put(self.relay_t, self.relay_t[p])
+        put(self.recv_total, torch.zeros_like(self.recv_total))
+        if self.origin_on:
+            put(self.orig, child[p])
+            if not spawn:
+                inside = new & self.basal_region[self.node]
+                self.oobs["births_region"] += inside.double().view(self.B, self.N).sum(1)
+                self.oobs["births_region_c"] += (self.orig * inside.double()[:, None]).view(self.B, self.N, NCLS).sum(1)
+                self.oobs["births_role"].view(-1).index_add_(0, self.wid * 16 + role[p], new.double())
+        return new
 
     def reproduce(self, live):
         """Reproduction, as in the parasite world; what a parent hands over is recorded apart, and a newborn's mark
@@ -1287,6 +1904,18 @@ class ColonyWorld(World):
         self._reproduce(live)
         self.repro_given += torch.where(live, before - self.energy, 0.)
         newborn = self.alive & ~live & (self.age == 0)
+        if self.lawful:  # §16: of what the parents handed over, m0 / build_efficiency is the child's structure
+            m0 = self.cq("structure")
+            build = torch.where(newborn & (m0 > 0), m0 / self.cq("build_efficiency"), 0.)
+            if self.origin_on:
+                share = (build.double() / self.energy.double().clamp_min(1e-12))[:, None]
+                part = self.orig * share
+                self.orig_S.copy_(torch.where((build > 0)[:, None], part * (m0.double() / build.double().clamp_min(
+                    1e-12))[:, None], self.orig_S))
+                self._oledger("dissipated", part - torch.where((build > 0)[:, None], self.orig_S, 0.))
+                self.orig -= part
+            self.energy -= build
+            self._add("dissipated", torch.where(build > 0, build - m0, 0.))
         self.e_mark.copy_(torch.where(newborn, self.energy, self.e_mark))
         self.repro_given.copy_(torch.where(newborn, 0., self.repro_given))
         self.given_total.copy_(torch.where(newborn, 0., self.given_total))
@@ -1297,22 +1926,61 @@ class ColonyWorld(World):
         """Ageing and deaths; no repopulation."""
         self.age += live.long()
         dead = live & ((self.energy <= 0) | (self.age >= self.q("age_max")))
+        natural = dead
         if self.company_physics:  # the predator (§17): taken, with what it had (lost, as a death is)
             taken = live & ~dead & (self._u(S_HAZARD, self.rkey) < self.cq("hazard") / (1 + self.company()[1].float()))
             self._count("taken", taken)
             dead = dead | taken
-        self._add("lost", self.energy * dead)
+        if self.lawful:  # §16: a body that dies goes back to its node, its debt paid from its structure
+            m0 = self.cq("structure")
+            law = (m0 > 0) & dead
+            back = torch.where(law & natural, m0 + self.energy, 0.)
+            self._add("debt", (-back).clamp_min(0))
+            back = back.clamp_min(0)
+            self.R.view(-1).add_(self._scatter(self.wid * self.G + self.node, back, self.B * self.G))
+            self._add("lost", torch.where(law, torch.where(natural, 0., m0 + self.energy), self.energy) * dead)
+            if self.origin_on:
+                body = self.orig + self.orig_S
+                ok = (law & natural & (m0 + self.energy > 0))[:, None]
+                self.orig_R.view(-1, NCLS).index_add_(0, self.wid * self.G + self.node,
+                                                       torch.where(ok, body, 0.))
+                self._oledger("lost", torch.where(ok, 0., torch.where(law[:, None], body, self.orig)) *
+                              dead.double()[:, None])
+                self.orig.mul_((~dead).double()[:, None])
+                self.orig_S.mul_((~dead).double()[:, None])
+        else:
+            self._add("lost", self.energy * dead)
+            if self.origin_on:
+                self._oledger("lost", self.orig * dead[:, None])
+                self.orig.mul_((~dead).double()[:, None])
         self.obs["given_by_dead"] += (self.given_total * dead).double().view(self.B, self.N).sum(1)
         self.alive &= ~dead
         self.occ.index_add_(0, self.wid * self.G + self.node, -dead.int())
         self._count("deaths", dead)
+        # a role, a script, are the individual's (SPEC-COLONIA-EN-RED §8): they go with it, not with its slot
+        self.role.masked_fill_(dead, 0)
+        self.scripted.masked_fill_(dead, False)
+        self.script_moves.masked_fill_(dead, False)
+        self.script_gives.masked_fill_(dead, False)
         if self.repopulating:
             alive = self.alive.view(self.B, self.N).long().sum(1)
+            self._birth_ctx = "spawn"
+            unspawned = self.alive.clone()
             self._spawn((self.pw["minimum"].long() - alive).clamp_min(0), self.ph.repopulation == "random")
+            self._birth_ctx = "reproduce"
             fresh = self.alive & ~live & (self.age == 0)
             topup = (self.ph.bootstrap_energy * self.cq("storage") - self.energy) * fresh
             self.energy += topup
             self._add("injected", topup)
+            if self.origin_on:
+                self.orig[:, O_BOOT] += topup.double()
+                self.oled["supplied"][:, 2] += topup.double().view(self.B, self.N).sum(1)
+            if self.lawful:  # a newcomer's structure is put in with it (a child born this tick paid for its own)
+                m0 = torch.where(self.alive & ~unspawned, self.cq("structure"), 0.)
+                self._add("injected", m0)
+                if self.origin_on:
+                    self.orig_S[:, O_BOOT] += m0.double()
+                    self.oled["supplied"][:, 2] += m0.double().view(self.B, self.N).sum(1)
             self.e_mark.copy_(torch.where(fresh, self.energy, self.e_mark))
             for t in (self.repro_given, self.given_total, self.given, self.received):
                 t.copy_(torch.where(fresh, 0., t))
@@ -1322,6 +1990,10 @@ class ColonyWorld(World):
         gone = self.R * self.cw["resource_decay"][:, None]
         self.R -= gone
         self.ledger["dissipated"] += gone.double().sum(1)
+        if self.origin_on:
+            lost = self.orig_R * self.cw["resource_decay"].double()[:, None, None]
+            self.orig_R -= lost
+            self.oled["dissipated"] += lost.sum(1) @ self.ocat
 
     def learn_in_life(self, live):
         """Along the exploration, by the private balance of the window (§5.4)."""

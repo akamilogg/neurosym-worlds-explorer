@@ -1,0 +1,1150 @@
+# SPEC · La colonia y su huésped: conexiones que la colonia aporta a Qwen
+
+Estado (30/11/2026): **validada por el usuario; P0 implementado y en ejecución (§12).**
+- Nace de una revisión externa, conciliada en §9.
+- Reescrita con la indicación del usuario sobre qué simbiosis espera (§1).
+- Una segunda revisión, conciliada en §11, elige el mismo acoplamiento y precisa P0.
+- Continúa [SPEC-COLONIA-EN-RED](SPEC-COLONIA-EN-RED.md) §16.10–§16.11 y
+  [SPEC-ECOSISTEMA-PARASITOS](SPEC-ECOSISTEMA-PARASITOS.md).
+
+Cumple [SPEC-VALIDEZ-MEDIDA](SPEC-VALIDEZ-MEDIDA.md).
+
+## 1. La simbiosis que se busca
+
+**El usuario:** se espera que se formen colonias interconectadas.
+- Tienen núcleos en parte especializados, lo bastante grandes o con redes lo bastante profundas como para interpretar
+  señales de forma inteligente.
+- Hacen y mantienen conexiones estables cuando mantenerlas resulta económicamente beneficioso, porque, para la tarea a
+  la que se expone el huésped, el parásito le aporta conexiones adicionales, refuerza las que tiene o crea atajos.
+
+Hasta ahora, de la organización de la colonia sólo se beneficiaba su propio núcleo. Con la ley de disipación, una red
+en anillo conectada mantiene en la base entre 20 y 37 individuos por tick más que la misma red cortada
+(SPEC-COLONIA-EN-RED §16.10).
+
+**La pregunta nueva:** ¿puede la red que una colonia mantiene para transportar energía ser también una red de
+conexiones para Qwen, y le importa a Qwen?
+
+Por qué ahora, antes de perfeccionar el anillo:
+- Una estructura que sirve para transportar energía entre parches puede no importarle nada a Qwen.
+- Una estructura poco viable sin huésped podría sostenerse si el huésped devuelve recursos donde sus miembros le
+  sirven. Exigir primero una colonia autónoma y duradera podría seleccionar para un problema distinto.
+
+## 2. Lo que ya existe
+
+- **El grafo es el de Qwen.**
+  - Los nodos son las neuronas intermedias de las MLP de Qwen2.5-0.5B (la entrada de `down_proj`).
+  - Toda arista une la neurona *i* de la capa *l* con la *j* de la capa *l* ± 1, por la conductancia de los pesos
+    (`qwen05-24L-k8`).
+  - El hábitat del mundo 46 va de la capa 0 a la 10. El parche base está en las capas 1–3, el del medio en 4–6 y el
+    lejano en 7–9.
+  - En el anillo, la ruta de entrada **baja** una capa por salto (8 → 3) y la de salida **sube**.
+- **Cómo se perturba al huésped** (SPEC-ECOSISTEMA-PARASITOS §5.5): sumando a la activación de un nodo. En cada capa,
+  la perturbación total se proyecta a `‖Δ_l‖ ≤ β·‖h_l‖`.
+- **La comunicación dentro del token, capa a capa** (SPEC-ECOSISTEMA-PARASITOS §17.5): en el hook de la capa *l* se lee
+  lo que publicaron en ese mismo token las capas anteriores. Lo publicado se une al terminar la capa, así que el
+  resultado no depende del orden.
+- **La tarea:** el valor vigente frente al archivado (`archived4`, `archived8`).
+  - Qwen acierta el 50% y el 62,5%, y las tareas están al filo de cambiar.
+  - Se miden el acierto y el margen `logit(vigente) − logit(archivado)`.
+- **La sonda ramificada, el pago contrafactual frente al huésped solo** (la fila 0 del lote), **la simulación
+  determinista en punto fijo** y las copias emparejadas de la colonia.
+
+## 3. El acoplamiento: la colonia como conductos
+
+**La ley propuesta: un conducto conduce en la medida en que se mantiene.**
+- **La conductancia adquirida** de una arista *u → v* del hábitat es la energía que la colonia hace pasar por ella:
+  `k_uv`, media exponencial, con tiempo `τ`, de lo cedido por esa arista por tick. La colonia ya lo mide (`edge_flow`,
+  SPEC-COLONIA-EN-RED §6).
+- Sin flujo, el conducto se apaga con el tiempo. Mantener una conexión es mantener el flujo, y eso cuesta lo que la ley
+  de disipación cobra: el mantenimiento de los cuerpos y la pérdida por salto.
+- **La señal, durante el forward del huésped, en cada token:**
+  - el individuo de un nodo *u* de la capa *l* lee la activación normalizada `z_u` de su neurona (el clima de los
+    parásitos, §4.1);
+  - lo que llega a *u* por conductos se suma a esa lectura y se transmite con ella;
+  - por cada conducto *u → v* hacia la capa *l* + 1 (**hacia delante**), *v* recibe `κ · k_uv · s_u` en ese mismo
+    token, siempre que haya un individuo vivo en *v* que lo escriba;
+  - por un conducto hacia la capa *l* − 1 (**hacia atrás**), lo que llega se escribe en el token siguiente. Cada salto
+    hacia atrás cuesta un token: dos saltos llegan en *t* + 2. La memoria se reinicia entre preguntas.
+- **Lo que esto es, y lo que no** (§11, punto 2):
+  - **Es una vía adicional de señal:** retransmite la información observada en un sitio del huésped por un camino
+    paralelo a sus transformaciones normales.
+  - Una cadena que sube *l* → *l* + 1 → *l* + 2 sigue pasando por las capas en orden. Su novedad no es saltárselas,
+    sino llevar la señal por un camino propio.
+  - **No es, sin más, «reforzar».** El sustrato elige los vecinos por el valor absoluto de productos de pesos
+    (`|W_gate·W_down| + |W_up·W_down|`, `substrate.py`). Una arista fuerte señala dos coordenadas que pueden
+    interactuar, pero pierde el signo y no mide el efecto para un texto concreto. Sumar en destino una activación puede
+    amplificar, compensar o distorsionar la influencia original.
+- **La escritura:** lo que recibe *v* se suma a la activación de su neurona. La cota por capa `β·‖h_l‖` es la de los
+  parásitos.
+- **Lo que no hay en el piloto:** ni un signo ni una ganancia por individuo, ni proceso en los núcleos. El conducto es
+  un cable. Que los núcleos interpreten la señal (redes del genoma que la transforman, núcleos grandes o profundos) es
+  el paso siguiente (§6). El piloto pregunta primero si los cables que la colonia mantiene llegan al huésped.
+
+Por qué así:
+- Se mantiene la indicación de que la conducta emerja de la física: nadie decide conectar a Qwen. La colonia conecta
+  donde transporta.
+- Las conexiones que le importan a la colonia y las que le importan a Qwen pasan a ser **las mismas aristas**. Si
+  después Qwen paga por las que le sirven (§6), mantenerlas puede salir a cuenta, que es la simbiosis de §1.
+
+Alternativas descartadas para el piloto:
+- una huella sin transporte (cada individuo perturba su neurona según su reserva), que no aporta conexiones;
+- una acción libre del genoma, que llega en §6.
+
+## 4. El piloto P0: ¿llegan al huésped los conductos que la colonia mantiene?
+
+**El mundo:** la ley de disipación a igual coste (*m₀* 0,25, suelo 1, `basal_flux` 0,02, contraste 0,9). El anillo
+conectado (e) y el cortado (ex) divergen ahí (SPEC-COLONIA-EN-RED §16.10).
+- El anillo va de las capas 1–3 (base) a la 8.
+- Su mitad de salida **sube** de capa: una vía paralela de las capas tempranas a las tardías dentro del token.
+- Su mitad de entrada **baja**: es una recurrencia.
+
+**Las copias, desde un mismo checkpoint `t₀` de la colonia:**
+
+| copia | qué permite averiguar |
+|---|---|
+| Qwen solo | qué hace el huésped sin la colonia |
+| colonia conectada (e) | qué aportan los conductos que la colonia mantiene |
+| la misma colonia con la conexión cortada en `t₀` (ex) | cuánto depende eso de mantener el intercambio: sin flujo, los conductos se apagan con `τ` |
+| conductos barajados: las mismas `k` en aristas al azar del hábitat, entre los mismos individuos | si importa la geometría: dónde están los conductos, o sólo cuántos hay |
+| **contenido permutado:** la misma colonia congelada, los mismos residentes y conductancias, pero la señal de origen tomada de otra tarea comparable (misma capa, fase y destinos; norma aplicada igualada) | **si importa qué información viaja por ellos.** Es el control más importante: una mejora podría venir de la energía inyectada en ciertas neuronas aunque lo transmitido fuera irrelevante |
+| ruido de la misma norma por capa | si importa la señal transportada o sólo el tamaño de la perturbación |
+
+Las tres preguntas son distintas:
+- **el contenido:** conectada frente a contenido permutado, con la misma estructura;
+- **la geometría:** conectada frente a conductos barajados;
+- **mantener el intercambio:** conectada frente a cortada, que dice cuánto cambia la interfaz cuando la colonia deja
+  de sostenerlo.
+
+La comparación de contenido se hace primero sobre el margen vigente–archivado **en tokens idénticos**: la primera
+posición en que difieren los dos valores, bajo un prefijo común, como en la sonda de los parásitos. Después, sobre la
+respuesta generada.
+
+**Cuándo preguntar.**
+- Tras el corte, los conductos de (ex) se apagan con `τ` y su población diverge. Se sondea en varios Δ (por ejemplo
+  200, 500, 1 000 y 2 000 ticks).
+- En cada Δ se registra lo que hace comparables las copias:
+  - individuos vivos, por capa;
+  - la suma de las `k` hacia delante y hacia atrás;
+  - la norma de lo escrito y la fracción de β usada por capa;
+  - la energía que cruzó la frontera de la región.
+- La ventana informativa es aquella en que el corte ya cambió los conductos y las poblaciones siguen siendo
+  comparables. Así se distingue «la red importa» de «hay menos actuadores».
+
+**Las preguntas:**
+- 200 tareas de `archived4` y `archived8`, reservadas por hash.
+- Aparte, un conjunto de calibración en el que se fijan `κ`, `τ` y el Δ principal antes de tocar las reservadas.
+- Durante una tarea la colonia está congelada (una sonda desde un estado) y los conductos se evalúan token a token.
+
+**Medidas, por tarea y copia:**
+- respuesta, veredicto y margen `logit(vigente) − logit(archivado)`;
+- rescates y daños frente a Qwen solo;
+- **por parejas, conectada frente a cortada, en la misma tarea:**
+  - respuestas que cambian;
+  - diferencia de margen (media con error estándar, prueba de signos);
+  - rescates y daños de una frente a la otra;
+- la parte del efecto que viene de la vía hacia delante, dentro del token, y la de la recurrencia: una sonda con sólo los
+  conductos hacia delante y otra con sólo los de hacia atrás.
+
+**Cómo se lee.** Que cambie una respuesta pesa poco por sí solo:
+- el cable puede desplazar una y otra vez el margen sin cruzar el umbral de decisión;
+- puede producir muchos rescates y daños por azar, sin dejar nada que la selección aproveche.
+
+| resultado | qué significa |
+|---|---|
+| ni el contenido ni la geometría mueven el margen | los conductos de la colonia no alcanzan al huésped por esta vía |
+| el contenido o la geometría mueven el margen, pero el efecto no se repite | hay alcance, pero nada que la selección pueda usar |
+| **variación reproducible entre configuraciones de la colonia:** al cambiar qué conductos se mantienen, o qué llevan, cambia de manera medible el efecto sobre Qwen, y parte de esa diferencia se repite en las tareas reservadas | **la condición para pasar a P1** |
+| además, la conectada mejora a Qwen frente a Qwen solo, a los barajados, al contenido permutado y al ruido | estos conductos, colocados sin mirar al huésped, ya le sirven. Es poco probable, y P0 no lo exige |
+
+## 5. Lo que hay que construir para P0
+
+Sin cambiar la física de la colonia:
+1. **La conductancia adquirida:** la media exponencial de `edge_flow`, con `τ`, en el propio tick y sin leer al host.
+2. **Un ejecutor de sondas:**
+   - toma de cada copia congelada las `k`, la ocupación y el paso de nodo local a (capa, neurona) del huésped;
+   - en el pre-hook de `down_proj` de cada capa, lee las `z` y escribe hacia delante lo que llega por conductos de la
+     capa anterior en ese token, y hacia atrás lo que se guardó en el token anterior;
+   - proyecta por capa;
+   - pone en un mismo lote Qwen solo y todas las copias;
+   - devuelve respuestas, veredictos y márgenes;
+   - reutiliza `parasite_world.tasks` (familias, verificador, particiones) y la caché estática.
+3. **El lanzador de P0:** la vida de la colonia hasta `t₀`, las copias y el corte, las sondas en cada Δ y el registro
+   de §4.
+
+**Tests:**
+- sin conductos, el lote da exactamente lo que da Qwen solo;
+- un conducto hacia delante escribe en la capa siguiente en el mismo token, y uno hacia atrás en el siguiente token;
+- dos saltos hacia atrás llegan en *t* + 2, y la memoria se reinicia entre preguntas;
+- el contenido permutado conserva capa, fase, destinos y norma aplicada;
+- una cadena que sube *n* capas lleva la señal *n* capas en un mismo forward;
+- sin individuo en el destino no se escribe;
+- la proyección por capa se cumple;
+- dos copias idénticas dan respuestas idénticas;
+- la sonda no cambia el estado de la colonia;
+- tras un corte, `k` decae con `τ`.
+
+**Parámetros que hay que fijar antes del run, con las tareas de calibración:** `τ` (proponemos un periodo, 2 000
+ticks), `κ` (que la cota β se alcance sólo con los conductos más fuertes), el Δ principal y la normalización de `z` (la
+de los parásitos).
+
+**La colonia del piloto:** la referencia sin máscara (f) de SPEC-COLONIA-EN-RED §16.11. Conserva la estructura conocida
+y el ejecutor de Qwen no tiene que saber qué es el anillo. Se comprueba en los checkpoints elegidos que da la misma
+trayectoria que (e).
+
+## 6. Después (cada paso con su validación)
+
+- **Antes de P1, la libertad mínima de variar las conexiones** (de RN2), sin exigir todavía que una colonia emerja de
+  fundadores dispersos. Con residentes inmóviles, una ruta fija y una sola política, el pago podría limitarse a
+  mantener más cuerpos sobre el mismo circuito. Para que el pago pueda decidir qué conexiones sobreviven o reaparecen,
+  tiene que haber conexiones distintas entre las que elegir.
+- **P1, cerrar el ciclo:**
+  - una población recibe energía contingente a su contribución a Qwen (el pago contrafactual, repartido entre los
+    individuos de los conductos por lo que escribieron);
+  - otra recibe la misma secuencia de pagos, desacoplada de sus acciones.
+  - Se pregunta si el vínculo entre servir al huésped y obtener recursos hace que se mantengan, se reparen o vuelvan a
+    aparecer conductos que le sirven: **conexiones estables cuando mantenerlas sale a cuenta**.
+- **P2, núcleos que interpretan:** la señal que pasa por un nodo la transforma la red del genoma del individuo (signo,
+  ganancia, combinación de lo que llega), con núcleos densos o redes con bucle (`loops`) como procesadores. Esto es
+  «redes más profundas para interpretar señales».
+- **Que la colonia forme la red por sí sola** (RN2 de SPEC-COLONIA-EN-RED), ya con el huésped como fuente de
+  recursos.
+
+## 7. Lo que sigue en paralelo
+
+La cobertura del anillo (SPEC-COLONIA-EN-RED §16.10).
+
+## 8. Riesgos
+
+- **Una tensión que conviene tener a la vista:** una ruta puede valer mucho para Qwen precisamente cuando la colonia
+  tiene poco que transportar por ella, y entonces su `k_uv` decae aunque el enlace tenga valor computacional. P1 es
+  donde se comprueba si el retorno del huésped hace viable sostenerla.
+- **Un cable que suma la activación de una neurona temprana a una tardía puede ser sólo ruido estructurado para
+  Qwen.** Por eso las copias barajada y de ruido, y por eso P0 no espera utilidad, sino alcance y variación.
+- **Pocos individuos** (un anillo de unos 80 frente a los ~4 000 de los parásitos): la cota la pone β, pero la
+  perturbación se concentra en pocas neuronas. Se registran cuántas escriben.
+- **`τ` y Δ** deciden si se mide la red o el número de individuos. Por eso hay varios Δ y el registro de
+  comparabilidad.
+- **El hábitat del mundo 46 está en las capas 0–10.** Que esas capas importen para esta tarea no está garantizado. Lo
+  dirá el ruido de la misma norma.
+
+## 9. Revisión externa que origina esta spec, conciliada (30/11/2026)
+
+**Propuesta del usuario:** empiezan a aparecer estructuras que podrían beneficiarse de la dinámica de la simbiosis,
+es decir, probarse contra los beneficios potenciales de un huésped.
+
+**La revisión propone abrir ya una línea pequeña con el huésped. Aceptado, con sus decisiones:**
+1. la tarea del valor vigente frente al archivado, con acierto y margen;
+2. una colonia colocada como instrumento, porque en el piloto se pregunta por la utilidad y no por la formación;
+3. Qwen solo, colonia conectada y conexión cortada (se añaden los conductos barajados y el ruido);
+4. cortar desde un mismo checkpoint y preguntar cuando el corte ya cambió el intercambio y las poblaciones siguen
+   siendo comparables, registrando los individuos activos y la magnitud de la perturbación;
+5. el pago del huésped apagado en el piloto, distinguiendo «nunca cambia» de «rescates y daños que se compensan»;
+6. después, pago contingente frente a pago desacoplado;
+7. la cobertura en paralelo.
+
+**El acoplamiento lo fija la indicación del usuario de §1:** la colonia aporta conexiones, refuerzos y atajos por los
+conductos que mantiene. Sustituye a la huella involuntaria de la primera versión de esta spec, que no aportaba
+conexiones.
+
+## 10. Decisiones para el usuario
+
+1. **El acoplamiento de §3:**
+   - la conductancia adquirida por el flujo de energía;
+   - la señal como activación transportada por cable;
+   - hacia delante, en el mismo token; hacia atrás, en el siguiente.
+2. **El alcance:** P0 con el pago apagado, y P1 y P2 después.
+3. **El mundo del piloto:** el anillo de la ley (*m₀* 0,25, suelo 1, basal 0,02).
+
+## 11. Segunda revisión externa, conciliada (30/11/2026)
+
+**Su elección: los conductos mantenidos por flujo como línea principal.**
+- La huella por reserva es viable y más barata, pero responde a algo ya explorado en parte: si una población puede
+  sesgar la respuesta de Qwen. En un mismo estado congelado, propone casi la misma perturbación para preguntas
+  distintas.
+- Los conductos tienen una geometría que viene de la historia de la colonia y un contenido que cambia con el texto
+  actual. Un positivo mostraría que una estructura mantenida por la colonia puede mediar una influencia funcional
+  entre regiones de Qwen: un precursor comprobable de los núcleos especializados de §1.
+- La infraestructura existente lo favorece: el huésped ya permite leer y escribir en `down_proj`, ya hay ejecución por
+  capas y sondas por tarea.
+
+**Correcciones, aceptadas:**
+1. **Un control que rompe el contenido del cable conservando su destino:** el contenido permutado entre tareas
+   comparables. Barajar aristas prueba la geometría; esto prueba la información. Primero sobre el margen en tokens
+   idénticos, después sobre la respuesta (§4).
+2. **Qué es «reforzar» y qué es «atajo».** El sustrato pierde el signo (`|W·W|`) y no mide el efecto funcional. Una
+   cadena sigue pasando por las capas en orden. P0 se describe como una vía adicional de señal; los saltos hacia atrás
+   cuestan un token cada uno, con un test para *t* + 2 y para el reinicio entre preguntas (§3, §5).
+3. **La condición para pasar a P1:** no que cambie una respuesta, sino una variación reproducible entre
+   configuraciones de la colonia que en parte se repita en las tareas reservadas. Sin exigir una mejora media en P0.
+   `κ`, `τ` y Δ se fijan con tareas de calibración aparte (§4, §5).
+4. **La tensión entre flujo y valor computacional**, a la vista (§8). **Antes de P1, la libertad mínima de variar las
+   conexiones** (§6).
+
+**Sus decisiones:**
+- el acoplamiento de §3, con la huella por reserva como control opcional para medir cuánto explica la mera
+  distribución de cuerpos;
+- sólo P0, sin pago ni acción nueva del genoma;
+- el anillo de la ley (*m₀* 0,25, suelo 1, basal 0,02), con la referencia sin máscara;
+- el mundo 46 original, para comprobar después si el acoplamiento se generaliza;
+- P0 antes de ampliar la cobertura.
+
+Coinciden con lo propuesto en §10. Pendientes de la validación del usuario.
+
+## 12. P0: lo construido (30/11/2026)
+
+- **La conductancia adquirida** (`ColonyWorld.enable_conduction(tau)`, `conduct`, `conduits(world)`):
+  - una media exponencial, por mundo, nodo y vía, de la energía cedida por esa vía en cada tick;
+  - viaja con las copias (`WORLD_STATE`);
+  - `conduits` da las vías entre dos nodos distintos y ocupados que tienen conductancia.
+- **Los conductos para el huésped** (`colony_world/host_link.py`, `Conduits`), un mundo como lo maneja
+  `parasite_world.host.Host`:
+  - la fila 0 es Qwen solo; cada una de las demás, una configuración;
+  - en el pre-hook de `down_proj` de cada capa se escribe lo que llega (de la capa anterior en este token, de la
+    siguiente en el token anterior), multiplicado por la dispersión de la neurona y proyectado a `β·‖h_l‖`;
+  - después se lee `z` y se envía `z` más lo llegado por los conductos;
+  - modos: `own`; `none` (sin conductos: graba las `z` de Qwen solo); `permuted` (los mismos conductos con las `z` de
+    la tarea de dos antes, de la misma familia, alineadas por el final del enunciado, con la norma aplicada igualada a
+    la de la fila conectada); `noise` (denso, con esa misma norma);
+  - `reset()` vacía la memoria de los conductos entre preguntas;
+  - funciones auxiliares: `conduit_edges`, `shuffled_edges` (las mismas `k` en vías al azar entre nodos ocupados) y
+    `directed` (sólo las que suben o sólo las que bajan).
+- **El lanzador** (`tools/host_probe.py`):
+  - la colonia (f) de la ley (*m₀* 0,25, suelo 1, basal 0,02, contraste 0,9, el anillo de 13 nodos), dos copias con
+    los mismos sorteos;
+  - en `t₀` = 6 000 (el comienzo del periodo 3, parche 2 encendido, base apagada), la segunda copia queda con la región
+    basal aislada;
+  - sondas en Δ = 200, 500, 1 000 y 2 000 ticks;
+  - filas: grabadora, conectada, cortada, barajada, contenido permutado, ruido, sólo hacia arriba y sólo hacia abajo;
+  - `z` normalizada por la media y la dispersión de Qwen solo sobre las tareas de calibración;
+  - `κ` fijado con 20 tareas de calibración: con κ = 1, el percentil 90 de lo que la fila conectada escribiría sobre la
+    cota pasa a ser 1;
+  - capas enganchadas: 0–10, el hábitat.
+- **El informe** (`tools/host_p0_report.py`): por Δ, las tres preguntas y cada fila frente a Qwen solo, en margen y en
+  respuestas; y la repetición, la correlación entre calibración y reservadas del desplazamiento de margen de cada
+  configuración.
+- **Tests** (`tests/test_colony_host.py`, 6), todos en verde:
+  - hacia arriba se escribe en el mismo token y hacia abajo en el siguiente, y dos saltos hacia abajo llegan dos
+    tokens después;
+  - una pregunta nueva empieza sin nada en los conductos;
+  - la cota y las normas igualadas se cumplen;
+  - la fila permutada lleva la señal de la otra tarea por los mismos conductos;
+  - en el huésped, las filas sin conductos responden como Qwen solo y dos filas gemelas igual (hasta 10⁻⁵ en el
+    margen: el redondeo por posición en el lote);
+  - no queda memoria entre preguntas;
+  - la conductancia sigue al flujo y se apaga sin él.
+
+**Decisiones tomadas al construir:**
+- **`τ` = 200 ticks y no un periodo.** Con un periodo, los conductos de la copia cortada apenas se apagarían en los Δ
+  sondeados: se mediría la mortalidad antes que la red. Con 200, al llegar a Δ = 500 la conductancia de las vías
+  cortadas ha caído a menos del 10%.
+- **El huésped, en float32 y no en bf16.** En bf16, los márgenes salen cuantizados a pasos de unos 0,06, demasiado
+  gruesos para los efectos que se buscan.
+- **Al probarlo en corto** (`t₀` 600, Δ 200), la copia cortada salía idéntica a la conectada: en ese momento no
+  cruzaba energía la frontera de la base. De ahí `t₀` = 6 000, cuando el anillo alimenta a la base.
+
+**Dos fallos del primer lanzamiento, encontrados al ejecutarlo:**
+- **Un corte aplicado después de capturar el grafo CUDA no entraba en él:** el grafo reproduce las ramas de Python que
+  estaban activas al capturarlo, así que la copia cortada seguía igual que la conectada.
+  - Arreglo general: el mundo lleva un `graph_version`, que suben `block_edges`, `enable_conduction`,
+    `enable_origin`, `assign_roles` y `shuffle_signals`, y el `Ticker` captura de nuevo cuando cambia.
+  - Hay un test.
+  - Los runs anteriores no se vieron afectados: cortaban antes de la primera captura.
+- **`TaskStop` cerraba el shell, pero no el Python que lanzaba:** el run se quedaba vivo en la GPU. Hay que terminarlo
+  aparte.
+
+## 13. Tercera revisión externa (del ejecutor de P0), conciliada (30/11/2026)
+
+**Su veredicto:** P0 conecta la colonia con Qwen y la sonda corre de punta a punta, pero sus resultados todavía no
+sirven para decidir si pasar a P1. El run en marcha se detuvo. Las cuatro correcciones, aceptadas y comprobadas:
+
+1. **La señal podía crecer sin límite dentro de un ciclo.** Se acotaba lo escrito, pero se retransmitía `z` más lo
+   llegado, que conservaba la señal anterior a la cota. La revisión lo reprodujo en CPU: valores no finitos en el tick
+   63, incluso con β = 0,05. Eso prueba el defecto del ejecutor, no que ocurriera en el run de Qwen.
+   - → Lo que se envía se satura: `S·tanh((z + llegado)/S)`, con `S` = 3 en unidades de `z`. Lo que recorre un
+     conducto queda acotado por `κ·k·S`.
+   - → El run se detiene ante cualquier valor no finito.
+   - → Test: un ciclo durante 600 tokens.
+2. **El control de contenido cambiaba dos cosas a la vez.** La fila conectada lee a un Qwen sobre el que la colonia ya
+   actúa; la permutada leía una grabación de Qwen solo en otra tarea.
+   - → Dos reproducciones por los mismos conductos: **Qwen solo en la propia tarea** (la grabadora en directo, en el
+     mismo token) frente a **Qwen solo en otra tarea**.
+   - → La pregunta de contenido es esa pareja. La conectada en vivo frente a la reproducción de la propia tarea mide
+     aparte lo que añade actuar sobre el huésped en tiempo real.
+3. **Igualar normas podía romper la cota de la fila de control:** se acotaba y después se reescalaba a la norma de la
+   conectada. En la prueba corta, el ruido llegó a 1,0011 veces su cota.
+   - → Las filas comparadas comparten un objetivo admisible: el mínimo de sus normas ya acotadas.
+   - → El ruido toma la norma de la conectada sin pasar de su propia cota.
+   - → Se registra cuántas veces una fila supera su cota tras la última operación.
+   - → Test con activaciones deliberadamente desiguales.
+4. **La calibración no fijaba de forma fiable la intensidad ni la ventana.**
+   - `κ` se aplica en cada salto, y en un ciclo también en tokens posteriores, así que el efecto no es lineal. Con el
+     `κ` de la prueba corta, una capa tocaba la cota en el ~99% de los ticks.
+   - Las reservadas se evaluaban en el primer Δ antes de calibrar los demás, y no se registraba un Δ principal.
+   - → **El orden nuevo:**
+     - la colonia corre hasta todos los Δ;
+     - el **Δ principal** se elige sólo con la colonia: copias comparables (vivos y en la región, al menos 0,8 de la
+       conectada) y conductancias más separadas;
+     - **`κ`** se busca con las tareas de calibración, midiendo la saturación con el `κ` candidato ya aplicado y
+       buscando que el 10% de lo escrito toque la cota;
+     - corren todas las tareas de calibración en todos los Δ;
+     - el manifiesto fija `κ` y el Δ principal;
+     - sólo entonces se evalúan las reservadas.
+
+**Lo que mantiene la revisión:** el diseño del anillo y la física. La prueba decisiva, ya corregida: con los mismos
+cuerpos, las mismas aristas y la misma intensidad admisible, ¿cambia el margen de Qwen cuando los cables transportan
+información de esta pregunta en vez de la de otra?
+
+**El tick del huésped, capturado (30/11/2026, a petición del usuario).**
+- Las sondas corren como un grafo CUDA por tick, como los parásitos (`Host(capture=True)`, opción `--no-capture`).
+- Para eso, `Conduits` guarda en la GPU, en búferes creados una vez y cambiados en el sitio, todo lo que cambia de un
+  token a otro:
+  - el índice del token;
+  - la grabación de la grabadora y la de la otra tarea, con su desplazamiento;
+  - un banco de ruido sorteado de antemano.
+- `state()` y `restore()` las conservan durante el calentamiento de la captura.
+- Lo que llega a una neurona se suma en punto fijo (2⁻²⁴, enteros de 64 bits): da lo mismo en cualquier orden, como
+  en §17.15 de los parásitos.
+- Las estadísticas y la búsqueda de `κ` siguen sin capturar: son pasadas cortas que leen al host.
+- **Test:** con captura, tres tareas dan exactamente las mismas respuestas, márgenes y registros que sin ella. Pasan
+  los 9 tests de `test_colony_host`.
+- Al capturar apareció un último punto que preguntaba al dispositivo dentro del tick (una indexación booleana del
+  grupo de normas): ahora son índices fijos.
+- **Kernels de Triton propios para los conductos, todavía no:** primero se mide con la captura puesta si el tiempo va
+  al forward de Qwen o a los hooks.
+
+## 14. P0: resultado (30/11/2026)
+
+**El run** (`runs/colony-host-p0`: `p0.json`, `report.txt`, `log.txt`):
+- la colonia (f) de la ley, cortada en `t₀` = 6 000;
+- Δ de 200, 500, 1 000 y 2 000;
+- **Δ principal = 1 000**, elegido sólo con la colonia: en 2 000 la copia cortada ya no es comparable (20 vivos frente
+  a 86, ninguno en la región);
+- **`κ` = 101,1**, buscado con las tareas de calibración: el 8,6% de lo escrito toca la cota;
+- 50 tareas de calibración y 200 reservadas, Qwen en float32 y el tick capturado;
+- 1 769 s en total, a ~1 s por tarea con 10 filas.
+
+Qwen solo acierta 98 de las 200 reservadas.
+
+**En las reservadas** (diferencia de margen `logit(vigente) − logit(archivado)` por tarea, error estándar y prueba de
+signos):
+
+| comparación | Δ 200 | Δ 500 | **Δ 1 000 (principal)** | Δ 2 000 |
+|---|---|---|---|---|
+| **contenido** (reproducción de la propia tarea − de otra) | +0,003 ± 0,002 (p 0,03) | **+0,009 ± 0,003 (p 0,003)** | +0,007 ± 0,007 (p 0,12) | +0,007 ± 0,009 (p 0,57) |
+| en vivo − reproducción de la propia tarea | +0,001 (p 0,57) | +0,004 (p 0,32) | +0,007 ± 0,003 (p 0,05) | +0,006 (p 0,25) |
+| geometría (conectada − barajada) | −0,013 (p 0,05) | **+0,024 ± 0,006 (p < 0,001)** | +0,011 ± 0,010 (p 0,57) | +0,021 (p 0,67) |
+| **mantener** (conectada − cortada) | 0,000 (p 0,78) | +0,006 ± 0,002 (p 0,05) | **+0,017 ± 0,007 (p 0,003)** | +0,017 ± 0,008 (p 0,01) |
+| frente al ruido de la misma norma | +0,007 (p 1) | +0,021 ± 0,006 (p 0,007) | +0,029 ± 0,013 (p 0,05) | +0,021 (p 0,02) |
+| conectada − Qwen solo | 0,000 | +0,014 | +0,023 ± 0,008 | +0,025 |
+
+- **Las respuestas casi no cambian:** como mucho 5 de 200 por fila y Δ, con rescates y daños parejos (en Δ 1 000, la
+  conectada: 0 rescates y 2 daños).
+- El efecto está en el margen: centésimas de logit, a favor del valor vigente.
+- **La repetición:** el desplazamiento de margen de cada configuración (32: 8 filas × 4 Δ) en las tareas de calibración
+  frente a las reservadas da **r = 0,79**.
+
+**Lo que se lee:**
+1. **Los conductos que la colonia mantiene llegan a Qwen, de forma medible y reproducible, pero diminuta.**
+   - Desplazan el margen unas centésimas de logit hacia el valor vigente.
+   - Cortar la conexión reduce ese efecto (Δ 1 000: +0,017, p 0,003).
+   - Lo que cambia entre configuraciones se repite de un conjunto de tareas a otro (r = 0,79).
+   - Ninguna configuración cambia de forma apreciable las respuestas.
+2. **El contenido importa poco.** Llevar la información de esta pregunta en vez de la de otra mueve el margen
+   +0,003–0,009. Es significativo en Δ 200 y 500, no en el principal. Casi todo el efecto depende de dónde y cuánto
+   se escribe, no de lo que se transporta.
+3. **Mantener la conexión importa sobre todo porque mantiene la magnitud:** la copia cortada escribe mucho menos (lo
+   escrito sobre la cota, sumado por capas: 0,55 frente a 3,0 en Δ 1 000). La comparación de mantener no iguala la
+   norma; la de contenido sí.
+4. **Casi todo viene de los conductos que bajan de capa** (la recurrencia: «sólo hacia abajo» desplaza +0,03–0,04 en
+   calibración). Los que suben llevan poca conductancia en esta colonia.
+
+**Frente al criterio de §4:**
+- Se cumple la condición débil para P1: hay variación reproducible entre configuraciones de la colonia, y se repite
+  en las reservadas.
+- Pero es casi toda de magnitud y posición. La parte de contenido es pequeña y no aparece en el Δ principal.
+- No hay utilidad media para Qwen (ni se esperaba).
+
+## 15. Cuarta revisión externa (del resultado de P0), conciliada (30/11/2026)
+
+**Su veredicto, aceptado:** P0 es válido como demostración de acoplamiento. Mantener conectada la colonia cambia la
+preferencia de Qwen entre el valor vigente y el archivado: en el Δ principal, conectada − cortada da +0,0165 ± 0,0067,
+a favor en 120 de 197 tareas.
+- Sigue abierto cuánto aporta la información que circula.
+- No hay mejora de acierto: Qwen solo, 98/200; con la colonia conectada, 96/200 (dos daños, ningún rescate).
+- Sus cifras se recalcularon desde los registros por tarea y coinciden con §14. La revisión pasó los 9 tests y no
+  encontró ningún exceso de la cota en las cuatro ventanas.
+
+**Correcciones a la lectura de §14:**
+- **«Casi todo es magnitud» no está demostrado.** El corte cambia a la vez la intensidad (3,04 frente a 0,55 escrito)
+  y la distribución. Lo respaldado es que mantener la conexión cambia lo que recibe Qwen. Para atribuirlo a la
+  magnitud hay que comparar las dos a igual intensidad.
+- **El contenido no queda resuelto en el Δ principal** (+0,0073 ± 0,0073, 109 a favor y 86 en contra). El positivo en
+  Δ 500 se conserva como pista secundaria.
+
+**Tres puntos del instrumento, aceptados y comprobados:**
+1. **«En vivo − reproducción propia» mezclaba la realimentación con la intensidad.** La reproducción propia bajaba su
+   norma al mínimo compartido con la donante; la fila en vivo conservaba la suya (3,04 frente a 2,44 en Δ 1 000).
+   - → Dos filas nuevas a una norma común: «en vivo, igualada a su reproducción» y «reproducción de esta tarea,
+     igualada a la de en vivo».
+   - → Por lo mismo, otras dos para mantener a igual intensidad: «conectada, igualada a la cortada» y «cortada,
+     igualada a la conectada».
+   - El contraste de contenido conserva sus dos filas.
+2. **La donante coincidía en familia, pero no en el orden de las tablas.** Cada tarea sortea si la tabla vigente va
+   primero o segunda, y la donante era la de dos posiciones antes.
+   - **Comprobado, desglosando las reservadas de P0 por orden.** Con donante del orden opuesto, el contraste es grande
+     y cambia de signo: +0,049 si en la propia tarea la vigente va primero, −0,024 si va segunda (Δ 1 000). Con
+     donante del mismo orden se queda en ±0,01. En los otros Δ el patrón es el mismo, y en calibración es más
+     irregular.
+   - El contraste de contenido de P0 estaba dominado por ese desemparejamiento.
+   - → La donante es ahora la última tarea anterior de la misma familia **y el mismo orden de tablas**.
+3. **El calibrador podía guardar un `κ` propuesto sin medir** si agotaba sus seis intentos. En este run sí se midió el
+   elegido.
+   - → Ahora se guarda el `κ` medido más cercano al objetivo.
+
+**`r` = 0,79 mide que el patrón experimental se repite, no variación aprovechable por la selección:** sus 32
+observaciones mezclan ruido, geometría barajada, reproducciones y ablaciones de dirección, en cuatro momentos de una
+misma colonia. Para pasar a P1 hace falta mostrar que **configuraciones que la propia población puede producir o
+mantener** dan diferencias que también se repiten.
+
+## 16. P0b: ¿una conexión en vez de otra da una ventaja que se conserva? (propuesta, sin implementar)
+
+**La pregunta**, la de la revisión: si elegir o mantener una conexión en vez de otra produce una ventaja para Qwen
+que se conserva en preguntas nuevas. Si aparece, hay algo concreto que el pago del huésped pueda favorecer en P1.
+
+**Se mantienen** Qwen, la tarea, la física, la colonia de §12, el instrumento corregido (§15) y el orden de §13
+(calibración, manifiesto, reservadas).
+
+**Las configuraciones alcanzables por la colonia,** fijadas antes del run:
+- **Los tramos que la población puede dejar de mantener:** el anillo tiene tres tramos (la ruta de entrada desde el
+  parche 2, la ruta desde el parche 1 y el camino de salida). Cada uno de los 2³ = 8 subconjuntos de tramos mantenidos
+  es una configuración: los no mantenidos se cortan en `t₀` y sus conductos se apagan con `τ`, como en el corte de P0.
+- **Réplicas de la colonia:** la misma ley y el mismo anillo con otras claves de sorteo (2–3), que dan otra ocupación
+  y otras conductancias.
+- En total, unas 16–24 configuraciones, todas sondeadas en el Δ principal elegido como en §13.
+
+**Las comparaciones, a igual intensidad:** todas las configuraciones escriben con una norma común admisible por capa y
+token (el mínimo de sus normas acotadas), para que una diferencia entre ellas no sea sólo de cantidad. Además, sin
+igualar, como en P0.
+
+**El criterio, fijado antes de mirar las reservadas:**
+- con las tareas de calibración se ordenan las configuraciones por su desplazamiento de margen frente a Qwen solo;
+- en las reservadas se mide:
+  1. la correlación del desplazamiento entre las dos particiones, a través de las configuraciones;
+  2. la diferencia entre la mejor y la peor mitad según la calibración, con error estándar emparejado por tarea;
+- **pasa** si las dos son positivas y la segunda se sostiene (prueba de signos por tarea) a igual intensidad;
+- el contenido, con donantes emparejados por orden de tablas, se informa igual que en P0.
+
+**Lo que costaría:** con el tick capturado (~1 s por tarea con 10 filas), unas 24 configuraciones en lotes de ~12
+filas y 250 tareas, en torno a una hora.
+
+## 17. Quinta revisión externa, conciliada: P0b por lotes y un sustituto que hay que validar (30/11/2026)
+
+**El rendimiento, medido** (tick capturado, segundos por tarea): Qwen más 1 fila sin conductos, 0,715; más 9 filas
+sin conductos, 0,911; más 9 con conductos, 0,921; más 25 con conductos, 1,213; sin captura, 9 con conductos, 6,65.
+- El forward de Qwen token a token domina y está limitado por la latencia.
+- Activar los conductos añade 10 ms por tarea en ese lote: poco margen para justificar ahora una reescritura en Triton.
+- La revisión matiza: decir que unos kernels «no acelerarían nada» va más allá de la medida, que no separa memoria,
+  cómputo y lanzamientos. Pero no hace falta resolverlo para decidir: **la mejora demostrada está en el lote**
+  (25 filas en 1,213 s frente a tres pasadas de nueve).
+
+**Las decisiones de la revisión, aceptadas:**
+1. **P0b exacto y por lotes, primero.**
+2. **Igualar todas las configuraciones al mínimo de sus normas está mal:**
+   - una configuración sin conductos en una capa silencia esa capa para todas;
+   - y la puntuación de cada una dependería de qué otras comparten lote.
+
+   → **La utilidad de cada configuración se mide a su intensidad natural.** La igual intensidad responde a otra
+   pregunta (si importan la colocación o el contenido a igual escritura), sólo para parejas fijadas de antemano, y
+   registrando en qué capas y tokens escriben las dos.
+3. **Primer test: el resultado no depende del lote.** Las mismas filas en un lote de 9 y en uno de 25 dan, en cada
+   comparación, lo mismo dentro de la tolerancia numérica.
+4. **El mismo margen para todos los ejecutores:**
+   - se fuerza, tras el enunciado, el prefijo común de los dos valores hasta el primer token que los distingue, y el
+     margen se lee ahí; con P0 quedaba NaN si la generación se apartaba antes;
+   - el acierto en generación libre se mide aparte.
+5. **Tres ejecutores, no dos:**
+   - el exacto en vivo, la referencia final;
+   - **la reproducción con margen exacto:** por tarea se cachean las activaciones de Qwen solo que leen los conductos,
+     cada configuración calcula fuera del modelo sus escrituras, y se inyectan en un forward exacto de la secuencia
+     completa;
+   - el sustituto lineal (Σ gradiente × escritura).
+
+   Si el sustituto discrepa de la reproducción exacta, falla la linealización. Si los dos concuerdan entre sí y
+   discrepan del vivo, lo que importa es la realimentación. Para que la reproducción sea exacta, las escrituras y sus
+   cotas tienen que salir de la traza cacheada, y su referencia token a token tiene que aplicarlas igual.
+6. **El sustituto sirve si escoge a los que merecen una evaluación exacta**, aunque se equivoque en la magnitud. Se
+   valida:
+   - con el margen forzado;
+   - sobre variación que la colonia pueda producir (topologías y conductancias, a la intensidad de producción y al
+     menos a una menor), midiendo cuántos de los mejores según lo exacto sobreviven a la criba;
+   - midiendo el ahorro de punta a punta: la caché por tarea y la confirmación exacta incluidas;
+   - desarrollándolo con P0 y decidiendo con tareas nuevas, porque las reservadas de P0 ya se han mirado.
+7. **Los kernels de Triton de los conductos, para después.**
+
+**P0b, tal como se implementa** (sustituye a §16):
+- **Configuraciones:**
+  - el anillo tiene tres tramos disjuntos: la ruta desde el parche 1 (1023, 1471, 1737, 1821), la ruta desde el
+    parche 2 (980, 1360, 1815, 2200, 2432) y el camino de salida (1273, 1502, 1980, 2265);
+  - cada uno de los 8 subconjuntos de tramos mantenidos es una configuración: en `t₀` se cortan las vías que tocan un
+    tramo abandonado, y sus conductos se apagan con `τ`;
+  - por 3 réplicas de la colonia con otras claves: **24 configuraciones**, todas en el mismo lote.
+- **Parejas a igual intensidad**, fijadas de antemano y en cada réplica:
+  - contenido (la reproducción de la propia tarea frente a la de otra, con donante de la misma familia y el mismo
+    orden de tablas) sobre el anillo completo;
+  - mantener (anillo completo frente a todo cortado);
+  - se registran los tokens y capas en que escriben las dos.
+- **Fijados de P0, antes del run:** `t₀` = 6 000, Δ = 1 000 (el principal de P0, elegido con la colonia) y `κ` = 101,1.
+- **Tareas nuevas:** 100 de calibración (`traces`, desde la 50) y 200 reservadas (`confirmation`, desde la 200).
+- **Dos pasadas:** el margen forzado, que es la medida, y la generación libre, para el acierto.
+- **El criterio, fijado antes:**
+  - con la calibración se ordenan las 24 configuraciones por su desplazamiento de margen frente a Qwen solo, a
+    intensidad natural;
+  - en las reservadas tienen que darse dos cosas:
+    1. una correlación positiva entre particiones;
+    2. que la mejor mitad supere a la peor tarea a tarea (media emparejada mayor que 0, prueba de signos con p < 0,05).
+- **El prototipo de caché**, con la reproducción exacta y la lineal sobre las mismas escrituras, se desarrolla después
+  con los datos de P0.
+
+## 18. P0b: resultado (30/11/2026)
+
+**El run** (`runs/colony-host-p0b`: `p0b.json`, `report.txt`):
+- 24 configuraciones más 12 filas de parejas y la grabadora, en un solo lote de 38 filas;
+- 100 tareas de calibración y 200 reservadas, todas nuevas;
+- 980 s, con el margen forzado y la generación libre.
+
+**Un fallo de diseño, encontrado al leerlo: las tres réplicas son idénticas.** Las claves de sorteo eran distintas,
+pero la colonia de referencia no sortea nada que importe: los papeles fuerzan quedarse y ceder, y los hijos nacen en
+el nodo del padre. Hay **8 configuraciones distintas, no 24**. El criterio se recalcula sobre las 8. Para tener
+réplicas de verdad hay que variar algo que la colonia de referencia sí haga variar: la colocación de los fundadores,
+o el anillo.
+
+**Las 8 configuraciones** (desplazamiento del margen forzado frente a Qwen solo; tramos mantenidos: desde el parche 1,
+desde el parche 2, salida):
+
+| tramos | calibración | reservadas | conductancia total |
+|---|---|---|---|
+| 1 1 1 | +0,016 | +0,041 | 0,111 |
+| 0 1 1 | +0,018 | +0,043 | 0,109 |
+| 1 1 0 | +0,015 | +0,027 | 0,069 |
+| 0 1 0 | +0,015 | +0,028 | 0,067 |
+| 1 0 1 | −0,000 | −0,000 | 0,003 |
+| 0 0 1 | −0,000 | −0,000 | 0,003 |
+| 1 0 0 | −0,000 | −0,000 | 0,001 |
+| 0 0 0 | −0,000 | −0,000 | 0,000 |
+
+**El criterio fijado de antemano se cumple**, también con las 8 distintas:
+- correlación entre particiones r = 0,98 (rangos 1,0);
+- la mejor mitad supera a la peor en las reservadas: +0,035 ± 0,006 (122 a favor y 78 en contra, p = 0,002).
+
+**Pero la variación es casi toda de magnitud:**
+- El desplazamiento sigue a la conductancia total que se mantiene: correlación 0,97 en calibración y 0,998 en las
+  reservadas.
+- Lo decide sobre todo mantener **la ruta desde el parche 2**: sin ella, la conductancia de esta colonia es casi nula
+  en Δ 1 000.
+- Mantener la salida añade conductancia y efecto (+0,014).
+- La ruta desde el parche 1 apenas cambia nada.
+
+**Las parejas a igual intensidad:**
+- **Contenido** (la propia tarea frente a otra del mismo orden de tablas, sobre el anillo completo): −0,001 ± 0,008 en
+  calibración (41 a favor y 55 en contra) y +0,013 ± 0,006 en las reservadas (104 frente a 92, p 0,43). **No queda
+  establecido.**
+- **Mantener a igual intensidad no informa:** iguala a la intensidad de la configuración cortada, casi nula (+0,0001).
+  Fue un error de diseño de la pareja: hay que igualar a una intensidad que las dos alcancen.
+
+**El acierto en generación libre no cambia:** Qwen solo, 59/100 y 103/200; las configuraciones, 58–59 y 103–104.
+
+**Lo que se lee:**
+- **Hay variación alcanzable y reproducible.** Una población que mantiene una conexión en vez de otra (aquí, la ruta
+  desde el parche 2) mueve de forma repetible el margen de Qwen en preguntas nuevas.
+- **Esa variación es de cantidad, no de información:** cuanto más conductancia se mantiene, más se desplaza el margen
+  hacia el valor vigente, y la información de la propia pregunta no se distingue de la de otra.
+- **Para el pago de P1 hay algo que favorecer** (mantener conductancia donde mueve el margen), pero sería seleccionar
+  «empujar más», no conexiones que interpreten. Lo segundo sigue pendiente de P2 (núcleos que transforman la señal) o
+  de una colonia con más conductancia hacia arriba.
+
+## 19. P2: núcleos que interpretan la señal (propuesta, sin implementar)
+
+**Por qué P2 y no P1 tal cual.** P0b mostró que la variación que la colonia puede producir sobre Qwen es de cantidad:
+más conductancia mantenida, más desplazamiento del margen (correlación 0,998). Un pago en P1 seleccionaría «empujar
+más». La simbiosis que busca el usuario (§1) pide núcleos que **interpreten**: que lo que una colonia escribe en Qwen
+dependa de lo que lee, y no sólo de cuánto conduce. Con un cable, la señal sólo se suma, saturada. P2 da a cada
+individuo la posibilidad de transformarla.
+
+**La primitiva nueva, y por qué.**
+- Hasta ahora el individuo no percibe al huésped ni decide qué hace con la señal: es la física del conducto la que la
+  lleva.
+- Para que un núcleo interprete hace falta lo mínimo: que el individuo **perciba** la señal de su nodo (la activación
+  normalizada de su neurona y lo que le llega por conductos) y **decida** qué envía y cuánto escribe.
+- Son **dos percepciones** (la `z` de su neurona y lo llegado) y **dos salidas** (lo que envía por sus conductos y la
+  ganancia con que escribe). Se añaden aparte, como las de presencia (§17.8 de las colonias), así que las vidas
+  anteriores no cambian.
+- El cable de P0 es un caso particular: envía `z` más lo llegado y escribe con ganancia 1.
+
+**Dónde está el «núcleo grande o profundo»:**
+- en un nodo viven hasta 4 individuos, y lo que escriben y envían se suma;
+- una región densa y conectada es un procesador de varias capas del propio grafo;
+- la red de cada individuo puede tener bucle (`loops`, §17.14 de las colonias), y eso le da profundidad sin más
+  genoma.
+
+No se añade nada más: ni memoria de la señal entre tokens aparte de los conductos que bajan, ni atención.
+
+**El tiempo:** durante una tarea la colonia sigue congelada salvo esto. En cada token y capa, la red de cada individuo
+de esa capa se evalúa con sus percepciones de siempre, congeladas, más las dos nuevas. Son unas 90 redes pequeñas por
+fila y token: poco frente al forward de Qwen.
+
+**Las fases:**
+- **P2a, expresividad** (como RN2 en la colonia): ¿existe un genoma con el que esta colonia interpreta?
+  - Una búsqueda evolutiva corta sobre los códigos de sus individuos: un desplazamiento común de 64 valores sobre el
+    código propio de cada uno, de modo que siguen siendo distintos.
+  - La aptitud es el margen forzado medio en tareas de calibración, a intensidad natural y con la cota β.
+  - Cada generación cabe en un lote: unos 32 candidatos por fila.
+  - Si el sustituto lineal resulta válido (§17), se usa como criba y el ejecutor exacto como juez.
+- **Criterio de P2a**, fijado antes y en tareas reservadas nuevas:
+  1. la colonia hallada desplaza el margen más que el cable con su misma geometría;
+  2. **el contenido importa:** a igual intensidad, la información de la propia tarea supera a la de otra con el mismo
+     orden de tablas (media emparejada mayor que 0, prueba de signos con p < 0,05);
+  3. el acierto en generación libre, rescates frente a daños, se informa aparte.
+- Lo que separa interpretación de sesgo: un genoma que sólo empuje hacia el valor vigente pasa el punto 1 y no el 2.
+- **P2b:** si P2a encuentra interpretación, cerrar el ciclo (P1) con esas primitivas: pago contingente frente a pago
+  desacoplado, con la libertad mínima de variar las conexiones.
+
+**Riesgos:**
+- **Sobreajuste a las tareas de calibración:** por eso hay reservadas nuevas y el control de contenido.
+- **Una búsqueda en 64 dimensiones con tan poca señal** (márgenes de centésimas) puede no encontrar nada. Su tamaño
+  y su presupuesto se fijan antes.
+- **La ganancia de escritura podría llevarlo todo a la cota β:** ahí la variación vuelve a ser de cantidad. Por eso el
+  criterio exige el contenido a igual intensidad.
+
+**Decisiones para el usuario:**
+1. las primitivas (dos percepciones y dos salidas) y su justificación;
+2. qué se busca en P2a (un desplazamiento común del código, o códigos por individuo);
+3. la aptitud (el margen forzado medio) y el criterio.
+
+## 20. El sustituto lineal: prototipo y validación (30/11/2026)
+
+**Qué es** (`tools/host_surrogate.py`):
+- Por tarea, una vez: Qwen solo lee el enunciado con el prefijo común forzado en un único forward de toda la
+  secuencia, y guarda en cada capa enganchada y cada token `h` (la entrada de `down_proj`) y el gradiente del margen
+  forzado respecto a ella.
+- Después, los conductos de cualquier colonia corren fuera del modelo sobre esa traza: `Conduits.perturb` alimentado
+  con el `h` de Qwen solo, con la semántica de reproducción y las cotas de la traza.
+- Su efecto estimado es Σ gradiente × escritura.
+
+**La validación**, sobre las 8 configuraciones de P0b a su intensidad y a la mitad (16), con las 100 tareas de
+calibración de P0b (`runs/colony-host-surrogate`):
+
+| comparación | correlación |
+|---|---|
+| margen de Qwen solo: forward completo frente al ejecutor token a token | 0,99999999998 (diferencia máxima 5·10⁻⁵) |
+| sustituto frente a reproducción exacta, por tarea y configuración (1 600 celdas) | **0,997** |
+| sustituto frente a reproducción exacta, por configuración | **0,9998** |
+| sustituto frente a en vivo, por configuración | 0,9996 |
+| reproducción exacta frente a en vivo | 0,9999 |
+
+- **Las 4 mejores configuraciones según lo exacto son las 4 mejores según el sustituto.**
+- El sustituto sobreestima la magnitud un 6%; a la mitad de intensidad la clava (+0,0097 frente a +0,0094).
+- **En este régimen, la linealización vale, y la realimentación de leer al Qwen perturbado no cuenta**: la
+  reproducción y el vivo coinciden.
+
+**El tiempo, que todavía no gana:**
+- La caché cuesta 0,13 s por tarea.
+- El sustituto cuesta 0,117 s por configuración y tarea, frente a 0,045 s del ejecutor exacto por lotes.
+- El prototipo recorre en Python los ~1 400 pasos (token × capa) de cada tarea, con unas 10 operaciones por paso: el
+  coste es por paso, casi independiente del número de configuraciones.
+- **El potencial está en evaluar muchas a la vez:** con 1 000 candidatos en un mismo paso, el coste por tarea sería
+  parecido al de ahora (~2 s), unos 0,002 s por configuración y tarea, unas 20 veces menos que el exacto.
+- Capturar ese bucle en un grafo CUDA (o fusionarlo, éste sí, en un kernel) bajaría el coste por paso.
+
+**Límites:**
+- Se validó con los cables de P0 y las tareas de calibración de P0b, que ya se habían mirado.
+- Para usarlo como criba en P2 hay que repetir la comprobación con los procesadores de P2, que transforman la señal
+  de forma no lineal, y con tareas nuevas.
+- Mientras las escrituras sigan acotadas por β, lo esperable es que la respuesta siga siendo lineal en ellas.
+
+## 21. P2a: lo construido (30/11/2026)
+
+**Validada por el usuario:**
+- las dos percepciones y las dos salidas;
+- las dos búsquedas: el desplazamiento común del código, que llamo A, y un código por individuo, que llamo B. La
+  aproximación lineal es lo bastante rápida para probar ambas;
+- el criterio de §19.
+
+**Las cabezas** (`Conduits(head=…)`, filas con `heads`):
+- Cada individuo tiene una red propia, generada desde su código con un `Generator` del mundo, aparte de su red de
+  colonia.
+- Entradas: 1, la `z` de su neurona, lo que le llegó por conductos, su energía sobre el almacén, `tanh` de lo recibido
+  sobre el almacén, y su profundidad.
+- Salidas: lo que envía, `S·tanh(o₀)`, y la ganancia con que escribe lo llegado, `2·σ(o₁)`.
+- En un nodo se promedia lo que deciden sus individuos, sumado en punto fijo.
+- Las filas sin cabezas son el cable, sin cambios: pasan los 11 tests anteriores.
+- `set_codes` cambia los códigos en el sitio, así que un tick capturado lee los nuevos.
+- 3 tests nuevos: lo enviado es lo que decide la cabeza; códigos nuevos cambian la decisión; con cabezas, el tick
+  capturado da lo mismo que sin capturar. Son 14 en total.
+
+**La búsqueda** (`tools/host_p2a.py`):
+- **La colonia:** el anillo completo de P0 en `t₀` + Δ, con 90 individuos y 35 conductos.
+- **El sustituto** (§20), con cada token de la tarea capturado en un grafo y reproducido una vez por token.
+  - Capturar la tarea entera desplegada eran ~90 000 nodos y se quedaba sin memoria.
+  - Todos los candidatos de una generación son filas de la misma reproducción.
+- **La estrategia evolutiva**, con pares antitéticos, rangos centrados y Adam:
+  - A: σ 0,1, sobre 64 valores;
+  - B: σ 0,05, sobre 90 × 64 valores;
+  - 16 pares por generación, 16 tareas de búsqueda por generación, 60 generaciones;
+  - las tareas de búsqueda son de la partición `life`, nunca usadas antes (100).
+- **El juez, exacto,** sobre 200 reservadas nuevas (`confirmation` desde la 400):
+  - filas: el cable; las cabezas con sus propios códigos; la mejor de A y la mejor de B; la reproducción de cada una,
+    para comprobar de nuevo el sustituto; y su pareja de contenido a igual intensidad, con donante del mismo orden de
+    tablas;
+  - con el margen forzado y la generación libre.
+- **En la prueba corta**, con cabezas, el sustituto frente a la reproducción exacta da r = 0,998–0,999.
+
+**El sustituto en un kernel de Triton** (`colony_world/surrogate_kernel.py`, `CompactSurrogate`), a petición del
+usuario.
+- **`torch.compile` no sirve en este entorno:** torch 2.5.1 espera Triton 3.1 y está instalado `triton-windows` 3.2,
+  así que inductor falla al importarse. Los kernels escritos a mano sí funcionan con esa versión.
+- **Sólo importan las neuronas que tocan los conductos:** sus extremos, y los individuos que viven en ellos. Un
+  individuo en otro sitio no recibe nada ni tiene por dónde enviar.
+  - Cada tarea se cachea compacta: por token, `z` y el gradiente en esas neuronas, y β por la norma de cada capa, que
+    es lo único denso que necesita la cota.
+  - En el anillo de P2a son 27 neuronas, y en ellas viven los 90 individuos.
+- **Las cabezas se pliegan por candidato antes del lanzamiento:** con el código fijo, su red es
+  `tanh(b + a·z + c·llegado)` seguida de dos productos escalares.
+- **Un programa por candidato y tarea** recorre él solo todos los tokens y capas, con el estado en registros. Una
+  generación entera es un lanzamiento.
+- **Test:** coincide con el sustituto de PyTorch (`Conduits`), con cabezas y cable (tolerancia relativa 10⁻³). Son 15
+  tests en `test_colony_host`.
+- **Velocidad:** 1,1 ms por configuración y tarea, frente a 11 ms del sustituto en PyTorch y 45 ms de Qwen exacto.
+  - Una generación (34 filas × 16 tareas) pasa de unos 15 s a 0,6 s.
+  - En la prueba corta, 10 generaciones en 1 s.
+- **El valor de las cabezas con sus códigos propios coincide exactamente** con el obtenido antes por la vía de PyTorch
+  (−0,0380).
+- **P2a se relanza sólo con la variante A,** a petición del usuario.
+
+## 22. P2a, variante A: resultado (30/11/2026)
+
+**El run** (`runs/colony-host-p2a`: `p2a.json`, `log.txt`):
+- 583 s en total. La búsqueda (60 generaciones × 32 candidatos × 16 tareas) duró 4 s, frente a unos 15 minutos con
+  el sustituto en PyTorch, con los mismos valores generación a generación.
+- El resto es el juicio exacto y la validación.
+
+**La búsqueda, en las tareas de búsqueda:** el centro de A desplaza el margen +0,109, frente a +0,035 del cable y
+−0,065 de las cabezas con sus códigos propios.
+
+**El juicio, exacto, en 200 reservadas nuevas:**
+
+| criterio | resultado |
+|---|---|
+| (1) la mejor de A mueve el margen más que el cable | **+0,071 ± 0,014** (130 tareas a favor y 70 en contra, p = 3·10⁻⁵): **se cumple** |
+| (2) el contenido importa: la propia tarea frente a otra del mismo orden de tablas, a igual intensidad | **−0,004 ± 0,002** (90 frente a 106, p = 0,28): **no se cumple** |
+| (3) acierto en generación libre | Qwen solo 113/200, cable 112, la mejor de A 113 |
+
+**El sustituto, comprobado otra vez** en tareas nuevas y con las cabezas halladas: frente a la reproducción exacta,
+r = 0,993, con medias +0,092 (sustituto) y +0,094 (exacto). Queda validado como criba también con procesadores no
+lineales.
+
+**Lo que se lee:**
+- **La búsqueda encontró el atajo que el criterio estaba preparado para detectar:** un genoma que empuja el margen
+  hacia el valor vigente casi tres veces más que el cable, sin depender de la información de la pregunta. Es un
+  sesgo, no una interpretación, y no cambia una sola respuesta.
+- **El motivo es la aptitud.** El margen medio premia cualquier empuje en la dirección del valor vigente. En
+  `archived4/8` esa dirección es siempre la misma (la respuesta correcta es siempre la de la tabla vigente), así que
+  empujar sin leer basta.
+- **Para que la selección premie interpretar, la dirección correcta tiene que depender del contenido:**
+  - **Tareas en que la pregunta cambia de sentido:** la misma familia, pero preguntando a veces por la tabla archivada.
+    Así un empuje fijo hacia «lo vigente» acierta la mitad de las veces y falla la otra mitad, y sólo leyendo la
+    pregunta se gana.
+  - **O una aptitud contrastiva:** el margen con el contenido de la propia tarea menos el margen con el de otra, a
+    igual intensidad. Con ella, un sesgo puntúa cero.
+  - Con cualquiera de las dos, el criterio (2) sigue siendo el juez.
+- **La variante B** (un código por individuo) queda sin probar en este run, a petición del usuario.
+
+## 23. Sexta revisión externa (de P2a, A), conciliada: escenas preguntadas en los dos sentidos (30/11/2026)
+
+**Correcciones a §22, comprobadas en `p2a.json`:**
+- **La mejor de A sí cambió respuestas.** Frente a Qwen solo, 8 textos distintos, con 2 rescates y 2 daños; frente al
+  cable, 5, con 2 rescates y 1 daño. Retiro «no cambia una sola respuesta».
+- **No hay que mezclar los cocientes de búsqueda y de reservadas.** En las reservadas, el desplazamiento de A frente a
+  Qwen solo (+0,0927) es 4,2 veces el del cable (+0,0220). La cifra más informativa sigue siendo la diferencia
+  emparejada, +0,0706.
+- Lo que el sustituto confirmó (r = 0,993) es que predice entre tareas el desplazamiento de un candidato. **Falta
+  comprobar que ordena bien candidatos distintos y parecidos.** Se añade en este run.
+
+**El run con preguntas en los dos sentidos, sin emparejar** (`runs/colony-host-p2a-flip`):
+- Se paró antes del juicio para adoptar el diseño de la revisión.
+- Las búsquedas sí terminaron, y dejan una pista, no un resultado: el cable ya no mueve nada en las tareas de búsqueda
+  (−0,0006), como cabía esperar si su efecto era empujar hacia la tabla vigente, y aun así A llega a +0,064 y B a
+  +0,060.
+
+**El diseño nuevo, aceptado** (`tasks.PAIRED`, `tools/host_p2a_pairs.py`):
+1. **Escenas en pareja** (`archivedp4`, `archivedp8`):
+   - las tareas 2j y 2j + 1 de una familia comparten las tablas, su orden y la clave, y preguntan una por la tabla
+     vigente y otra por la archivada;
+   - la pareja pertenece a una sola partición y entra junta en cada lote de búsqueda;
+   - comprobado: misma escena, respuestas intercambiadas y enunciados idénticos salvo la palabra de la instrucción.
+2. **La aptitud:** la mejora media frente al cable en la pareja completa, con cada margen orientado hacia la respuesta
+   pedida. Un empuje fijo hacia una tabla gana en una pregunta lo que pierde en la otra.
+3. **Dos capacidades, medidas por separado y a igual intensidad:**
+   - **seguir la instrucción:** la misma escena preguntada al revés como donante. Si lo que viaja ayuda a elegir
+     tabla, cambiarlo baja el margen;
+   - **la información de la escena:** el control de antes, con la misma instrucción, familia y orden, pero otra
+     escena.
+   - Para eso `Conduits` admite varias donantes a la vez (`slot` por fila, `reset(partners=…)`). Hay un test.
+4. **El juicio:**
+   - la mejora frente al cable por escena (la media de la pareja), con su error estándar sobre escenas y una prueba de
+     signos;
+   - cada dirección por separado;
+   - A y B en el mismo lote exacto, y B − A escena a escena.
+5. **El sustituto, comprobado** por pregunta frente a la reproducción exacta de cada ganadora, y además ordenando 8
+   candidatos (4 por variante: el centro, dos vecinos y la mitad del camino) como los ordena la reproducción exacta.
+6. **Lo que se juzga, fijado antes:** (1) mejora frente al cable por escena; (2a) seguir la instrucción; (2b) la
+   información de la escena; cada uno con media > 0 y prueba de signos p < 0,05.
+
+**Lo que dirá:**
+- Si B gana a A y además pasa el contraste de instrucción, hay una razón concreta para investigar la especialización.
+- Si las dos sólo suben el margen agregado, la siguiente palanca es la aptitud o el acoplamiento, no más capacidad.
+
+## 24. P2a con escenas en pareja: resultado (30/11/2026)
+
+**El run** (`runs/colony-host-p2a-pairs`: `p2a_pairs.json`, `log.txt`): 100 escenas de búsqueda y 100 reservadas
+(200 preguntas cada una), A y B. Cada búsqueda duró 4,6 s; el run entero, 839 s.
+
+**En la búsqueda** (mejora frente al cable sobre todas las preguntas): A +0,041, B +0,042; las cabezas con sus códigos
+propios, −0,023.
+
+**El juicio, exacto, en las reservadas:**
+
+| | A | B |
+|---|---|---|
+| (1) mejora frente al cable, por escena | **+0,035 ± 0,005** (75 a favor y 25 en contra, p = 6·10⁻⁷) | **+0,035 ± 0,005** (79 frente a 21, p = 4·10⁻⁹) |
+| preguntando por la vigente / por la archivada | +0,023 / +0,047 | +0,044 / +0,027 |
+| (2a) seguir la instrucción | +0,0012 ± 0,0015 (116 frente a 84, p = 0,028) | +0,0008 ± 0,0003 (116 frente a 84, p = 0,028) |
+| (2b) la información de la escena | −0,002 ± 0,001 (95 frente a 105, p = 0,53) | −0,000 ± 0,001 (p = 0,53) |
+| acierto libre (Qwen solo 103, cable 104) | 104 (frente al cable: 3 rescates, 3 daños) | 105 (4 rescates, 3 daños) |
+
+- B − A, por escena: +0,000 ± 0,002. **Dar un código a cada individuo no añade nada.**
+- **El sustituto ordena los 8 candidatos exactamente como lo exacto** (Spearman 1,0, también dentro de cada variante),
+  y predice cada ganadora pregunta a pregunta (r = 0,993 y 0,995, medias casi idénticas). Validado como criba también
+  entre candidatos parecidos.
+
+**Lo que hacen, comprobado después:**
+- **Ya no es un sesgo hacia una tabla:** mejoran en las dos direcciones.
+- **Es amplificar la preferencia que Qwen ya tiene.** Separando por si Qwen solo acierta en el margen:
+
+  | | Qwen solo acierta (112) | Qwen solo falla (88) |
+  |---|---|---|
+  | A frente al cable | +0,153 (87 a favor y 25 en contra) | −0,115 (30 frente a 58) |
+  | B frente al cable | +0,173 (86 frente a 26) | −0,140 (26 frente a 62) |
+
+  La colonia lee el estado de Qwen y empuja en la dirección en que Qwen ya se inclina. Como Qwen acierta algo más de la
+  mitad, la media sale positiva, pero no aporta información correcta: los rescates y los daños se compensan.
+- **Seguir la instrucción pasa la prueba de signos por los pelos, con medias diminutas** (+0,001). Además, A y B
+  coinciden en el signo en 152 de 200 preguntas, así que el patrón parece venir de la estructura del enunciado más que
+  de lo que aprendió cada una. No lo cuento como establecido.
+
+**Lo que se lee:**
+- Cambiar la tarea quitó el sesgo hacia una tabla, y la búsqueda encontró el siguiente atajo: reforzar a Qwen.
+- Para premiar que la colonia aporte algo, **la aptitud no puede premiar reforzar.** Una opción que lo consigue sin
+  premiar todavía lo que se quiere detectar: la mejora frente al cable medida por igual en las preguntas que Qwen solo
+  falla y en las que acierta (la media de las dos medias). Un amplificador puntúa entonces cerca de cero (+0,15 y
+  −0,12), y sólo gana quien rescata más de lo que daña. Con el sustituto, la búsqueda cuesta segundos.
+- Más capacidad (B) no ayudó: la palanca es la aptitud.
+
+## 25. Séptima revisión externa, conciliada: pagar por cruzar el umbral (01/12/2026)
+
+**Correcciones a §24, comprobadas en `p2a_pairs.json`:**
+- **La media equilibrada no quita el atajo:** aplicada a las 200 preguntas, A sigue sacando +0,019 y B +0,017.
+  Sigue pagando por dar más confianza a decisiones que ya eran correctas. Queda como diagnóstico, no como aptitud.
+- **«Amplifica», sin el «sólo»:** el cambio frente al cable sigue al margen inicial de Qwen (correlación 0,60 en A y
+  0,69 en B) y tiene su mismo signo en 145 y 148 de 200 preguntas. Predomina la amplificación.
+- **Dos cifras de acierto que no hay que mezclar:** 112 es elegir el valor por el margen forzado; 103 es generar la
+  respuesta exacta.
+- **Seguir la instrucción, contado por escenas** (las dos preguntas de una escena son donantes una de la otra): A
+  58/42 (p = 0,13), B 63/37 (p = 0,012). Queda abierta una señal pequeña en B. Que A y B coincidan en el signo no dice
+  de dónde viene.
+
+**La aptitud nueva** (`--fitness crossing`): por pregunta, `1[m_candidata > 0] − 1[m_cable > 0]`, con *m* el margen de
+la respuesta pedida (el de Qwen solo, de la traza, más el desplazamiento que estima el sustituto). Un rescate vale +1,
+un daño −1, y un empuje que conserva la decisión, 0: un amplificador puro puntúa cero.
+- Aplicada a las ganadoras de §24 sin gastar GPU: A +1 (3 rescates, 2 daños), B +2 (4 rescates, 2 daños).
+
+**Lo que se mantiene:** el juez final es Qwen exacto (rescates y daños en elección forzada y en generación libre), la
+media equilibrada como diagnóstico, los dos contrastes de contenido como pruebas independientes, y escenas reservadas
+nuevas (`confirmation` desde la 800). Primero A; B sólo si A rescata más de lo que daña.
+
+**La dificultad prevista, los empates, medida antes de gastar un juicio** (búsquedas cortas con `--no-judge`):
+- Con 8 escenas por generación (16 preguntas), en muchas generaciones ningún candidato cruza el umbral. La búsqueda
+  apenas tiene señal y acaba con unos 2 cruces netos más que las cabezas con sus códigos propios, sobre 200 preguntas:
+  dentro del ruido.
+- La amplificación sí desaparece: la mejora media frente al cable pasa a ser negativa (−0,02).
+- Lo siguiente, como sugiere la revisión: más escenas por generación (el kernel lo permite) y escenas de búsqueda cerca
+  del umbral (`--enrich`, sólo en la búsqueda). También hay que comprobar si el sustituto predice bien los cruces cerca
+  de cero, que es otra cosa que ordenar por el margen medio. El juicio lo registra.
+- **Con más escenas por generación sí hay señal** (búsqueda enriquecida: las 100 escenas más cercanas al umbral de 400):
+
+  | escenas por generación | cruces netos frente al cable (200 preguntas de búsqueda) | candidatos que cruzan por generación | mejora media |
+  |---|---|---|---|
+  | 8 | +2 sobre las cabezas sin buscar | 0 en muchas generaciones | −0,02 |
+  | 50 | **+10** (cabezas propias: 0) | los 32 | +0,015 |
+  | 100 | +9 (cabezas propias: 0) | los 32 | −0,000 |
+
+  La mejora media se queda cerca de cero: la búsqueda ya no amplifica. Se juzga A con 50 escenas por generación y 100
+  generaciones, en 100 escenas reservadas nuevas (`confirmation` desde la 800) con su distribución original
+  (`runs/colony-host-p2a-cross`).
+
+## 26. P2a, A con fitness por cruces: resultado (01/12/2026)
+
+`runs/colony-host-p2a-cross`: 100 generaciones, 50 escenas por generación de las 100 más cercanas al umbral (de 400);
+juez en 100 escenas reservadas nuevas (200 preguntas, `confirmation` desde la 800) con su distribución original.
+
+| medida (escenas reservadas) | A buscada frente al cable |
+|---|---|
+| elección forzada: rescates / daños | **0 / 0** (frente al huésped solo, 0 / 0) |
+| generación libre: rescates / daños | 0 / 1 (aciertos: huésped 97, cable 98, A 97) |
+| media equilibrada (diagnóstico) | +0,0071 |
+| mejora por escena | +0,012 ± 0,004 (63/37, p 0,012); pregunta por el actual −0,016, por el archivado +0,040 |
+| instrucción por escena | 42/58 (p 0,133); siguiendo la instrucción −0,0003 (p 0,002, en contra y despreciable) |
+| información de la escena | −0,0002 (101/99, p 0,94) |
+| sustituto | signos 200/200, 24/24 cerca del umbral; r 0,986 con la reproducción exacta; ordena los 8 candidatos igual (Spearman 1) |
+
+**Lectura.**
+
+- **A no rescata más de lo que daña en preguntas nuevas.** Según el criterio de la revisión (§25), B no se prueba.
+- **Por qué no cruza: escala.** El desplazamiento frente al cable tiene una mediana de 0,14 logits y un máximo de 0,93.
+  En cambio, la mediana del |margen| del huésped solo es ≈1,5. En las reservadas hay 3 preguntas con |m|<0,1, 7 con
+  |m|<0,2 y 24 con |m|<0,5. Los +10 cruces de la búsqueda venían de un conjunto enriquecido cerca del umbral. Con la
+  distribución natural, aunque se generalizasen, se esperarían unos pocos, y no aparece ninguno: cerca del umbral el
+  empuje tampoco va hacia la respuesta pedida. (Corregido el 01/12: una primera lectura tomó la columna equivocada del
+  JSON —`margin` lleva delante al huésped solo— y daba 0,09 y 0,55.)
+- **Lo que queda es el mismo sesgo de siempre.** Empuja hacia la respuesta "archivado" sin leer la escena ni la
+  instrucción. Es magnitud, no interpretación.
+- **El instrumento es sólido.** El sustituto acierta todos los signos, también cerca del umbral, así que el resultado
+  negativo no se debe a la medida.
+
+**Conclusión.** Con este acoplamiento (escritura acotada por β‖h‖) y estas tareas, las cabezas de la colonia no cambian
+decisiones de Qwen. Las palancas posibles son tres, y ninguna está validada:
+
+1. Tareas en las que Qwen esté de verdad cerca del umbral (familias más difíciles, p. ej. `archivedp8`, o elegir la
+   familia por su distribución de márgenes).
+2. Más presupuesto de escritura (β, ganancia) o conductos en capas más influyentes. Es magnitud: hay que vigilar que no
+   reaparezca la amplificación.
+3. Pedir a la colonia una información que Qwen no tenga en el contexto (el donante como canal). Esto cambia la pregunta
+   de P2.
+
+## 27. La puerta del sustituto: validar antes de seleccionar (propuesta, 01/12/2026, pendiente de validar)
+
+**El problema.** El sustituto lineal (§20, §21) está validado en un sitio concreto: las familias del valor archivado,
+escrituras acotadas por β‖h‖, los cables de P0 y las cabezas de P2a cerca de sus códigos. Fuera de ahí nadie lo ha
+medido. Una búsqueda que selecciona con él en otro régimen puede elegir por un error del instrumento sin que nadie lo
+note. Es el caso de SPEC-VALIDEZ-MEDIDA Y4 (una medida que no puede decidir se rechaza antes de gastar) y Y7 (el
+instrumento que falla lo dice y no cuenta).
+
+**La regla.** Ninguna búsqueda selecciona con el sustituto sin una puerta aprobada para su régimen. La puerta mide el
+sustituto contra lo exacto en ese régimen, emite un veredicto (pasa, falla o sin potencia) y lo deja escrito. La
+búsqueda lo lee antes de arrancar.
+
+**El bucle abierto, medido también con cabezas** (01/12). En vivo, las cabezas leen la activación del Qwen ya
+perturbado, incluida la que han causado ellas, y eso es lo que juzga el juez. La reproducción (y el sustituto) les da la
+del Qwen solo. En los tres juicios de P2a la diferencia entre las dos es pequeña:
+
+| run | r vivo/reproducción | media vivo / reproducción | mayor diferencia por pregunta | mediana del desplazamiento |
+|---|---|---|---|---|
+| P2a A (`colony-host-p2a`) | 0,998 | +0,093 / +0,094 | 0,065 | 0,135 |
+| en pareja A (`-pairs`) | 0,9993 | +0,042 / +0,041 | 0,041 | 0,170 |
+| en pareja B (`-pairs`) | 0,9996 | +0,042 / +0,042 | 0,036 | 0,161 |
+| cruces A (`-cross`) | 0,998 | +0,023 / +0,024 | 0,040 | 0,134 |
+
+En media la realimentación no pesa. Por pregunta sí puede pesar: hasta un 30–50 % del desplazamiento típico. Y crecerá
+con escrituras mayores. Por eso la puerta la mide (§27.2) y no la da por supuesta.
+
+### 27.1 El régimen: qué tiene que coincidir
+
+La puerta vale para una **clave de régimen**. Si cambia cualquiera de sus partes, hay que pasarla otra vez:
+
+| parte | por qué cambia la validez |
+|---|---|
+| familia de tareas y su objetivo (qué margen, entre qué respuestas) | el gradiente y la curvatura son de cada tarea; sin un objetivo escalar no hay sustituto |
+| distribución de las tareas (natural o enriquecida cerca del umbral, `--enrich`) | el acierto de signo importa donde hay preguntas cerca del umbral |
+| conductos: capas, aristas, κ, β, saturación, cota de la ganancia | fijan el tamaño de las escrituras, y la linealización depende de él |
+| clase de cabeza (cable, cabezas con `Generator`, p de entradas) | la no linealidad de la cabeza entra en la escritura |
+| radio de validez: la distancia máxima a los códigos propios que se ha medido | la búsqueda se aleja; fuera de lo medido no hay garantía |
+| versión del código del sustituto y de los conductos (hash de `surrogate_kernel.py`, `host_link.py`) | un cambio de semántica invalida lo medido |
+
+### 27.2 Qué mide
+
+**Tareas:**
+- 100 preguntas (50 escenas en pareja cuando la familia es en pareja) de la partición de búsqueda, en un tramo de índices
+  que la búsqueda no usa;
+- con la misma distribución que tendrá la búsqueda (enriquecida si ella lo está);
+- nunca de la partición reservada (`confirmation`), que queda intacta para el juez (Y5).
+
+**Candidatos** (≥ 16):
+- el cable;
+- las cabezas con sus códigos propios;
+- perturbaciones aleatorias de los códigos a tres radios: σ de la búsqueda, 3σ y el radio de validez que se quiere
+  declarar;
+- en una puerta de salida, los ganadores (§27.4).
+
+**Comparaciones:**
+
+| comparación | qué comprueba | umbral propuesto |
+|---|---|---|
+| sustituto frente a reproducción exacta, por tarea y candidato | la linealización | r ≥ 0,95 |
+| pendiente de esa recta (magnitud) | que no infle ni encoja el efecto | entre 0,8 y 1,25 |
+| reproducción exacta frente a en vivo (subconjunto de 20 preguntas) | el bucle abierto: que leer al Qwen ya perturbado no cuente | r ≥ 0,98 |
+| orden de los candidatos por su fitness media (sustituto frente a exacto) | que la selección elija lo mismo | Spearman ≥ 0,9, y el mejor del sustituto entre los 2 mejores de lo exacto |
+| signo de la decisión, 1[m₀ + desplazamiento > 0], en las celdas cercanas al umbral (\|m₀\| < 2 × el mayor desplazamiento exacto medido) | lo que paga la fitness por cruces | acierto ≥ 95 % |
+
+- Los umbrales son propuestas. Lo medido en §20, §22 y §26 queda holgadamente por encima: r 0,986–0,997, signos
+  200/200 y 24/24, Spearman 1.
+- Según la fitness que vaya a usar la búsqueda, la puerta exige unas filas u otras:
+  - **media o equilibrada:** linealización, magnitud, bucle abierto y orden;
+  - **por cruces:** además, el signo cerca del umbral.
+
+### 27.3 El veredicto
+
+- **Pasa:** todas las filas exigidas cumplen.
+- **Falla:** alguna fila exigida no cumple. La búsqueda no arranca. El informe dice cuál falló y con qué valor.
+- **Sin potencia** (Y4). Hay dos casos:
+  - **Para medir el signo:** menos de 30 celdas cercanas al umbral. En la búsqueda, la fitness por cruces no se puede
+    usar en ese régimen; la media sí, si sus filas pasan.
+  - **Para el juez:** se cuentan las preguntas reservadas que el mayor desplazamiento medido podría cruzar, es decir las
+    de \|m₀\| menor que ese desplazamiento, contando sólo m₀ del huésped solo, que no es un dato de selección. Si son
+    menos de 10, el juez no puede decidir sobre rescates y daños y se avisa antes de gastar. En §26 este aviso habría
+    salido antes de los 15 minutos del juez: sólo 3 preguntas reservadas con \|m₀\| < 0,1.
+
+La puerta queda escrita en `runs/<puerta>/gate.json`, con la clave, las métricas, el veredicto, la fecha y los hashes.
+Una puerta aprobada se reutiliza mientras la clave coincida.
+
+### 27.4 Durante y después de la búsqueda
+
+- **Radio.** La búsqueda conoce el radio de validez de su puerta. Si el centro de la búsqueda se aleja más que eso de los
+  códigos propios, se detiene y lo dice. No se recorta en silencio.
+- **Puerta de salida.** Al terminar, los ganadores pasan la misma comparación en las tareas de la puerta. Las
+  comprobaciones que el juez ya hace en las reservadas pasan a ser parte del veredicto del run, no un informe aparte:
+  signos del ganador, orden de los 8 candidatos, sustituto frente a reproducción exacta. Si fallan, el resultado del run
+  queda marcado como no válido para decidir, aunque el juez exacto haya corrido.
+- **La generación libre** no la cubre el sustituto: cambia el camino de tokens. Siempre la juzga lo exacto.
+
+### 27.5 Lo que habría que construir (no se toca código hasta validar)
+
+- `tools/surrogate_gate.py <out> --family ... --conduits <run P0> [--enrich N] [--fitness mean|crossing] [--radius r]`:
+  - calcula la clave;
+  - corre las comparaciones con el ejecutor exacto por lotes y el kernel;
+  - escribe `gate.json`.
+
+  Coste estimado: unos minutos (100 preguntas × ~16 candidatos en reproducción exacta, más 20 en vivo).
+- `host_p2a.py` y `host_p2a_pairs.py` exigen `--gate <dir>`. Comprueban que la clave coincida y que el veredicto valga
+  para su fitness, vigilan el radio y escriben la puerta de salida en su resultado.
+- Tests:
+  - una clave distinta se rechaza;
+  - un régimen sintético con β grande, donde la linealización se rompe, falla;
+  - pocas celdas cerca del umbral dan "sin potencia";
+  - una puerta aprobada se reutiliza sin volver a correr.
+
+### 27.6 Preguntas para validar
+
+1. **Umbrales:** ¿valen los de la tabla, o se prefieren más estrictos?
+2. **¿Se permite saltarse la puerta?** Opción: `--ungated` para explorar, con el run marcado como no válido para
+   decidir. La alternativa es no permitirlo nunca.
+3. **Radio de validez:** ¿se declara a mano en la puerta, o la puerta lo busca sola, ampliando el radio hasta que una fila
+   falle?

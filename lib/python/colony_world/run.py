@@ -10,6 +10,7 @@ class Ticker:
         self.world, self.block = world, block
         self.capture = world.dev.type == "cuda" if capture is None else capture
         self.graph = None
+        self.version = None
 
     def _capture(self):
         """One graph for `block` ticks. Warming it up runs a tick, so the world is put back as it was."""
@@ -21,6 +22,7 @@ class Ticker:
             w.advance()
         torch.cuda.current_stream().wait_stream(stream)
         w.restore(before)
+        self.version = getattr(w, "graph_version", 0)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
             for _ in range(self.block):
@@ -35,6 +37,8 @@ class Ticker:
             for _ in range(ticks):
                 w.advance()
             return
+        if self.graph is not None and self.version != getattr(w, "graph_version", 0):
+            self.graph = None  # the world changed what a tick does since the capture (ColonyWorld.graph_version)
         if self.graph is None and ticks >= self.block:
             self._capture()
         for _ in range(ticks // self.block):

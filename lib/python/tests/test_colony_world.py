@@ -787,6 +787,403 @@ class Company(unittest.TestCase):
         torch.testing.assert_close(paid, torch.tensor([.05, .05, .1]))
 
 
+class DissipationLaw(unittest.TestCase):
+    """L0 of SPEC-COLONIA-EN-RED §16: the dissipation law, a second physics of the world."""
+
+    BASE = dict(patches=3, separation=2, contrast=.5, storage=1., energy0=.5, rep_threshold=.8, cross_threshold=.7,
+                flux=.2, uptake=.05, metabolism=2e-3, move_cost=2e-3, transfer_loss=.02, channel_credit=0.,
+                company_relief=4.)
+    LAW = dict(structure=.2, relief_floor=.3, build_efficiency=.9)
+
+    def batch(self, laws, **kw):
+        from dataclasses import replace
+        ph = physics(**(self.BASE | kw))
+        return ColonyWorld(substrate_on(CPU), [replace(ph, **law) for law in laws], 3, CPU)
+
+    def test_a_world_without_the_law_lives_as_before_in_a_batch_with_it(self):
+        alone = self.batch([{}])
+        both = self.batch([{}, self.LAW])
+        run(alone, 300)
+        run(both, 300)
+        N = alone.N
+        for name in ("alive", "node", "energy", "code", "age"):  # (a uid counts births across the batch)
+            self.assertTrue(torch.equal(getattr(alone, name), getattr(both, name)[:N]), name)
+        self.assertTrue(torch.equal(alone.R[0], both.R[0]))
+        self.assertFalse(torch.equal(both.energy[:N], both.energy[N:]))
+
+    def test_the_identity_closes_every_tick_with_births_deaths_and_recycling(self):
+        w = self.batch([self.LAW, self.LAW | dict(relief_floor=0.), dict(relief_floor=.3)], initial=40)
+        with torch.inference_mode():
+            for _ in range(30):
+                run(w, 20)
+                residual = (w.total_energy() - w.expected_energy()).abs().max()
+                self.assertLess(float(residual), 1e-3)
+        self.assertGreater(int(w.counts["births"][:2].min()), 0)
+        self.assertGreater(int(w.counts["deaths"][:2].min()), 0)
+        self.assertEqual(float(w.ledger["debt"].sum()), 0., "no reserve is left owing")
+
+    def test_with_the_sources_off_usable_energy_never_grows(self):
+        w = self.batch([self.LAW], flux=0., initial=40, uptake=.2)
+        with torch.inference_mode():
+            for g in range(w.G):  # food to eat, and to recycle
+                w.R[0, g] = .3
+        usable = lambda: float(w.total_energy()[0])
+        last = usable()
+        for _ in range(400):
+            run(w, 1)
+            now = usable()
+            self.assertLessEqual(now, last + 1e-5)
+            last = now
+        self.assertGreater(int(w.counts["births"].sum()), 0)
+        self.assertGreater(int(w.counts["deaths"].sum()), 0)
+
+    def test_a_child_costs_its_structure_and_a_death_gives_the_body_back(self):
+        from colony_world.world import ROLE_BASE
+        w = self.batch([self.LAW], flux=0., metabolism=0., move_cost=0.)
+        base = w.geometry["patches"][0]
+        with torch.inference_mode():
+            w.alive.zero_()
+            w.alive[0], w.node[0], w.energy[0], w.age[0] = True, base, .9, 1
+            w._recount()
+            w.set_base(0)
+            w.assign_roles([0], ROLE_BASE)
+            heat = float(w.ledger["dissipated"][0])
+            w.advance()
+        kid = int((w.alive & (torch.arange(w.M) != 0)).nonzero()[0])
+        m0, eta = .2, .9
+        self.assertAlmostEqual(float(w.energy[kid]), float(w.energy[0]) - m0 / eta, places=5)
+        self.assertAlmostEqual(float(w.ledger["dissipated"][0]) - heat, m0 / eta - m0, places=5)
+        with torch.inference_mode():
+            node = int(w.node[kid])
+            before = float(w.R[0, node])
+            w.energy[kid] = -1e-4
+            w.die(w.alive.clone())
+        self.assertFalse(bool(w.alive[kid]))
+        self.assertAlmostEqual(float(w.R[0, node]) - before, m0 - 1e-4, places=6)
+
+    def test_the_floor_keeps_what_contact_cannot_shelter(self):
+        w = self.batch([{}, dict(relief_floor=.5)], metabolism=1e-2, flux=0., uptake=0., signal_cost=0.,
+                       publish_cost=0.)
+        N = w.N
+        with torch.inference_mode():
+            w.alive.zero_()
+            node = w.geometry["patches"][0]
+            for s in (0, 1, 2, 3, N, N + 1, N + 2, N + 3):
+                w.alive[s], w.node[s], w.energy[s], w.age[s] = True, node, .5, 1
+            w._recount()
+            w._neighbourhood()
+            before = w.energy.clone()
+            w.upkeep(w.alive.clone())
+        paid = before - w.energy
+        s = 1 / (1 + 4 * 3)  # three others on its node
+        self.assertAlmostEqual(float(paid[0]), 1e-2 * s, places=7)
+        self.assertAlmostEqual(float(paid[N]), 1e-2 * (.5 + .5 * s), places=7)
+
+    def test_the_origin_closes_under_the_law(self):
+        w = self.batch([self.LAW, self.LAW], basal_flux=.3, initial=40)
+        w.repopulating = True
+        with torch.inference_mode():
+            w.enable_origin(radius=0, resident_ticks=5)
+        run(w, 500)
+        held, expected = w.origin_balance()
+        torch.testing.assert_close(held, expected, rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(held.sum(1), w.total_energy(), rtol=1e-4, atol=1e-3)  # float32 energies
+        self.assertGreater(int(w.counts["deaths"].sum()), 0)
+
+    def test_a_copy_declares_its_bodies_and_closes_from_there(self):
+        src = self.batch([{}], initial=40)
+        run(src, 100)
+        w = self.batch([{}, self.LAW], initial=40)
+        with torch.inference_mode():
+            w.copy_worlds(src, [0, 0])
+            w.declare_energy()
+        run(w, 300)
+        residual = (w.total_energy() - w.expected_energy()).abs().max()
+        self.assertLess(float(residual), 1e-3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and Triton")
+    def test_a_captured_block_under_the_law_is_the_eager_life(self):
+        from dataclasses import replace
+        from colony_world.run import Ticker
+        dev = torch.device("cuda")
+        ph = physics(**(self.BASE | dict(initial=40)))
+        lives = []
+        for captured in (False, True):
+            w = ColonyWorld(substrate_on(dev), [replace(ph, **self.LAW), replace(ph, relief_floor=.3), ph], 3, dev)
+            if captured:
+                Ticker(w, block=20).run(200)
+            else:
+                run(w, 200)
+            lives.append(w)
+        a, b = lives
+        for name in ("alive", "node", "energy", "code", "R"):
+            self.assertTrue(torch.equal(getattr(a, name), getattr(b, name)), name)
+        for k in a.ledger:
+            torch.testing.assert_close(a.ledger[k], b.ledger[k], msg=k)
+        self.assertGreater(int(a.counts["deaths"][0]), 0)
+
+
+class Network(unittest.TestCase):
+    """RN1 of SPEC-COLONIA-EN-RED: the base, the accounting of origin, the cut and the reference roles."""
+
+    PHYS = ("alive", "node", "energy", "code", "uid", "age", "R", "field", "out")
+
+    def net(self, worlds=1, **kw):
+        base = dict(patches=3, separation=2, contrast=0., storage=1., energy0=.5, rep_threshold=.8, flux=.2,
+                    uptake=.05, metabolism=1e-3, move_cost=1e-3, transfer_loss=.02, channel_credit=0.)
+        return world(worlds=worlds, **(base | kw))
+
+    def lone(self, w, roles):
+        """Only the given (node, role) live, one each, with half a store."""
+        with torch.inference_mode():
+            w.alive.zero_()
+            for i, (node, role) in enumerate(roles):
+                w.alive[i] = True
+                w.node[i] = node
+                w.energy[i] = .5
+                w.age[i] = 1
+            w._recount()
+
+    def test_the_base_gets_its_share_in_every_period_and_zero_is_the_draw_as_it_was(self):
+        ws = [self.net(worlds=1, basal_flux=b) for b in (0., .3)]
+        with torch.inference_mode():
+            for w in ws:
+                w.alive.zero_()
+            base = ws[0].patch_masks[0]
+            for k in range(12):
+                for w in ws:
+                    w.clock.fill_(k * w.ph.period)
+                    w.R.zero_()
+                    w.feed(w.alive)
+                on = ws[0].patch_inject.index_select(0, ws[0].patch_on()).view(-1)
+                P = ws[0].patch_inject.shape[0]
+                off = (ws[0].patch_inject.sum(0) - on) / (P - 1)
+                drawn = .2 * (.5 * on + .5 * off)
+                self.assertTrue(torch.equal(ws[0].R[0], drawn), "0: the draw as it was")
+                expect = .2 * (.7 * (.5 * on + .5 * off) + .3 * ws[1].basal_inject)
+                torch.testing.assert_close(ws[1].R[0], expect)
+                self.assertGreaterEqual(float(ws[1].R[0][base].sum()), .3 * .2 - 1e-7, "the base, always")
+
+    def test_the_accounting_changes_nothing_and_closes_by_category(self):
+        lives = []
+        for origin in (False, True):
+            w = self.net(worlds=2, minimum=8, repopulation="fitness", basal_flux=.2)
+            w.repopulating = True
+            with torch.inference_mode():
+                if origin:
+                    w.enable_origin(radius=0, resident_ticks=5)
+            run(w, 400)
+            lives.append(w)
+        a, b = lives
+        for name in self.PHYS:
+            self.assertTrue(torch.equal(getattr(a, name), getattr(b, name)), name)
+        for k in a.ledger:
+            self.assertTrue(torch.equal(a.ledger[k], b.ledger[k]), k)
+        held, expected = b.origin_balance()
+        torch.testing.assert_close(held, expected, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(held.sum(1), b.total_energy(), rtol=1e-4, atol=1e-4)
+        self.assertGreater(float(b.oled["supplied"][:, 0].min()), 0., "basal food came in")
+        self.assertGreater(float(b.oled["supplied"][:, 3].min()), 0., "and peripheral food")
+        self.assertGreater(int(b.counts["deaths"].sum()), 0)
+
+    def test_a_cut_neither_creates_nor_destroys_and_the_donor_keeps_its_gift(self):
+        w = self.net(worlds=2)
+        K = w.g.nbr.shape[1]
+        block = torch.zeros(2, w.G, K + 1, dtype=torch.bool)
+        block[1] = True  # world 1: no gift leaves at all
+        w.block_edges(block)
+        run(w, 300)
+        self.assertGreater(float(w.obs["given"][0]), 0.)
+        self.assertEqual(float(w.obs["given"][1]), 0.)
+        residual = (w.total_energy() - w.expected_energy()).abs().max()
+        self.assertLess(float(residual), 1e-3)
+
+    def test_a_fed_reference_has_children_of_its_role_and_the_accounting_says_whose_energy_it_is(self):
+        from colony_world.world import ROLE_BASE, O_INIT, O_BASAL
+        w = self.net(basal_flux=1.)
+        base = w.geometry["patches"][0]
+        self.lone(w, [(base, ROLE_BASE)])
+        with torch.inference_mode():
+            w.enable_origin(radius=0)
+            w.assign_roles([0], ROLE_BASE)
+        first = int(w.uid[0])
+        run(w, 300)
+        self.assertGreater(int(w.counts["births"].sum()), 0, "a reference reproduces")
+        self.assertTrue(bool((w.parent[w.alive] == first).any()), "children of the founder")
+        self.assertTrue(bool((w.role[w.alive] == ROLE_BASE).all()), "with its role")
+        got = w.origin_take()
+        self.assertEqual(float(got["births_region"].sum()), float(w.counts["births"].sum()))
+        self.assertEqual(float(got["births_role"][0, ROLE_BASE]), float(w.counts["births"].sum()))
+        c = got["births_region_c"][0]
+        self.assertGreater(float(c[O_INIT] + c[O_BASAL]), 0.)
+        self.assertEqual(float(c[3:].sum()), 0.)
+
+    def test_a_role_and_a_script_go_with_who_dies(self):
+        from colony_world.world import ROLE_RELAY
+        w = self.net()
+        self.lone(w, [(w.geometry["patches"][1], ROLE_RELAY)])
+        with torch.inference_mode():
+            w.set_base(0)
+            w.assign_roles([0], ROLE_RELAY)
+            w.script(torch.tensor([0]))
+            w.energy[0] = -1.
+            w.die(w.alive.clone())
+        self.assertFalse(bool(w.alive[0]))
+        self.assertEqual(int(w.role[0]), 0)
+        self.assertFalse(bool(w.scripted[0]))
+
+    def test_with_all_the_food_in_the_base_no_birth_is_paid_by_the_periphery(self):
+        w = self.net(worlds=3, basal_flux=1., initial=40)
+        with torch.inference_mode():
+            w.enable_origin(radius=0, resident_ticks=5)
+        run(w, 600)
+        got = w.origin_take()
+        self.assertGreater(float(w.obs["given"].sum()), 0., "they give")
+        self.assertGreater(int(w.counts["births"].sum()), 0, "and are born")
+        self.assertGreater(int(w.counts["moves"].sum()), 0, "and move, in and out")
+        self.assertEqual(float(w.oled["supplied"][:, 3].sum()), 0.)
+        self.assertEqual(float(got["births_region_c"][:, 3:].sum()), 0., "nothing peripheral pays a birth")
+
+    def test_a_route_of_relays_relays_and_a_shuttle_only_returns(self):
+        from colony_world.world import ROLE_BASE, ROLE_RELAY, ROLE_SHUTTLE
+        w = self.net(worlds=1, metabolism=1e-4)
+        with torch.inference_mode():
+            w.set_base(0)
+        tree = w.branch_nodes().nonzero().squeeze(1).tolist()
+        base = w.geometry["patches"][0]
+        roles = [(base, ROLE_BASE)] + [(n, ROLE_RELAY) for n in tree]
+        self.lone(w, roles)
+        with torch.inference_mode():
+            w.enable_origin(radius=0, resident_ticks=5)
+            for i, (_, r) in enumerate(roles):
+                w.assign_roles([i], r, relay_give=.1)
+        run(w, 400)
+        relays = w.origin_take()
+        self.assertGreater(float(relays["gift_in"][0, 2:].sum()), 0., "energy reaches the base by >= 2 relays")
+
+        s = self.net(worlds=1, metabolism=1e-4)
+        roles = [(base, ROLE_BASE), (base, ROLE_SHUTTLE), (base, ROLE_SHUTTLE)]
+        self.lone(s, roles)
+        with torch.inference_mode():
+            s.enable_origin(radius=0, resident_ticks=5)
+            for i, (_, r) in enumerate(roles):
+                s.assign_roles([i], r)
+        run(s, 1500)
+        shuttle = s.origin_take()
+        back = float(shuttle["gift_in"][0].sum() + shuttle["body_in"][0])
+        self.assertGreater(back, 0., "a shuttle brings energy back")
+        self.assertEqual(float(shuttle["gift_in"][0, 2:].sum()), 0., "but never by relays")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and Triton")
+    def test_a_captured_block_with_roles_accounting_and_a_cut_is_the_eager_life(self):
+        from colony_world.run import Ticker
+        from colony_world.world import ROLE_BASE, ROLE_RELAY, ROLE_SHUTTLE
+        dev = torch.device("cuda")
+        lives = []
+        for captured in (False, True):
+            w = ColonyWorld(substrate_on(dev), physics(patches=3, separation=2, contrast=.5, storage=1., energy0=.5,
+                                                       rep_threshold=.8, channel_credit=0., basal_flux=.2), 3, dev,
+                            worlds=2)
+            with torch.inference_mode():
+                w.enable_origin(radius=0, resident_ticks=5)
+                n = int(w.alive.view(2, -1)[0].sum())
+                w.assign_roles(torch.arange(0, 4, device=dev), ROLE_BASE)
+                w.assign_roles(torch.arange(4, 8, device=dev), ROLE_RELAY)
+                w.assign_roles(torch.arange(8, 10, device=dev), ROLE_SHUTTLE)
+                block = torch.zeros(2, w.G, w.g.nbr.shape[1] + 1, dtype=torch.bool)
+                block[1, :, 0] = True
+                w.block_edges(block)
+            if captured:
+                Ticker(w, block=20).run(100)
+            else:
+                run(w, 100)
+            lives.append(w)
+        a, b = lives
+        for name in self.PHYS + ("orig", "orig_R", "role", "anchor"):
+            self.assertTrue(torch.equal(getattr(a, name), getattr(b, name)), name)
+        for k in a.oled:
+            torch.testing.assert_close(a.oled[k], b.oled[k], msg=k)
+        for k in a.oobs:
+            torch.testing.assert_close(a.oobs[k], b.oobs[k], msg=k)
+        self.assertGreater(n, 10)
+
+    def test_a_relay_depth_lapses_after_the_window_and_the_return_is_still_counted(self):
+        from colony_world.world import ROLE_RELAY, O_OUT, O_GIFT
+        w = self.net(worlds=2, metabolism=0., uptake=0.)
+        N = w.N
+        with torch.inference_mode():
+            w.enable_origin(radius=0, resident_ticks=0, relay_window=10)
+            n = next(int(x) for x in w.branch_nodes().nonzero().squeeze(1)
+                     if bool(w.basal_region[w.route_in[x]]))
+            w.alive.zero_()
+            for s in (0, N):
+                w.alive[s], w.node[s], w.energy[s], w.age[s] = True, n, .5, 1
+                w.orig[s].zero_()
+                w.orig[s, O_OUT + 1] = .5  # relayed once already
+            w._recount()
+            w.assign_roles([0, N], ROLE_RELAY, relay_give=.5)
+            w.clock.fill_(100)
+            w.relay_t[0] = 100  # fresh
+            w.relay_t[N] = 50  # received nothing relayed for 50 ticks: past the window
+            w.advance()
+        got = w.origin_take()["gift_in"]
+        self.assertGreater(float(got[0, 2]), 0., "a fresh depth adds a relay")
+        self.assertEqual(float(got[1, 2:].sum()), 0., "a lapsed one starts again")
+        self.assertGreater(float(got[1, 1]), 0.)
+        torch.testing.assert_close(got[0].sum(), got[1].sum(), msg="the return, counted the same")
+
+    def test_who_acts_by_a_rule_never_publishes(self):
+        from colony_world.world import ROLE_BASE
+        w = self.net(worlds=3, initial=24)
+        N = w.N
+        with torch.inference_mode():
+            w.set_base(0)
+            w.assign_roles(torch.arange(N), ROLE_BASE)  # world 0: roles
+            w.policy[1] = 3  # world 1: a policy; world 2: the network
+        run(w, 20)
+        g = w.gate.view(3, N)
+        self.assertEqual(float(g[0].abs().max()), 0.)
+        self.assertEqual(float(g[1].abs().max()), 0.)
+        self.assertGreater(float(g[2].abs().max()), 0., "the network still publishes on a shared channel")
+
+    def test_diffusion_flows_down_the_gradient_within_the_network(self):
+        from colony_world.world import ROLE_DIFFUSE
+        w = self.net(metabolism=0., uptake=0., flux=0.)
+        with torch.inference_mode():
+            w.set_base(0)
+            a = next(n for n in range(w.G) if not bool(w.basal_region[n]) and int(w.g.valid[n].sum()) > 0)
+            b = int(w.g.nbr[a][w.g.valid[a]][0])
+            w.alive.zero_()
+            for s, (n, e) in enumerate(((a, .8), (b, .2))):
+                w.alive[s], w.node[s], w.energy[s], w.age[s] = True, n, e, 1
+            w._recount()
+            net = torch.zeros(w.G, dtype=torch.bool)
+            net[[a, b]] = True
+            w.assign_roles([0, 1], ROLE_DIFFUSE, diffusion=.1, network=net)
+            w.advance()
+        if a == b:
+            self.skipTest("a self-loop")
+        loss = float(w.cq("transfer_loss")[0])
+        self.assertAlmostEqual(float(w.energy[0]), .8 - .1 * .6, places=5)
+        self.assertAlmostEqual(float(w.energy[1]), .2 + .1 * .6 * (1 - loss), places=5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and Triton")
+    def test_a_cut_after_the_capture_is_captured_anew(self):
+        from colony_world.run import Ticker
+        dev = torch.device("cuda")
+        w = ColonyWorld(substrate_on(dev), physics(channel_credit=0.), 3, dev, worlds=2)
+        ticker = Ticker(w, block=10)
+        ticker.run(20)
+        given = w.obs["given"].clone()
+        with torch.inference_mode():
+            block = torch.zeros(2, w.G, w.g.nbr.shape[1] + 1, dtype=torch.bool)
+            block[1] = True
+            w.block_edges(block)
+        ticker.run(40)
+        self.assertGreater(float(w.obs["given"][0] - given[0]), 0.)
+        self.assertEqual(float(w.obs["given"][1] - given[1]), 0., "the replayed graph knows the cut")
+
+
 class Determinism(unittest.TestCase):
     def snapshot(self, w):
         return {k: v for k, v in w.snapshot().items()} | dict(R=w.R.clone(), ledger={k: v.clone() for k, v in

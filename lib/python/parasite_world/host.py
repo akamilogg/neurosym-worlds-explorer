@@ -282,14 +282,22 @@ class Host:
 
     # --- a task ---------------------------------------------------------------------------------------------------
     @torch.inference_mode()
-    def launch(self, task, max_new=8, on_tick=None, pay=True, meanwhile=None, fetch=None):
+    def launch(self, task, max_new=8, on_tick=None, pay=True, meanwhile=None, fetch=None, force=False):
         """One task for every row (row 0: the host alone), without waiting for the device: the ticks are queued, the
         verdict judged and, if pay, the worlds paid counterfactually on it (§7.2: against each world's twin or the
         host alone). meanwhile() runs once the prompt's ticks are queued (the device has ~a second of work); fetch()
         returns device tensors to keep with the task's record. self.margin holds, per row, logit(current) -
         logit(archived) at the first position where the two values differ, for rows whose answer so far is their
-        common prefix (NaN otherwise). on_tick(t) runs after each tick is queued."""
+        common prefix (NaN otherwise). on_tick(t) runs after each tick is queued. force: the two values' common prefix
+        is read after the prompt, as if every row had answered it, so that every row has the margin at its first
+        generated token (SPEC-COLONIA-HUESPED §17; the answer then is not a free one, and is not judged)."""
         ids = self.encode(task["prompt"])
+        contrast = self.contrast(task)
+        if force:
+            if contrast is None:
+                raise ValueError("a forced margin needs a table task")
+            ids = ids + contrast[0][:contrast[2]]
+            pay = False
         T = len(ids)
         if T + max_new > self.max_len:
             raise ValueError("Task longer than the cache")
@@ -315,10 +323,11 @@ class Host:
                 v[:, :, :start].copy_(pv)
         out = torch.full((self.rows, max_new), -1, device=self.dev, dtype=torch.long)
         prompt = _upload(ids, self.dev)
-        answer = _upload(text_hash(task["answer"]), self.dev) if task.get("answer") is not None else None
-        contrast = self.contrast(task)
+        answer = _upload(text_hash(task["answer"]), self.dev) if task.get("answer") is not None and not force             else None
         if contrast is not None:
             cur, arch, kc = contrast
+            if force:  # the prefix was read with the prompt: the values differ at the first generated token
+                cur, arch, kc = cur[kc:], arch[kc:], 0
             prefix_ids = _upload(cur[:kc], self.dev)
         self.token[:, 0] = prompt[start]
         self.margin = torch.full((self.rows,), float("nan"), device=self.dev)
