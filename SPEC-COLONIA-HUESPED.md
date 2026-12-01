@@ -1053,8 +1053,10 @@ del Qwen solo. En los tres juicios de P2a la diferencia entre las dos es pequeñ
 | en pareja B (`-pairs`) | 0,9996 | +0,042 / +0,042 | 0,036 | 0,161 |
 | cruces A (`-cross`) | 0,998 | +0,023 / +0,024 | 0,040 | 0,134 |
 
-En media la realimentación no pesa. Por pregunta sí puede pesar: hasta un 30–50 % del desplazamiento típico. Y crecerá
-con escrituras mayores. Por eso la puerta la mide (§27.2) y no la da por supuesta.
+En media la realimentación no pesa. Por pregunta sí puede pesar: hasta un 30–50 % del desplazamiento típico. Pero el
+signo del margen final sólo cambia entre vivo y reproducción en 0, 1, 0 y 0 preguntas (de 200). Que la diferencia
+crezca con escrituras mayores es plausible, pero no está medido. Por eso la puerta lo mide (§27.2) y no lo da por
+supuesto.
 
 ### 27.1 El régimen: qué tiene que coincidir
 
@@ -1103,7 +1105,9 @@ La puerta vale para una **clave de régimen**. Si cambia cualquiera de sus parte
 ### 27.3 El veredicto
 
 - **Pasa:** todas las filas exigidas cumplen.
-- **Falla:** alguna fila exigida no cumple. La búsqueda no arranca. El informe dice cuál falló y con qué valor.
+- **Falla:** alguna fila exigida no cumple. Pierde respaldo usar el sustituto para ordenar candidatos en ese régimen,
+  y la búsqueda con sustituto no arranca. El juicio exacto (vivo) sigue siendo evidencia válida: el veredicto es del
+  sustituto, no del experimento (§27.7). El informe dice qué fila falló y con qué valor.
 - **Sin potencia** (Y4). Hay dos casos:
   - **Para medir el signo:** menos de 30 celdas cercanas al umbral. En la búsqueda, la fitness por cruces no se puede
     usar en ese régimen; la media sí, si sus filas pasan.
@@ -1148,3 +1152,230 @@ Una puerta aprobada se reutiliza mientras la clave coincida.
    decidir. La alternativa es no permitirlo nunca.
 3. **Radio de validez:** ¿se declara a mano en la puerta, o la puerta lo busca sola, ampliando el radio hasta que una fila
    falle?
+
+### 27.7 Octava revisión externa, conciliada: que la evolución pueda descubrir a quien aprovecha su efecto (01/12/2026)
+
+**Comprobado en el código y los JSON:**
+
+- **Qué percibe un individuo y cuándo** (`host_link.Conduits.perturb`).
+  - En la llamada de una capa, la cabeza lee dos cosas: la `z` de su fila de Qwen y lo que le acaba de llegar por los
+    conductos. Con eso decide qué envía y con qué ganancia escribe. Sólo después se aplica la escritura.
+  - En esa misma llamada no ve la consecuencia de lo que va a escribir. Sí ve la de escrituras anteriores cuando
+    llegan a una activación que la colonia lee después: otra capa del mismo token o tokens siguientes. Es una
+    causalidad local y con demora, coherente con la física buscada.
+  - En reproducción y en el sustituto, la dinámica interna de los conductos se conserva: siguen recibiendo y
+    retransmitiendo. Lo único abierto es el trayecto colonia → activaciones de Qwen → nueva lectura de la colonia.
+- **En P2a no hay energía por la tarea.**
+  - El juez corre con `pay=False`; quien usa la aptitud es la estrategia evolutiva externa, para mover los códigos.
+  - Corrijo lo que dije en la conversación ("el resultado les llega como energía entre generaciones"): eso es el
+    diseño del ecosistema, no lo que hace P2a.
+  - Son tres mecanismos distintos:
+    1. observar una consecuencia local (en vivo, sí);
+    2. seleccionar un genoma (la ES, con el sustituto);
+    3. cobrar energía por mantener una conexión (pendiente: es el experimento de simbiosis).
+- **Cambios de signo entre vivo y reproducción:** 0, 1, 0 y 0 preguntas en los cuatro juicios. Para estas ganadoras,
+  estas tareas y esta intensidad, el bucle abierto ha sido una aproximación razonable. Lo que los datos no dicen es
+  cuánto valdría la realimentación para candidatos que la búsqueda nunca eligió.
+- **Matiz a §26.**
+  - De las 24 preguntas con |m₀| < 0,5, Qwen solo estaba en el lado incorrecto en 13. En 6 de ellas, la ganadora movió
+    el margen hacia la respuesta correcta, pero ninguna llegó a cruzar.
+  - Frente al cable: 21 preguntas cercanas, 11 incorrectas, 5 mejoradas, ninguna cruzada.
+  - Por tanto hubo corrección parcial de algunos errores, que no llegó a convertirse en rescates. Eso pesa en la decisión
+    entre investigar la dirección de la señal, su magnitud o ambas.
+  - **Pero 6 de 13 es lo que daría el azar** (prueba de signo, p 0,71). Comprobado sobre todas las preguntas:
+
+    | dónde estaba Qwen solo | n | la ganadora empuja hacia la respuesta correcta | p (signo, una cola) |
+    |---|---|---|---|
+    | equivocado, cerca del umbral | 13 | 6 | 0,71 |
+    | acertando, cerca del umbral | 11 | 6 | 0,50 |
+    | equivocado, todas | 90 | 41 (46 %) | 0,83 |
+    | acertando, todas | 110 | 72 (65 %) | < 0,01 |
+
+    Frente al cable el patrón es el mismo: 39/90 y 66/110. La ganadora empuja hacia lo correcto cuando Qwen ya acierta,
+    y no cuando falla. Es la amplificación de §24, más débil, no una corrección. Las 6 preguntas no son un indicio de
+    que la colonia corrija errores; para eso tendría que superar el 50 % en las preguntas que Qwen falla.
+
+**Lo que se añade a §27:**
+
+1. **El veredicto de la puerta es del sustituto** (§27.3, ya cambiado). Para la fitness por cruces, la puerta mide
+   también cuántos rescates y daños exactos (en vivo frente al cable) recupera el sustituto. Un 95 % de acuerdo en el
+   signo puede coexistir con perder todos los cruces si casi ninguna decisión cambia. Fila nueva: de los cruces exactos,
+   cuántos predice el sustituto, y cuántos cruces predice que no ocurren. Se exige un mínimo de cruces exactos para
+   tener potencia.
+2. **Selección periódica en vivo, con dos vías de entrada.**
+   - Cada N generaciones se evalúan en vivo, con el ejecutor exacto y en tareas de búsqueda (nunca en las reservadas):
+     - **los k mejores del sustituto;**
+     - **una muestra de los descartados**, estratificada para cubrir comportamientos distintos (por ejemplo, por
+       rangos de fitness del sustituto y por distancia al centro).
+   - Lo medido en vivo decide quién se conserva y desde quién sigue la búsqueda: el centro de la ES puede moverse a un
+     candidato que destaque en vivo.
+   - Un candidato que mejora en vivo entra en un **archivo en vivo**, y sus descendientes se evalúan en vivo en las
+     revisiones siguientes. Sin eso, el filtro del sustituto lo volvería a eliminar en la generación siguiente.
+3. **Medir el valor de reaccionar.**
+   - Para cada genoma evaluado en vivo, y en la misma escena, se registran la **aptitud en vivo** y la diferencia
+     **aptitud en vivo − aptitud en reproducción exacta**.
+   - Interesan los candidatos cuya ventaja en vivo se repita en escenas nuevas y que además ayuden al huésped. Una
+     diferencia grande también puede salir de que la reproducción funcione especialmente mal, y eso no es reaccionar.
+   - El sustituto en lazo cerrado sólo se construye cuando esas evaluaciones encuentren ventajas repetibles que el
+     sustituto abierto ordene mal.
+
+**Lectura.** No hace falta dar más información a los individuos: en vivo ya tienen acceso causal local al huésped. Lo que
+falta es que la evolución pueda descubrir y conservar a quien aprovecha esa información.
+
+**Lo que habría que construir, además de §27.5:**
+- en `host_p2a_pairs.py`, `--live-every N --live-top k --live-sample m`, el archivo en vivo y el registro de vivo y de
+  vivo − reproducción por genoma;
+- en `surrogate_gate.py`, la fila de cruces recuperados.
+
+Coste: k + m candidatos × las preguntas de una revisión × el ejecutor exacto (unos 0,045 s por configuración y tarea en
+lotes). Con k = 4, m = 4 y 100 preguntas cada 10 generaciones, son unos 40 s por revisión. Sigue sin tocarse código
+hasta validar.
+
+**Preguntas para validar** (se suman a §27.6):
+
+4. ¿Valen k = 4, m = 4 y una revisión cada 10 generaciones?
+5. ¿Puede lo medido en vivo mover el centro de la ES directamente, o sólo decidir qué se conserva en el archivo?
+
+
+## 28. Novena revisión externa, conciliada: ¿se puede ayudar desde donde vive la colonia, y se puede saber cuándo? (propuesta, 01/12/2026, pendiente de validar)
+
+**Lo que la revisión separa, y se acepta:**
+
+- **Dos mitades de la reciprocidad.**
+  - P2a congela la organización y busca códigos con una ES externa; el juez corre con `pay=False`. Prueba si una
+    colonia dada puede ayudar a Qwen.
+  - No prueba si ayudar a Qwen permite a la colonia mantener una conexión que de otro modo perdería. Esa mitad sigue
+    pendiente en la línea de colonias. En la de parásitos sí hubo pago del huésped (SPEC-ECOSISTEMA-PARASITOS).
+- **La sospecha principal: el anillo está bien situado para comer, quizá no para ayudar.**
+  - El anillo y sus conductos se eligieron por un fenómeno ecológico real: abrir la ruta abastecía al núcleo.
+  - Nada en ese criterio exigía que el origen leyera información útil para las tablas, ni que el destino fuera un sitio
+    desde el que Qwen pudiera corregir una respuesta. Son dos propiedades independientes, que hemos esperado encontrar
+    en la misma ruta.
+  - Los datos encajan:
+    - en P0b, la conductancia explica el desplazamiento (r 0,998);
+    - en P2a, las cabezas mueven el margen y amplifican lo que Qwen ya prefiere (§27.7: 72/110 hacia lo correcto
+      cuando acierta, 41/90 cuando falla);
+    - los cruces de la búsqueda enriquecida no se trasladan a preguntas nuevas.
+- **Por eso, antes de más población, más profundidad de cabezas o más generaciones,** se calibra el mundo, como cuando
+  una cadena guionizada comprobó que la energía podía llegar al núcleo (SPEC-COLONIA-EN-RED, roles de referencia)
+  antes de pedir a la evolución que la descubriera.
+
+**Compatibilidad con "aprendizaje sólo de fuentes propias".** El oráculo y la sonda de §28.1–§28.2 son instrumentos del
+operador para calibrar el mundo, como EP0. Nunca entran en la selección, en la energía ni en lo que percibe la colonia.
+Establecen qué es físicamente posible. Lo que la colonia aprenda sigue saliendo sólo del veredicto del mundo.
+
+### 28.1 C1 · ¿Se puede corregir desde ahí? (el oráculo restringido)
+
+**El oráculo restringido.** En preguntas de desarrollo que Qwen solo falla, un oráculo conoce la respuesta correcta y
+optimiza una escritura que sólo puede usar lo que la colonia tiene a su alcance:
+- las neuronas de destino de los conductos;
+- los tokens en que escriben;
+- la misma cota por capa y token (β‖h‖).
+
+Los rescates se confirman con Qwen exacto. Parte de EP0 (`parasite_world/oracle.py`), que optimizaba todo el vector de
+`down_proj` en todas las posiciones y rescataba las 21 tareas falladas con cualquier β. Aquí se restringe el espacio de
+escritura.
+
+**Tres niveles de restricción**, para saber qué limita si falla:
+
+| nivel | qué puede elegir el oráculo | si falla aquí, lo que limita es… |
+|---|---|---|
+| R0 | todo el vector de `down_proj` en las capas de la colonia (EP0) | la tarea o la cota |
+| R1 | un valor libre por (neurona de destino, token), dentro de la cota | el emplazamiento: qué neuronas toca la ruta |
+| R2 | la estructura de la colonia: un envío por (origen, token), que se reparte a sus destinos por los conductos, y una ganancia en [0, 2] por destino. La ganancia no puede cambiar el signo | el actuador: cómo está cableada la ruta |
+
+**Primero, a primer orden y gratis.** Con la traza de cada pregunta (los `g` de §20 en las neuronas que tocan los
+conductos), el mayor desplazamiento alcanzable en R1 tiene forma cerrada: la cota por el gradiente restringido, en la
+norma dual. Basta un recorrido para saber en cuántas preguntas falladas el cruce está al alcance físicamente, antes de
+optimizar nada. En R2, a primer orden es un problema pequeño de optimización por pregunta.
+
+**Después, la confirmación exacta.** Optimización por gradiente en R1 y R2, como `oracle.py`, sobre unas 100 preguntas
+falladas de desarrollo, con rescates confirmados por decodificación exacta. Control: ruido de la misma norma en las
+mismas neuronas.
+
+**Qué decide.** Si incluso conociendo la respuesta apenas hay rescates en R1, hay que cambiar de tarea, de emplazamiento
+o de actuador antes de seguir evolucionando cabezas. Si R1 rescata y R2 no, el límite es el cableado: un envío común con
+ganancia sin signo.
+
+### 28.2 C2 · ¿Se puede saber qué hacer desde ahí? (la sonda de las lecturas locales)
+
+**La sonda.** En las preguntas que C1 declara corregibles, se pregunta si lo que la colonia lee de verdad antes de
+escribir permite elegir una intervención útil en escenas nuevas. Lo que lee la colonia es:
+- la `z` de sus neuronas de origen en los tokens ya leídos;
+- lo que llega por los conductos.
+
+**Cómo se mide.**
+- Se ajusta una sonda simple (lineal) en escenas de desarrollo, que predice desde esas lecturas la escritura del
+  oráculo (al menos su signo por origen y token), y se prueba en escenas nuevas.
+- Comparaciones:
+  - una regla que sólo amplifica la preferencia del huésped: empujar hacia lo que Qwen solo ya prefiere;
+  - las mismas lecturas intercambiadas entre escenas (escenas en pareja de §23, misma familia y mismo orden).
+- La medida final son los rescates menos los daños en Qwen exacto, aplicando la escritura que elige la sonda.
+
+**Qué decide.**
+
+| C1 | C2 | lectura |
+|---|---|---|
+| no | — | cambiar de tarea, de emplazamiento o de actuador |
+| sí | no | el destino permite corregir, pero las lecturas locales no orientan: cambiar el origen de la ruta, darle memoria o cambiar la tarea |
+| sí | sí | la física lo permite y la información está: los sospechosos pasan a ser la selección y el crédito (§27, y la reciprocidad de §28.4) |
+
+### 28.3 Una tarea más cercana al servicio: memoria con demora controlada
+
+**La tarea.** Una familia nueva:
+- al principio, una asignación aleatoria de claves a valores;
+- después, distractores de longitud controlada;
+- al final, la consulta de una clave.
+
+La asignación y la clave varían en cada escena.
+
+**Calibración.** En desarrollo se ajusta la demora hasta una región en la que Qwen solo a veces recupera el dato y a
+veces lo pierde. C1 y C2 se pasan también aquí: que una ruta local tenga señal al principio y capacidad de influir al
+final.
+
+**El servicio que ofrece a la colonia.** Conservar o retransmitir una distinción que estuvo presente y vuelve a ser útil
+después.
+
+**La intervención que lo hace revelador.** Cortar el conducto sólo durante la demora, manteniendo los cuerpos y
+devolviendo la escritura para la respuesta.
+- Si la mejora desaparece al cortar ese tramo y vuelve con la ruta intacta, mantener la conexión durante un intervalo
+  cumple una función para el huésped. Eso es más fuerte que "la perturbación cambia logits".
+- Hace falta un corte por ventana de tokens en `Conduits`, que hoy no existe: los cortes actuales son de aristas para
+  toda la tarea.
+
+Las tablas del valor archivado quedan como prueba de transferencia.
+
+### 28.4 Después: cerrar el circuito económico (la segunda mitad)
+
+Sólo cuando haya una oportunidad de cooperación demostrablemente accesible (C1 y C2 en sí), sobre una sola conexión que
+pueda variar:
+- la aportación mejora a Qwen en tareas nuevas (rescates menos daños, frente al cable);
+- el retorno contingente a esa mejora permite conservar o reconstruir la conexión más que el mismo pago desacoplado: la
+  misma energía total, entregada sin relación con la ayuda.
+
+No se exigen todavía varias colonias ni núcleos especializados. **Una sola ruta que preste un servicio identificable y
+persista gracias a él ya sería el primer resultado de simbiosis** de la visión del usuario.
+
+### 28.5 Orden y relación con §27
+
+1. **C1 a primer orden** con el sustituto, sobre las trazas que ya hay (tablas, emplazamiento actual): minutos.
+2. **C1 exacto** en R1 y R2. Si da "no", se repiten 1 y 2 con la tarea de memoria antes de tocar nada más.
+3. **C2** en lo corregible.
+4. **Según la tabla de §28.2:** cambiar el emplazamiento o la tarea, o pasar a la selección en vivo de §27 y a §28.4.
+
+La puerta de §27 y la selección en vivo siguen siendo válidas, pero dejan de ser lo urgente: si C1 da "no" en este
+emplazamiento, buscar mejores cabezas ahí no tiene objeto. No se toca código hasta validar.
+
+**Lo que habría que construir:**
+- `tools/host_c1.py`: el alcance a primer orden desde las trazas, y el oráculo restringido R1/R2 a partir de
+  `oracle.Channel` con máscara de neuronas y tokens;
+- `tools/host_c2.py`: la sonda, sus comparaciones y la aplicación exacta;
+- más adelante, la familia de memoria con demora en `parasite_world/tasks.py` (sin tocar las familias existentes) y el
+  corte por ventana de tokens en `Conduits`.
+
+**Preguntas para validar:**
+
+6. ¿Este orden (C1 → C2 → tarea de memoria → reciprocidad) va antes que construir §27?
+7. ¿Los tres niveles R0/R1/R2 del oráculo, o sólo R1 y R2?
+8. ¿La sonda de C2, lineal y con la escritura del oráculo como objetivo, o un objetivo más simple, como el signo del
+   empuje útil por pregunta?
