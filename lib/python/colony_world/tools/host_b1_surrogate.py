@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--judge-scales", default="0.03,0.1,0.3")
     ap.add_argument("--seed", type=int, default=None, help="another basis (B1's own if not given)")
     ap.add_argument("--windows", default=None)
+    ap.add_argument("--fitnesses", default="phi", help="phi (the smooth one, §29.4.3) and/or mean (the mean margin)")
+    ap.add_argument("--no-closed-form", action="store_true")
     a0 = ap.parse_known_args()[0]
     b1 = json.load(open(os.path.join(a0.b1, "b1.json")))["args"]  # B1's own arguments: the same setting
     a = argparse.Namespace(**(b1 | {k: v for k, v in vars(a0).items() if v is not None}))
@@ -104,8 +106,9 @@ def main():
     for w in wins:
         As = torch.stack([A[w][t["id"]] for t in search])  # (Q, L, k)
         m0s = torch.tensor([M0[t["id"]] for t in search], device=dev)
-        found[w]["closed form"] = torch.nn.functional.normalize(As.sum(0), dim=1)
-        for f in sur_scales:
+        if not a.no_closed_form:
+            found[w]["closed form"] = torch.nn.functional.normalize(As.sum(0), dim=1)
+        for f, fitness in [(f, x) for f in sur_scales for x in a.fitnesses.split(",")]:
             t_s = time.time()
             g2 = torch.Generator(device=dev).manual_seed(a.seed + 2)
             theta = unsearched.clone()
@@ -117,7 +120,10 @@ def main():
                 pick = torch.randperm(len(scene_ids), generator=torch.Generator().manual_seed(gstep))[:a.batch_scenes]
                 qi = [i for i, t in enumerate(search) if t["scene"] in {scene_ids[s] for s in pick.tolist()}]
                 s = f * torch.einsum("qlk,rlk->rq", As[qi], cand)
-                fit = phi(m0s[qi][None] + s, m0s[qi][None]).mean(1)
+                if fitness == "mean":
+                    fit = s.mean(1)
+                else:
+                    fit = phi(m0s[qi][None] + s, m0s[qi][None]).mean(1)
                 ranks = midranks(fit)
                 grad = ((ranks[:a.pairs] - ranks[a.pairs:])[:, None, None] * eps).sum(0) / (2 * a.pairs * a.sigma)
                 m1 = .9 * m1 + .1 * grad
@@ -125,10 +131,11 @@ def main():
                 theta = theta + a.lr * (m1 / (1 - .9 ** (gstep + 1))) / ((m2 / (1 - .999 ** (gstep + 1))).sqrt() + 1e-8)
                 theta = torch.nn.functional.normalize(theta, dim=1)
             s_all = f * torch.einsum("qlk,lk->q", As, theta)
-            log(f"  {w}, surrogate ES at {f:g}: on every search question (surrogate) phi "
+            label = f"surrogate ES at {f:g}" + ("" if fitness == "phi" else f" ({fitness})")
+            log(f"  {w}, {label}: on every search question (surrogate) phi "
                 f"{float(phi(m0s + s_all, m0s).mean()):+.4f}, rescued {int(((m0s + s_all > 0) & (m0s <= 0)).sum())}, "
                 f"damaged {int(((m0s + s_all <= 0) & (m0s > 0)).sum())}; {time.time() - t_s:.1f}s")
-            found[w][f"surrogate ES at {f:g}"] = theta
+            found[w][label] = theta
         if w in b1_theta:
             found[w]["B1 exact ES"] = torch.nn.functional.normalize(b1_theta[w].to(dev), dim=1)
         found[w]["unsearched"] = unsearched

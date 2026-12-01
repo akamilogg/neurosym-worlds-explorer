@@ -1969,8 +1969,8 @@ Para cada dirección juzgada:
 
 ### 30.5 B1: resultado (01/12/2026)
 
-`runs/colony-host-b1` (`tools/host_b1.py`): genoma de 704 números, búsqueda evolutiva en Qwen exacto guiada sólo por el
-veredicto (100 generaciones, 50 preguntas por generación, unos 14 s por generación) y juez exacto en 200 preguntas
+`runs/colony-host-b1` (`tools/host_b1.py`): genoma de 704 números, búsqueda evolutiva en Qwen exacto sin gradiente,
+guiada por el margen hacia delante (§30.8) (100 generaciones, 50 preguntas por generación, unos 14 s por generación) y juez exacto en 200 preguntas
 reservadas nuevas (`confirmation` desde la 1 200). Qwen solo acierta 109 en elección forzada y 96 en generación libre.
 
 **Escritura en todos los tokens** (la variante que no usa la estructura de la tarea). Rescates / daños frente a Qwen
@@ -1978,7 +1978,7 @@ solo:
 
 | dirección | fuerza (fracción de la cota) | elección forzada | generación libre | actual / archivado (forzada) |
 |---|---|---|---|---|
-| **buscada (sólo veredicto)** | 0,1 | **14 / 1** | **13 / 1** | 10/0, 4/1 |
+| **buscada (sin gradiente)** | 0,1 | **14 / 1** | **13 / 1** | 10/0, 4/1 |
 | **buscada** | 0,3 (la de la búsqueda) | **29 / 3** | **30 / 3** | 16/2, 13/1 |
 | **buscada** | 1,0 | **66 / 21** | **69 / 24** | 25/11, 41/10 |
 | sin buscar (genoma inicial) | 0,3 | 2 / 4 | 2 / 5 | — |
@@ -1996,7 +1996,7 @@ La dirección buscada tiene coseno ≈ 0,1 con la del gradiente en cada capa. La
 **Lectura:**
 
 1. **Primer resultado positivo de la línea.**
-   - Una búsqueda que sólo ve el veredicto, sobre un genoma de 704 números, encuentra una escritura fija que rescata en
+   - Una búsqueda sin gradiente, guiada por el margen hacia delante (§30.8), sobre un genoma de 704 números, encuentra una escritura fija que rescata en
      preguntas nuevas mucho más de lo que estropea: 29 / 3 al 30 % de la cota, frente a 2 / 4 del genoma sin buscar y
      3–7 / 0–3 de los genomas al azar.
    - El efecto se mantiene en generación libre, que la búsqueda nunca midió: 30 / 3.
@@ -2052,8 +2052,9 @@ Cosenos entre direcciones (mediana por capa): las dos ES sobre el sustituto, 0,8
    - La ES con fitness suave daña menos (4) a cambio de algunos rescates menos.
    - La ventaja de la evolución queda donde §30.4 la situaba: donde no hay gradiente (un veredicto sin respuesta
      conocida, la generación libre) y en el perfil de daños que impone la fitness.
-3. **La ES exacta de B1 no supera al sustituto en estas preguntas,** pero es la única que no necesita conocer la
-   respuesta correcta: sólo el veredicto. Por eso sigue siendo el resultado de fondo de B1 (§30.5).
+3. **La ES exacta de B1 no supera al sustituto en estas preguntas,** pero es la única que no usa ni trazas ni
+   gradientes: sólo forwards del huésped con la escritura puesta. Sí usa el margen frente al token competidor, no
+   sólo el veredicto (§30.8). Por eso sigue siendo el resultado de fondo de B1 (§30.5).
 4. **Hay muchas direcciones útiles.** Las cuatro se parecen poco entre sí (cosenos 0,2–0,4) y todas rescatan.
 5. **Corrección a §30.5, punto 2.** Que el gradiente completo destroce la generación libre se debe sobre todo a su
    fuerza efectiva: es unas 4 veces más fuerte por unidad de cota que una dirección dentro de la base. La proyección
@@ -2061,7 +2062,7 @@ Cosenos entre direcciones (mediana por capa): las dos ES sobre el sustituto, 0,8
    siendo más sana que el gradiente completo a una fuerza efectiva parecida (0,3: libre 45 / 60).
 
 **El ciclo de §30 queda probado en pequeño:** criba fuera de línea con trazas en segundos, verificación exacta en vivo
-sobre preguntas nuevas, y una búsqueda guiada sólo por el veredicto que también funciona sin trazas.
+sobre preguntas nuevas, y una búsqueda sin gradiente que también funciona sin trazas.
 
 **Siguiente (por validar):**
 - significación (prueba de signo de rescates frente a daños) y otras semillas de la base;
@@ -2076,7 +2077,7 @@ Escritura en todos los tokens, al 30 % de la cota:
 
 | dirección | elección forzada | p (una cola) | generación libre | p |
 |---|---|---|---|---|
-| ES exacta de B1 (sólo veredicto) | 29 / 3 | 1,3·10⁻⁶ | 30 / 3 | 7·10⁻⁷ |
+| ES exacta de B1 (sin gradiente) | 29 / 3 | 1,3·10⁻⁶ | 30 / 3 | 7·10⁻⁷ |
 | ES sobre el sustituto | 34 / 4 | 3·10⁻⁷ | 38 / 4 | 3·10⁻⁸ |
 | forma cerrada | 41 / 6 | 9·10⁻⁸ | 43 / 11 | 7·10⁻⁶ |
 | sin buscar | 2 / 4 | 0,89 | 2 / 5 | 0,94 |
@@ -2097,7 +2098,7 @@ Cada semilla cambia la base al azar, el genoma inicial y los genomas de control.
 **Semillas: resultado.** Escritura en todos los tokens, al 30 % de la cota; rescates / daños en 200 preguntas reservadas
 nuevas (entre paréntesis, generación libre):
 
-| semilla de la base | ES exacta (sólo veredicto) | ES sobre el sustituto | forma cerrada | sin buscar |
+| semilla de la base | ES exacta (sin gradiente) | ES sobre el sustituto | forma cerrada | sin buscar |
 |---|---|---|---|---|
 | 46 | 29 / 3 (30 / 3) | 34 / 4 (38 / 4) | 41 / 6 | 2 / 4 |
 | 47 | **33 / 3 (35 / 3)** | 29 / 2 (29 / 2) | 42 / 7 | 8 / 1 |
@@ -2114,10 +2115,259 @@ nuevas (entre paréntesis, generación libre):
 - **Todas mejoran las dos clases de pregunta,** por la tabla actual y por la archivada.
 
 **Conclusión de B1.** En esta familia de tareas, la especialización hacia delante de un LLM congelado con un genoma
-compacto guiado sólo por el veredicto funciona y es reproducible:
+compacto, buscado sin gradiente con la señal hacia delante del margen, funciona y es reproducible:
 - 29–36 rescates frente a 3 daños de 200 preguntas nuevas, con la base que sea;
 - el mismo efecto en generación libre, que la búsqueda no mide;
 - la criba fuera de línea con el sustituto llega a lo mismo en segundos.
 
 Lo pendiente es la transferencia a otras familias, una tarea con un verificador sin respuesta única, y la síntesis
 con la colonia.
+
+### 30.8 Undécima revisión externa (de B1), conciliada (01/12/2026)
+
+**Lo que se acepta tal cual.**
+- B1 es el primer positivo claro y replicable de la línea. Sus cifras están comprobadas: nuestros p son de una cola;
+  los de la revisión, de dos colas.
+- Al 100 % de la cota, la generación libre da 69 / 24: +45 aciertos netos de 200 (+22,5 puntos), sin calcular ningún
+  gradiente en Qwen.
+- El cuello de botella de P2a era la interfaz de 27 coordenadas fijas, no la evolución (§30.1–§30.3).
+
+**Corrección de formulación (aceptada, y ya aplicada en §30.5–§30.7).** B1 no se guía "sólo por el veredicto":
+- La fitness φ = σ(m/τ) − σ(m₀/τ) usa el margen forzado m = logit(correcta) − logit(competidora). Usa logits continuos y
+  conoce el token competidor.
+- B1 no calcula gradientes, es puro orden cero (sólo forwards), pero su señal es el margen, no el 0/1 de un
+  verificador.
+- El nombre correcto es "sin gradiente, guiada por el margen hacia delante".
+- Si la búsqueda despega también con el veredicto binario puro (el acierto exacto en generación libre) está por medir
+  (B1-bin, abajo). Es la pregunta que importa para un proveedor que sólo tiene un verificador externo (tests, SQL,
+  JSON).
+
+**Lo que se matiza.**
+- **"La fitness suave recortó los daños a un tercio."** La comparación forma cerrada (43 / 11) frente a ES (38 / 4 y
+  30 / 3) mezcla dos cosas: el método (proyección del gradiente frente a búsqueda) y la fitness (margen medio frente
+  a φ). Es plausible, pero no está aislada. Se aísla barato: la misma ES sobre el sustituto, con fitness media frente a
+  φ, y juez exacto.
+- **"Se recorta casi todo lo demás"** vale sólo para esta familia y esta interfaz.
+
+**Las comprobaciones que pide, y cómo se hacen.**
+
+1. **¿Corrección real o calibración posicional?** El reparto actual/archivado no descarta un sesgo de posición:
+   primera frente a segunda tabla. Un vector que empuje siempre hacia la primera tabla rescataría por igual preguntas
+   por el actual y por el archivado, porque la mitad de cada una tiene la respuesta en la primera tabla.
+   - **Los JSON de B1 no guardan el margen por pregunta**, sólo los recuentos. Hay que volver a juzgar con los
+     `theta.pt` guardados (semillas 46–48): unos minutos.
+   - La tabla 2×2: pregunta (actual / archivado) × posición de la tabla pedida (primera / segunda). En cada celda:
+     acierto y m₀ medio de Qwen solo; desplazamiento medio, rescates y daños de B1 al 0,1, al 0,3 y al 1,0; y lo mismo
+     por familia (p4 / p8).
+   - **Lectura:**
+     - si empuja hacia una posición y en contra de la otra, es un **calibrador de posición**: un rescate útil, pero
+       un ajuste de umbral;
+     - si rescata errores en las dos posiciones, es una **dirección que mejora la lectura** de Qwen, un resultado más
+       fuerte.
+2. **Daño colateral en otras tareas.** Una escritura fija en todos los tokens está siempre encendida.
+   - Se evalúan los mismos `theta.pt` al 0,1, al 0,3 y al 1,0 sobre las demás familias que hay en `tasks.py`:
+     - `linear` (f(x, y) lineal; sólo generación libre, porque no hay token competidor);
+     - `archived4/8` sin pareja;
+     - `archivedq4/q8`.
+   - Se miden rescates y daños frente a Qwen solo.
+   - **Lectura:**
+     - si daña `linear`, es la prueba de que un vector global no basta en un servidor real y de que hacen falta
+       cabezas que lean y decidan cuándo actuar (B2), y nichos (B3);
+     - si no daña, la ventana del 10–30 % es aún más limpia.
+3. **B1-bin: la búsqueda con veredicto binario puro.** La misma ES, con fitness = acierto exacto en generación libre
+   menos el de Qwen solo, y rangos medios para los empates.
+   - Con caché de claves y valores: un prellenado y unos pocos pasos de decodificación por pregunta. Hace falta que
+     `Writer` escriba también en los pasos de decodificación (secuencia de 1 token).
+   - Coste estimado: 1,5–2 veces B1, unos 45 minutos con la ventana de todos los tokens.
+   - Intermedio barato: 1[m > 0] en elección forzada. Sigue usando el token competidor, pero no el margen continuo.
+
+**El camino después** (se acepta el orden de la revisión, que coincide con §29.6 y §30):
+- **B2 · un simbionte que lee.** Un genoma compacto que lee unas pocas proyecciones de h y modula su escritura: una
+  compuerta g(v · h_l) · u_l, o un puente de bajo rango l → l′.
+  - Prueba estrella: un lote mixto (archivedp + `linear`, o dos tareas cuyas direcciones útiles chocan).
+  - Un vector fijo tiene que sacrificar una tarea por la otra; uno que lee puede activarse sólo cuando le toca. Ahí el
+    control de contenido permutado (§23) debería dar por fin positivo.
+  - Spec aparte antes de construir.
+- **B3 · devolver la ecología sobre la interfaz que funciona.**
+  - Una población con pago contrafactual (rescates menos daños frente a Qwen solo), localizado en el extremo que
+    escribe (§29.4.5), frente al mismo pago desacoplado de la ayuda.
+  - Si los genomas o conexiones útiles sobreviven con el pago contrafactual y desaparecen con el desacoplado, es la
+    primera demostración de simbiosis evolutiva con un LLM congelado (§28.4).
+
+**Orden propuesto** (pendiente de validar):
+1. auditoría (2×2, por familia, daño colateral), con los `theta.pt` que ya hay: minutos;
+2. aislar la fitness con el sustituto (media frente a φ): minutos;
+3. B1-bin: ~45 min;
+4. spec de B2;
+5. B3.
+
+### 30.9 Auditoría de B1 y aislamiento de la fitness: resultado (01/12/2026)
+
+**1. B1 es un calibrador de posición, no una mejora de la lectura** (`runs/colony-host-b1-audit`,
+`tools/host_b1_audit.py`). Se vuelven a juzgar en exacto los genomas de las tres semillas, en las 200 reservadas de
+B1. Las cifras son por semilla 46 / 47 / 48; rescates / daños en elección forzada:
+
+| tabla pedida en el prompt | n | Qwen solo: acierto (margen medio) | B1 al 0,1 | B1 al 0,3 | B1 al 1,0 | desplazamiento medio al 0,3 |
+|---|---|---|---|---|---|---|
+| primera | 100 | 23 % (−1,11) | 14–15 / 0 | 29–34 / 0 | 62–70 / 1 | +1,13 a +1,25 |
+| segunda | 100 | 86 % (+2,05) | 0 / 0–1 | 0–2 / 3 | 2–5 / 20–28 | −0,34 a −0,42 |
+
+Por pregunta, por el actual: primera 16–19 / 0 y segunda 0–1 / 2. Por el archivado: primera 13–15 / 0 y segunda 0–2 / 1.
+Por familia (p4, p8) el patrón es el mismo.
+
+- **Qwen tiene un sesgo fuerte hacia la segunda tabla,** la más reciente.
+- **Las tres direcciones buscadas empujan siempre hacia la primera.** Todos sus rescates vienen de las preguntas cuya
+  tabla pedida va primera, y todos sus daños, de las que la tienen segunda.
+- Es la hipótesis de la revisión: **un calibrador del sesgo de posición.** Es un ajuste de umbral útil (el saldo neto
+  es claramente positivo, porque Qwen se equivoca mucho más en una posición que acierta en la otra), pero no mejora el
+  circuito de recuperación.
+- **Corrige §30.2 y §30.5.** "Mejora las preguntas por el actual y por el archivado, así que es una corrección y no un
+  sesgo" era incompleto: es un sesgo de posición, no de etiqueta. Lo más probable es que la dirección del gradiente de
+  §30.2 sea también, en buena parte, este mismo calibrador.
+
+**El daño colateral en otras familias** (100 preguntas nuevas por familia; rescates / daños en generación libre al 0,3,
+por semilla):
+
+| familia | Qwen solo, acierto en libre | B1 al 0,3 | B1 al 1,0 |
+|---|---|---|---|
+| `archived4` (tablas sin pareja) | 49 % | 17–21 / 0 | 27–36 / 5–9 |
+| `archived8` | 43 % | 12 / 0 | 25–37 / 9–14 |
+| `archivedq4` | 54 % | 14–15 / 0–1 | 33–35 / 11–17 |
+| `archivedq8` | 46 % | 8–10 / 4–5 (n.s.) | 24–33 / 15–20 |
+| `linear` | **1 %** | 1–2 / 0 | 0–1 / 1 |
+
+- El calibrador **se transfiere a las demás tareas de tablas,** que tienen el mismo sesgo de posición.
+- **`linear` no informa:** Qwen sólo acierta el 1 %, así que no hay nada que estropear. Para medir el daño colateral
+  hace falta una tarea en la que Qwen sea competente y que no tenga nada que ver con tablas.
+
+**2. Aislar la fitness** (`runs/colony-host-b1-fitness-s46..48`). ES sobre el sustituto al 0,3, juicio exacto al 0,3,
+por semilla:
+
+| fitness | forzada | libre | desplazamiento medio |
+|---|---|---|---|
+| φ suave (B1) | 34 / 4, 29 / 2, 33 / 3 | 38 / 4, 29 / 2, 35 / 3 | +0,24 a +0,30 |
+| margen medio | 30 / 3, 31 / 3, 30 / 3 | 28 / 5, 29 / 4, 28 / 5 | +0,56 a +0,68 |
+| forma cerrada (§30.6–§30.7) | 41–47 / 6–9 | 41–44 / 7–12 | +1,0 a +1,25 |
+
+- **La fitness suave ayuda poco:** en generación libre, algunos rescates más y 1–3 daños menos.
+- **La mayor parte de la diferencia frente a la forma cerrada la pone la fuerza efectiva.** La forma cerrada es el
+  óptimo exacto del margen medio y empuja 4 veces más fuerte; la ES no llega a ese óptimo en 100 generaciones.
+- La revisión atribuía a la fitness el recorte de daños, y sólo lo explica en parte.
+
+**Lectura de conjunto:**
+- La especialización hacia delante funciona, pero lo que encontró en esta familia es el atajo más barato: corregir el
+  sesgo de recencia de Qwen.
+- Un vector fijo no puede hacer más que calibrar. Para mejorar la recuperación de verdad, o para no estropear la otra
+  posición, hace falta un simbionte que lea y actúe según la entrada (B2).
+- Las tablas son además una tarea mala para B2: el atajo de la posición siempre estará disponible.
+- **Para B2 hacen falta dos tareas:**
+  - una tarea sin sesgo de posición explotable, o en la que la posición se equilibre por construcción (las dos
+    posiciones con el mismo acierto de Qwen);
+  - una tarea competente y ajena, para medir el daño colateral y la necesidad de leer.
+
+### 30.10 Duodécima revisión externa (de la auditoría), conciliada, y propuesta de B2 (01/12/2026, pendiente de validar)
+
+**1. B1 es algo más que un calibrador de posición (comprobado).** Cada escena tiene las dos preguntas: una con la tabla
+pedida en primer lugar y otra en segundo. Un calibrador puro (+c en una posición, −c en la otra) daría una suma cero
+por escena. Con los márgenes por pregunta de la auditoría:
+
+| genoma | suma Δm₁ + Δm₂ por escena (DE) | escenas con suma > 0 | p (signo) | parte de posición (Δm₁ − Δm₂)/2 | parte común (Δm₁ + Δm₂)/2 |
+|---|---|---|---|---|---|
+| semilla 46, 0,3 | +0,79 (0,60) | 95 / 100 | 10⁻²² | +0,74 | +0,40 |
+| semilla 47, 0,3 | +0,75 (0,54) | 93 / 100 | 3·10⁻²⁰ | +0,80 | +0,37 |
+| semilla 48, 0,3 | +0,84 (0,59) | 94 / 100 | 2·10⁻²¹ | +0,83 | +0,42 |
+| las tres, 1,0 | +2,4 a +2,6 | 90–92 / 100 | ≤ 3·10⁻¹⁷ | +2,3 a +2,8 | +1,2 a +1,3 |
+
+- Unos dos tercios del efecto son calibración de posición, y **un tercio es una mejora común a las dos preguntas de
+  cada escena:** Qwen sigue mejor la instrucción, pida la tabla que pida.
+- Un vector fijo no lee la entrada, pero su efecto sí depende de ella a través del propio Qwen. La hipótesis de la
+  revisión es plausible y no está comprobada: el vector rebaja un sesgo de recencia que satura el circuito, y deja a
+  las capas tardías en su zona sensible, donde siguen la instrucción.
+- **Corrige §30.9.** "No mejora el circuito de recuperación" era demasiado fuerte. Lo justo:
+  - B1 prueba que un vector compacto, encontrado sólo con forwards, recalibra un punto de operación roto de un LLM
+    congelado. Las ganancias en generación libre son grandes y se transfieren a tareas con el mismo sesgo.
+  - No prueba que el simbionte lea la entrada, ni que pueda activarse sólo donde ayuda.
+
+**2. B2 se divide en dos pruebas** (se acepta la separación de la revisión):
+
+| | qué demuestra | tareas |
+|---|---|---|
+| **B2a · compuerta de nicho** | el simbionte lee el contexto para saber si está en su nicho, y se apaga fuera de él | las tablas, más una tarea en la que Qwen sea competente y que **B1 dañe de forma medible** |
+| **B2b · lectura dentro de la tarea** | cambia qué escribe según el contenido de la pregunta, en un mismo formato | una tarea con dos regímenes opuestos en el mismo formato (o la memoria de 1–2 bits de §29.4.4), donde ningún vector fijo pueda mejorar los dos y B1 quede cerca de 0 |
+
+Primero B2a, que es la primitiva de los especialistas por nicho (§30) y el puente a B3. Después B2b.
+
+**3. Primero, la tarea competente, calibrada con los `theta.pt` de B1** (un minuto de juez):
+- Candidatas con verificador exacto, en las que Qwen2.5-0.5B debería acertar el 75–95 %:
+  - suma o resta de dos cifras;
+  - comparar dos números (cuál es mayor);
+  - recuperar un valor de una sola tabla pequeña sin distractor.
+- Se añaden como familias nuevas en `tasks.py`, sin tocar las existentes.
+- Se elige una en la que Qwen acierte ≥ 75 % y B1 al 30 % o al 100 % cause daños claros (≥ 15–20 de 200).
+- Si B1 no daña ninguna, no hay conflicto que obligue a leer, y B2a no se puede demostrar con ellas.
+
+**4. La parametrización de B2,** para que no colapse otra vez en un vector constante:
+- Δ_l(t) = g_l(t) · f · β‖h_l(t)‖ · d_l, con g_l(t) = σ(v_l · h̃_l(t) + b_l) en B2a, o tanh(…) en B2b, que puede
+  invertir el signo.
+  - d_l: la dirección de escritura de B1 (64 coeficientes sobre la base del espacio de filas de W_down).
+  - v_l: lectura en una base fija de 16–32 direcciones de h (al azar, o las principales de las activaciones).
+  - h̃ = h / ‖h‖, para que lo que se lea no sea sólo la norma.
+  - Genoma total: unos 11 × (64 + 32 + 1) ≈ 1 070 números.
+- **La compuerta es observable.** El informe da la media de g_l por tarea (B2a) o por régimen (B2b). Por ejemplo, 0,9
+  en tablas y 0,05 en la tarea competente sería una prueba directa de lectura selectiva.
+- Un b_l grande hace g ≈ 1 y reproduce B1. Por eso **B1 es el control obligatorio,** no basta con que g exista.
+- **El sustituto sigue sirviendo, en bucle abierto:**
+  - g_l(t) se calcula sobre la h cacheada de Qwen solo;
+  - hacen falta, por pregunta, capa y token, A_{q,l,t} = B_lᵀ(cota · g) (64 números) y las lecturas V_lᵀ h̃ (32);
+  - unos 250 MB para 400 preguntas, y cada generación sigue siendo una multiplicación de matrices;
+  - se diseña y depura en segundos, y se confirma con el juez exacto. La puerta de §27 vuelve a aplicar: la compuerta
+    añade una no linealidad sobre lo leído, y la realimentación (que la escritura cambie lo que lee la capa siguiente)
+    se mide como en §29.
+
+**5. Criterio de B2a** (todo en exacto, en reservadas nuevas):
+1. En las tablas, rescates frente a daños al menos como B1.
+2. En la tarea competente, daños claramente menores que B1, a la misma fuerza.
+3. La media de g separa las dos tareas.
+4. **Control de contenido permutado:** con lo que lee g sustituido por las lecturas de otra pregunta de la otra tarea,
+   a igual norma, la ventaja sobre B1 desaparece.
+5. También se compara con un genoma B1 buscado sobre el lote mixto (la mejor dirección fija para las dos tareas a la
+   vez), y con un genoma B2 sin buscar.
+
+**6. B1-bin, primero sobre el sustituto** (segundos):
+- fitness binaria 1[m > 0] − 1[m₀ > 0], con rangos medios, para ver si la búsqueda despega en 704 dimensiones y con
+  cuántos pares y preguntas por generación;
+- sólo después, B1-bin en vivo con el acierto en generación libre (~45 min), con la configuración que haya funcionado
+  sobre el sustituto.
+
+**Orden propuesto** (pendiente de validar):
+1. commit de la tanda de B1 (§30.8–§30.10, la auditoría, el aislamiento de la fitness);
+2. B1-bin sobre el sustituto;
+3. las tareas competentes y su calibración con B1;
+4. B2a sobre el sustituto y en exacto;
+5. B2b;
+6. B3.
+
+### 30.11 Decimotercera revisión externa (del plan de B2), conciliada; plan validado (01/12/2026)
+
+El plan de §30.10 queda validado, con estos cuatro ajustes:
+
+1. **B1-bin y la norma de θ.** La revisión avisa de que, si ‖θ‖ crece con Adam, el paso angular efectivo de la ES
+   (σ/‖θ‖) se encoge, y con una fitness 0/1 la búsqueda podría congelarse.
+   - En B1 y en el sustituto, θ se renormaliza a norma 1 por capa después de cada paso (`host_b1.py`,
+     `host_b1_surrogate.py`), así que σ es siempre el paso relativo y el problema no aparece.
+   - Aun así, antes de fijar los 45 minutos en vivo se hace un **barrido sobre el sustituto:** pares ∈ {16, 64, 128},
+     σ ∈ {0,1, 0,3, 0,6}, escenas por generación ∈ {25, 100}, con fitness binaria y con φ como referencia.
+   - Se mide en búsqueda y en reservadas, con la predicción del sustituto. Sólo las mejores configuraciones pasan al
+     juez exacto.
+2. **Calibrar las tareas competentes al 30 % y al 100 %, e incluir una en la que la recencia ayude.** Por ejemplo,
+   una variable que se actualiza dos veces, cuya respuesta correcta es el último valor. Así se prueban dos daños
+   colaterales distintos: el de la capacidad general (suma de dos cifras, comparar dos números) y el de un sesgo
+   opuesto.
+3. **El margen en tareas sin competidor único:** logit(correcto) − max_{j ≠ correcto} logit(j) en el primer token que
+   distingue la respuesta (tras el prefijo común, como `contrast`). m > 0 coincide con el acierto greedy de ese token,
+   y g = ∂m/∂h existe para cualquier familia con verificador.
+4. **La frontera entre B2a y B2b, explícita:**
+   - **B2a** puede y debe detectar el tipo de tarea por su formato para encenderse en su nicho y apagarse fuera. Es
+     lo que necesita un servidor con especialistas por dominio.
+   - **B2b** usa el mismo formato y la misma plantilla, con dos regímenes que sólo se distinguen por el contenido.
+     Prueba que el simbionte no es un detector léxico de plantilla.
