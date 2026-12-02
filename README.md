@@ -257,6 +257,25 @@ appear, belong to the operator's instruments only.
     population ends up helping both in its niche (+15.6 to +20.8 net per individual of 200) and outside it (+6.5 to
     +8.0 of 500), above the shuffled and no-pay populations in both, while paying for the tables alone damages the rest
     in two of three.
+- **Parasites on B's tasks** (`SPEC-PARASITOS-RECIPROCIDAD.md`): the same tasks and layers, but the writer is a
+  population of parasites living on Qwen's MLP neurons, each writing a scalar on its own neuron, born, moving and dying
+  by energy, in 8 worlds per arm. The way there:
+  - **The credit.** Paying the world's verdict to everyone selects nothing. Paying each parasite for its own
+    first-order push on the margin (influence) makes the population rebuild B's position calibrator - per-question
+    effect correlated +0.84-0.87 with B's direction - through other neurons (cosine about 0).
+  - **What the pay sees.** A life paid by the surrogate cannot see format damage in free generation: judged in exact
+    Qwen, the worlds damage 47 of 500 questions outside the niche. Paid by the exact free-generation verdict, they damage
+    30.
+  - **Paying whoever caused the change.** The credit is moved to the margin that actually flipped: the host's choice
+    between its own token and the world's at the first step where their generations part. A gate first checked that
+    the first order sees 89% of these crossings and that the 4% of the write it points at undoes 42% of them, against
+    1% at random. With that credit the damage outside falls to 21 in 300 ticks, against 32 with the old credit from the
+    same start (lower in 6 of 8 paired worlds; p about 0.1 over worlds), and to 10 after 600 more: 13 rescues against
+    10 damages, net +3.0 ± 2.4 per world. The niche keeps its 51 rescues with no damage, and unpaid controls lose the
+    help.
+  - **Under review.** An external review found three bugs in the world's physics: dead speciation, a neuron capacity not
+    enforced, and recombination across worlds. It also found pooled statistics that treated correlated worlds as
+    independent. The numbers above come from that physics; a clean replication is planned (`SPEC-PARASITOS-RECIPROCIDAD.md` §15).
 - **Next** (`SPEC-ESPECIALIZACION-BENCHMARKS.md`, proposed): the same cycle - traces, surrogate screening, exact
   judgment, a collateral benchmark - on public benchmarks (ARC-Challenge, GSM8K).
 
@@ -323,6 +342,12 @@ condition. Run-to-run variance is large.
 13. **Helping the host is what keeps the symbionts that help** *(solid: three seeds with the whole life in the exact
     host, no gradient anywhere)*: with energy contingent on verified help a population evolves to help, and with the
     same energy paid regardless of help it does not; what the pay does not see (other tasks) is what it damages.
+14. **Credit must be paid for the change that actually happened** *(signal: one lineage, 8 worlds per arm, physics
+    under repair, §15)*. Parasites
+    on Qwen's neurons rebuild the help B found through other neurons. Their damage outside the niche fell only once each
+    verdict was credited to whoever moved the token where the generation first parted from the host's - not to
+    everyone, by activity or write energy, nor through a proxy margin. With that credit the damage fell from 47 to 10 of
+    500, with no net harm left.
 
 Failure modes seen: pretraining priors (an imagined Connect Four), over-caution with complete evidence, anchoring on a
 noisy score, understanding a rule without carrying it into the model, leaving instruments unused, stating as a fact what
@@ -484,6 +509,10 @@ python colony_world/tools/host_b1_surrogate.py ../../runs/b1-sur          # the 
 python colony_world/tools/host_b3_surrogate.py ../../runs/b3s --k 16 --recombine   # B3: the economy, on the surrogate
 python colony_world/tools/host_b3_judge.py ../../runs/b3-judge --run ../../runs/b3s  # its exact judge
 python colony_world/tools/host_b3_exact.py ../../runs/b3x                 # B3a-x: the life in the exact host
+python colony_world/tools/parasite_ps1.py ../../runs/ps1 --write-scale sqrtn  # parasites on the surrogate
+python colony_world/tools/parasite_ps1.py ../../runs/psx --verdict exact --resume ../../runs/ps1/state.pt --write-scale sqrtn
+python colony_world/tools/parasite_ps1.py ../../runs/d1 --verdict exact --arm-set d --resume ../../runs/psx/state.pt --write-scale sqrtn
+python colony_world/tools/parasite_judge.py ../../runs/d1-judge --run ../../runs/d1   # the exact judge of a parasite run
 ```
 
 A laboratory can also be run as a call by another program:
@@ -525,6 +554,7 @@ top of each says how far it was built (some predate their implementation and lag
 | [SPEC-PLASTICIDAD-LOCAL.md](SPEC-PLASTICIDAD-LOCAL.md), [SPEC-ECOSISTEMA-PARASITOS.md](SPEC-ECOSISTEMA-PARASITOS.md) | symbionts of local plasticity; a parasite ecosystem on a frozen LLM |
 | [SPEC-MUNDO-COLONIAS.md](SPEC-MUNDO-COLONIAS.md), [SPEC-COLONIA-EN-RED.md](SPEC-COLONIA-EN-RED.md) | the colony world on Qwen's graph; the colony as a network, and its dissipation law |
 | [SPEC-COLONIA-HUESPED.md](SPEC-COLONIA-HUESPED.md) | the colony and its host: conduits into Qwen, the linear surrogate, where help is possible, B1, B2 and B3 (reciprocity) |
+| [SPEC-PARASITOS-RECIPROCIDAD.md](SPEC-PARASITOS-RECIPROCIDAD.md) | parasites on B's tasks: their credit, the exact pay, and the credit by divergence |
 | [SPEC-ESPECIALIZACION-BENCHMARKS.md](SPEC-ESPECIALIZACION-BENCHMARKS.md) | proposed: forward-only specialization on public benchmarks |
 | [SPEC-AUDITORIA-METODO.md](SPEC-AUDITORIA-METODO.md), [SPEC-VISTA-ESCALADA.md](SPEC-VISTA-ESCALADA.md), [SPEC-CONSOLA-INVESTIGACION.md](SPEC-CONSOLA-INVESTIGACION.md) | the method audit; the climb view; the research observatory |
 | [SPEC-CONTROL-ARNES.md](SPEC-CONTROL-ARNES.md), [SPEC-RIESGO-MODELOS.md](SPEC-RIESGO-MODELOS.md) | the harness as a controlled process; model risk and validation evidence |

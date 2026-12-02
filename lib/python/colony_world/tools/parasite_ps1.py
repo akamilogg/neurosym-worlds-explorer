@@ -162,6 +162,8 @@ def main():
     ap.add_argument("--max-new", type=int, default=8)
     ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d"),
                     help="ps: ARMS, x: ARMS_X, d: ARMS_D (default: x with --verdict exact, else ps)")
+    ap.add_argument("--same-arm", action="store_true",
+                    help="with --resume, each arm starts from the arm of its own name (a continuation)")
     ap.add_argument("--gcache-max", type=int, default=6000, help="divergence G kept (about 100 KB each)")
     a = ap.parse_args()
     out = Path(a.out)
@@ -273,7 +275,7 @@ def main():
         W0, U, V = st["W0"].to(dev), st["U"].to(dev), st["V"].to(dev)
         next_species = st["next_species"]
         for k, arm in enumerate(arms):
-            sk = st["arms"].index(arm[4])
+            sk = st["arms"].index(arm[0] if a.same_arm else arm[4])
             for j in range(a.worlds_per_arm):
                 w, ws_ = k * a.worlds_per_arm + j, sk * st["worlds_per_arm"] + j % st["worlds_per_arm"]
                 d_, s_ = slice(w * N, (w + 1) * N), slice(ws_ * N, (ws_ + 1) * N)
@@ -281,7 +283,8 @@ def main():
                                   ("age", age)):
                     x_[d_] = st[name_][s_].to(dev)
                 field[w] = st["field"][ws_].to(dev)
-        log(f"  started from {a.resume}: " + ", ".join(f"{arm[0]} <- {arm[4]}" for arm in arms))
+        log(f"  started from {a.resume} (its tick {st.get('tick', '?')}): "
+            + ", ".join(f"{arm[0]} <- {arm[0] if a.same_arm else arm[4]}" for arm in arms))
     gcache, g_stats = {}, dict(new=0, used=0, no_divergence=0)
     tally = torch.zeros(Wn, 5, device=dev)  # served: rescues, damages of the margin, damages of form, outside dmg
     records = {i: [] for i in range(len(arms))}  # tensors (lifetime contribution per tick, children) at death

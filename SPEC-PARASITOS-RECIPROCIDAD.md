@@ -1,6 +1,6 @@
 # SPEC · Los parásitos sobre lo aprendido en B: ¿explotan la recompensa en la misma dirección?
 
-Estado (02/12/2026): **propuesta, pendiente de validar por el usuario. No se toca código hasta entonces.**
+Estado (02/12/2026): **validada e implementada; P0, PS1, PSx, D0 y D1 hechos. La síntesis está en §14, corregida por la revisión de §15.**
 - Une dos líneas: el ecosistema de parásitos ([SPEC-ECOSISTEMA-PARASITOS](SPEC-ECOSISTEMA-PARASITOS.md),
   `lib/python/parasite_world`) y lo aprendido con los genomas compactos y su economía
   ([SPEC-COLONIA-HUESPED](SPEC-COLONIA-HUESPED.md) §30–§31).
@@ -512,7 +512,7 @@ La fuerza no baja: |w| = 1,00 en los brazos que aprenden durante toda la vida, y
 4. **Barato antes que nuevo.** No sabemos si la influencia pura sigue bajando el daño con más ticks. Una vida de 1 000
    ticks cuesta unos 70 min.
 
-## 13. Propuesta: el crédito dirigido por la divergencia (02/12/2026; pendiente de validar)
+## 13. El crédito dirigido por la divergencia (02/12/2026; validado e implementado)
 
 ### 13.1 El principio roto
 
@@ -726,3 +726,235 @@ con la influencia, y los daños fuera 0,20 frente a 0,34.
    pago barajado la ayuda se deshace en 300 ticks: la tabla pedida primera pasa de 50 a ~9.
 4. **La fuerza no baja:** |w| = 1,00 en todos los brazos, también en los controles, que parten de 1,00 y en 300 ticks
    no derivan. La selección corrige la dirección, no la fuerza.
+
+### 13.10 La continuación de D1: el daño fuera deja de ser neto (02/12/2026)
+
+**Ejecución.** `runs/parasite-d1-cont` y su juez. Son 600 ticks más desde el estado de D1, cada brazo desde el suyo
+(`--same-arm`): divergencia τ 0 y sin pago, 8 mundos cada uno. Tardó 26 min, unos 2,6 s por tick. En total llevan
+900 ticks exactos desde PSx.
+
+**El juez exacto** (media por mundo; forzado | libre):
+
+| brazo | tabla pedida primera | pedida segunda | fuera |
+|---|---|---|---|
+| divergencia, al final de D1 | 51,4/0,1 \| 51,9/0,0 | 1,6/13,6 \| 6,2/14,4 | 14,9/12,2 \| 13,2/**21,1** |
+| **divergencia, +600 ticks** | 49,9/0,1 \| **50,9/0,0** | 1,6/11,1 \| 7,0/11,8 | 12,6/9,5 \| 13,2/**10,2** (p 0,09) |
+| sin pago, +600 ticks | 8,4/0,5 \| 7,5/0,8 | 1,6/1,9 \| 2,4/3,6 | 4,4/9,4 \| 5,6/13,6 (p 3·10⁻⁷) |
+
+**Lectura:**
+1. **Fuera, la ayuda ya no hace daño neto.** El daño libre fuera baja de 21,1 a 10,2 por mundo, frente a 13,2
+   rescates: un neto de +3,0, sin significación (p 0,09). La serie desde PS1-sqrtn: 47,4 → 30,1 (PSx) → 21,1 (D1) →
+   10,2.
+2. **El daño de forma casi ha desaparecido.** La diferencia entre libre y forzado fuera es 0,7 por mundo, frente a
+   8,9 al final de D1 y 20,3 con la influencia pura. El crédito por divergencia ha hecho lo que debía.
+3. **La tabla pedida primera se mantiene** (50,9 / 0). La pedida segunda mejora poco: neto −4,8 por mundo, frente a
+   −8,2 al final de D1. El balance por mundo, sobre las 700 reservadas, es ≈ +49.
+4. **Sin pago, la población deriva hacia el daño neto.** Fuera queda en 5,6 / 13,6 y la ayuda en las tablas se pierde.
+   Lo que sostiene la ayuda y quita el daño es el pago dirigido.
+5. **A vigilar:**
+   - la diversidad colapsa: queda 1 especie en el brazo de divergencia (había 2–5);
+   - la fuerza sigue en |w| = 1,00;
+   - ρ(contribución, hijos) = +0,05, débil.
+
+## 14. Síntesis (02/12/2026)
+
+> **Corregida por §15:** la física tenía tres errores y la estadística juntaba mundos como si fueran independientes. Lo
+> que se mantiene y lo que se retira está en §15.2.
+
+### 14.1 La cadena
+
+| etapa | qué cambió | tabla pedida primera (libre) | fuera, libre | fuera, libre − forzado (forma) | ejecución |
+|---|---|---|---|---|---|
+| P0 | ¿cabe B en pocas neuronas? | — | — | — | `parasite-p0` |
+| PS1 | vida sobre el sustituto, crédito por influencia | 50,9 / 0,1 | 10,1 / **46,9** | 26,1 | `parasite-ps1` |
+| PS1-sqrtn (§11) | fuerza regulable | 51,9 / 0 | 12,1 / **47,4** | 23,9 | `parasite-ps1-sqrtn2` |
+| PSx (§12) | vida pagada en exacto, influencia pura | 49,5 / 0,1 | 13,4 / **30,1** | 19,0 | `parasite-psx` |
+| D1 (§13.9) | crédito por divergencia, +300 ticks | 51,9 / 0 | 13,2 / **21,1** | 8,9 | `parasite-d1` |
+| D1 + 600 (§13.10) | lo mismo, +600 ticks | 50,9 / 0 | 13,2 / **10,2** | 0,7 | `parasite-d1-cont` |
+
+Todas las cifras son la media por mundo, rescatadas / dañadas, en las preguntas reservadas: 200 tablas (100 pedidas
+primero y 100 pedidas segundo) y 500 de fuera. Las da el juez exacto en generación libre. 8 mundos por brazo.
+
+**Controles en cada etapa:**
+- barajado (mismo total de energía, sin dirección) y sin pago;
+- desde cero, no aprenden nada;
+- desde una población que ayuda, la ayuda se pierde en 300 ticks (la tabla pedida primera cae de 50 a ~9) y fuera
+  derivan hacia el daño neto.
+
+### 14.2 Lo que queda establecido
+
+1. **Los parásitos explotan la recompensa en la dirección de B (H2: sí, por el efecto, no por las neuronas).**
+   - Reconstruyen el calibrador del sesgo de posición de Qwen: rescatan en la tabla pedida primera y dañan algo en la
+     pedida segunda.
+   - Su efecto pregunta a pregunta correlaciona +0,84–0,87 con la dirección mixta de B.
+   - Lo hacen por otras neuronas: el coseno en el espacio de las neuronas es ≤ 0,01. Hay más de una forma de escribir
+     la misma ayuda.
+2. **Ayudan (H1: sí, en su nicho).** Unos 51 rescates por mundo en la tabla pedida primera, sin daños, estable en todas
+   las etapas.
+3. **El pago completo protege fuera (H3: sí).** Pagados sólo en el nicho dañan más fuera que con el pago completo: 45–49
+   por mundo frente a 30–47 en las mismas etapas.
+4. **El crédito tiene que ser dirigido y medir lo que paga.** Tres fallos lo enseñan por el mismo principio:
+   - la elegibilidad (repartir por actividad) no selecciona nada;
+   - cobrar el daño de forma por la energía de la escritura no lo reduce;
+   - el G del margen forzado no ve el daño de forma.
+   Lo que funciona es pagar a quien empujó **el margen que de verdad cambió**: el de la primera divergencia entre la
+   generación del mundo y la de Qwen solo. D0 lo validó antes de la vida: el primer orden ve el 89 % de los cruces, y
+   el 4 % de la energía que señala deshace el 42 % de los cambios, frente al 1 % al azar.
+5. **Lo que la selección no ve, lo daña. Cuando lo ve, lo corrige** (como en B, §31.17).
+   - Pagada por el sustituto, la vida ignora el daño de formato.
+   - Pagada en exacto pero repartida con el G equivocado, lo corrige a medias.
+   - Con el reparto por la divergencia, el daño de forma fuera pasa de 19–24 a 0,7 por mundo.
+6. **Fuera, al final, la ayuda no hace daño neto:** 13,2 / 10,2, un neto de +3,0 (p 0,09). Sobre las 700 reservadas, el
+   balance es de unos **+49 por mundo**.
+
+### 14.3 Cuánto pesa cada cosa
+
+- **Un linaje.** Todos los brazos exactos descienden de la misma vida PS1 (una semilla). Los 8 mundos por brazo son
+  réplicas de la vida, no de la población inicial. Hay que repetirlo con otras semillas antes de llamarlo sólido.
+- **La comparación limpia es pareada.** D1 parte de una misma población: divergencia frente a influencia pura, y frente
+  a los controles. La serie de §14.1 encadena etapas; cada salto mezcla el cambio de crédito con más ticks.
+  - **Lo que está separado:** D1 frente a la influencia continuada, en los mismos ticks, da 21,1 frente a 32,1.
+  - **Lo que falta:** la influencia pura continuada 600 ticks más. Se perdió en el corte por memoria de la máquina, así
+    que no se ha descartado que, con más tiempo, la influencia también hubiese llegado.
+- **El juez es exacto y en generación libre,** en preguntas que la vida no vio, con 8 tokens nuevos como máximo.
+
+### 14.4 Lo que no se ha resuelto
+
+1. **La fuerza no baja nunca.** |w| = 1,00 en todos los brazos que aprenden. La selección corrige la dirección, no la
+   fuerza: con la escritura a la cota no hay motivo para bajarla mientras la dirección sea buena.
+2. **La tabla pedida segunda sigue con daño neto:** −4,8 por mundo. Es el precio del calibrador de posición, como en B.
+3. **La diversidad colapsa:** una sola especie en el brazo de divergencia al final. Un pago dirigido y fuerte
+   favorece a un linaje.
+4. **La herencia por contribución es débil:** ρ(contribución, hijos) ≈ +0,05. Lo que se selecciona es sobre todo el
+   linaje, no el individuo.
+
+### 14.5 Siguientes pasos posibles
+
+1. **Robustez (barata):**
+   - otras dos semillas de PS1-sqrtn → PSx → divergencia;
+   - el brazo de influencia pura continuado los mismos 900 ticks, para separar el crédito del tiempo.
+2. **La divergencia desde el principio:** sustituir la influencia de PSx por la divergencia ya en la primera vida
+   exacta. Diría si se llega antes y si la diversidad aguanta.
+3. **La fuerza:** que un daño cueste algo más que un rescate (asimetría), o pagar por la fuerza usada, sólo si se quiere
+   que la población aprenda a escribir menos. Hoy no hace falta: el daño fuera ya no es neto.
+4. **Los benchmarks públicos** (SPEC-ESPECIALIZACION-BENCHMARKS): la misma cadena se puede usar tal cual, con otras
+   tareas.
+
+### 14.6 Las herramientas
+
+| herramienta | qué hace |
+|---|---|
+| `tools/parasite_p0.py` | P0: el alcance de una escritura reducida a n neuronas por capa; la caché de G por pregunta (`runs/parasite-ps-G.pt`) |
+| `tools/parasite_ps1.py` | el mundo de parásitos. Sobre el sustituto por defecto. `--verdict exact` paga en exacto (PSx); `--arm-set d` añade el crédito por divergencia; `--resume`/`--same-arm` continúan desde un estado, que se guarda en cada registro |
+| `tools/parasite_judge.py` | el juez exacto de las escrituras finales (forzado y libre, un solo prefill por pregunta) |
+| `tools/parasite_divergence.py` | la primera divergencia, su margen y su G |
+| `tools/parasite_d0.py` | D0: la compuerta del crédito por divergencia, sin vida |
+| `tools/parasite_psx_check.py` | comprueba que un solo prefill da lo mismo que dos |
+
+## 15. Revisión externa: errores de física y de medida (02/12/2026)
+
+### 15.1 Lo comprobado
+
+Cada punto de la revisión se comprobó contra el código y los `state.pt` guardados. Todos se confirman.
+
+| # | afirmación | comprobación | consecuencia |
+|---|---|---|---|
+| 1 | **La especiación muere.** `S_MAX = 4096` se comparte entre todos los mundos y nunca se recicla | `next_species = 4095` en ps1-sqrtn2, psx, d1 y d1-cont. Desde los primeros cientos de ticks de PS1 no nace ninguna especie | el colapso a 1–3 especies (§14.4.3) es en buena parte un **artefacto** |
+| 2 | **`--node-cap 4` no se respeta.** Las crías van a un vecino sin comprobar si cabe, y nacimientos y movimientos leen la ocupación antes de aplicarse | ocupación máxima 76 / 68 / 65 / 42; entre un 3 y un 6 % de la población vive en pilas de más de 4 | `sqrtn` supone una neurona por individuo. Con m clones apilados, su peso en ‖w‖² crece como m². La norma cruda (antes de proyectar) tiene mediana 1,18–1,24 en las vidas exactas, así que la proyección actúa siempre. **"La fuerza no baja" (§14.4.1) no se puede atribuir a la selección** |
+| 3 | **La recombinación casi nunca ocurre.** La pareja se baraja entre todos los mundos y después se filtra por mundo y especie | `randperm` sobre los padres listos de los Wn mundos: coincide en mundo con probabilidad ~1/Wn | la reproducción es casi asexual |
+| 4 | **Lo aprendido es un solo signo** | en los brazos que aprenden, sólo el 4–8 % de los parásitos escribe a > 0, con a medio ≈ −0,8. Con τ 0 el campo es nulo y la percepción no distingue neuronas dentro de una capa | la población escribe un signo fijo y se ordena sobre las neuronas donde G < 0. La mitad G > 0 queda sin usar. Son las limitaciones 1–3 las que lo fuerzan |
+| 5 | **Seudorreplicación.** El juez junta los 8 × Q veredictos en una sola prueba de signo | véase §15.2 | **las p de §10–§14 son demasiado optimistas** |
+| 6 | **`spearman` rompe los empates sin rangos medios, y `contrib` no corresponde a lo que se paga** | `argsort().argsort()`. `contrib` suma el c_i forzado aunque el brazo pague por divergencia, y excluye a los vivos al final | **ρ(contribución, hijos) se retira** |
+| 7 | **El coseno no se proyecta a las filas de W_down** | en d1-cont, el 77,3 % de la energía de la escritura cae en el núcleo de W_down, que Qwen no ve (al azar sería el 81,6 %) | los cosenos de PS1 (≤ 0,01) miden sobre todo ruido invisible. La conclusión "otras neuronas, el mismo efecto" se apoyaba sobre todo en la correlación por pregunta, que se mantiene |
+| 8 | **Al reanudar, las semillas de las preguntas y del azar vuelven a empezar; `tally` es acumulado; no hay tests** | `gq`/`gr` siembran con seed + 1 y seed + 2 en cada arranque. `tally` divide por tick + 1 | PSx, D1 y D1-cont repitieron la secuencia de preguntas de PS1 desde el tick 0, y los recuentos de la vida no muestran la tendencia reciente |
+
+El corte por memoria de la vida larga no tiene que ver con esto: era el límite de memoria comprometida de Windows (WDDM),
+como se diagnosticó en la sesión.
+
+### 15.2 La estadística por mundo
+
+Rehecha por mundo, con la media ± error estándar sobre los 8 mundos, contando el daño libre fuera, de 500:
+
+| etapa | brazo | daño por mundo | media ± EE | neto ± EE |
+|---|---|---|---|---|
+| PSx | influencia, τ 0 | 16 48 54 11 24 42 20 26 | 30,1 ± 5,6 | −16,8 ± 6,2 |
+| D1 | **divergencia** | 13 28 18 11 24 30 20 25 | 21,1 ± 2,4 | −7,9 ± 2,8 |
+| D1 | influencia (sigue) | 42 43 25 45 11 35 38 18 | 32,1 ± 4,5 | −19,6 ± 5,4 |
+| D1 | barajado / sin pago | — | 9,1 / 8,1 | −2,6 / −2,4 |
+| D1-cont | **divergencia** | 18 12 8 12 8 11 5 8 | 10,2 ± 1,4 | **+3,0 ± 2,4** (6 de 8 > 0) |
+| D1-cont | sin pago | 14 11 2 21 24 6 19 12 | 13,6 ± 2,7 | −8,0 ± 2,9 |
+
+**Por familia en D1-cont** (neto por mundo, divergencia):
+
+| familia | update2last | update2first | add2 | compare2 | table1 |
+|---|---|---|---|---|---|
+| neto | +4,2 | +3,1 | +0,4 | −1,5 | −3,2 |
+
+**Lo que se mantiene:**
+- **La ayuda en el nicho:** unos 51 rescates por mundo en la tabla pedida primera, sin daños, en todos los mundos.
+- **El efecto en la dirección de B:** la correlación por pregunta de +0,84–0,87.
+- **D0:** sus medidas son por cambio y causales (ablación exacta). No dependen de juntar mundos.
+- **Los controles pierden la ayuda.**
+- **El crédito por divergencia ve y corrige el daño de forma.** La diferencia entre libre y forzado fuera baja de 19
+  (PSx) a 8,9 (D1) y a 0,7 (D1-cont).
+
+**Lo que se rebaja:**
+1. **Divergencia frente a influencia en D1.** Los mundos son pareados: el mundo j de cada brazo parte del mundo j de PSx.
+   - La divergencia daña menos en 6 de 8 mundos.
+   - La diferencia media es −11,0 ± 5,8 (t ≈ −1,9, p ≈ 0,1).
+   - Es una **señal sugerente, no establecida.** "Corrige lo que la influencia no" pasa de resultado a hipótesis con
+     apoyo.
+2. **"Sin daño neto fuera".** El neto es +3,0 ± 2,4: no hay daño neto, pero tampoco ayuda demostrada. La p de 0,09
+   salía de juntar mundos.
+3. **Que la fuerza no baje, el colapso de especies y la herencia débil** son de la física con errores, no de la
+   selección. Se retiran como hallazgos.
+4. **Todo es un linaje con una física defectuosa.** Los errores afectan igual a todos los brazos, así que las
+   comparaciones pareadas dentro de una etapa son internamente justas. Pero el mecanismo aprendido (cúmulos de un solo
+   signo apilados) es producto de la física defectuosa.
+
+### 15.3 Plan
+
+**R1 · Arreglar la física y la medida, con tests**
+- **Especies:** reciclar los identificadores de especies extintas en todos los mundos.
+- **Capacidad por neurona:** nacimientos y movimientos se resuelven con la ocupación ya actualizada. Una propuesta que
+  no cabe se rechaza, o va a un vecino que sí cabe. El invariante `occ ≤ node_cap` se comprueba en un test.
+- **Cruce:** la pareja, de la misma especie y del mismo mundo, preferiblemente local (vecindario), como en `world.py`.
+- **Estadística:** `spearman` con rangos medios (`colony_world.es.midranks`); `contrib` con el c_i que de verdad paga
+  (divergencia o influencia), incluidos los vivos al final.
+- **Juez:**
+  - por mundo: media ± EE y cuántos mundos son positivos;
+  - prueba pareada por pregunta, como `host_b3_judge`, y prueba sobre mundos;
+  - desglose por familia;
+  - el coseno proyectado a las filas de W_down, y la fracción en su núcleo.
+- **Reanudación:** el estado guarda los generadores (o el tick, que desplaza las semillas). `tally` por ventana.
+- **Tests:**
+  - el invariante de ocupación, el reciclado de especies y que la pareja sea del mismo mundo;
+  - `first_divergence` en sus casos;
+  - G de la divergencia frente a una diferencia finita en el modelo diminuto;
+  - las cuentas del juez.
+
+**R2 · Velocidad sin cambiar resultados.** Durante la vida, los mundos sin pago y barajados no necesitan veredicto
+exacto: el barajado cobra el vector de su gemelo, y a todos los mide el juez al final. En D1 eso es la mitad de las
+filas.
+
+**R3 · La réplica limpia, con la física arreglada**
+- **Cadena:** PS1-sqrtn (sustituto) → vida exacta con divergencia desde el principio, frente a la influencia pura, el
+  barajado, sólo nicho y sin pago.
+- **Repetición:** 3 semillas, 8 mundos por brazo.
+- **Lectura:** con la estadística por mundo de R1.
+- **Preguntas que contesta:**
+  - si con poblaciones de los dos signos y la fuerza realmente regulable la fuerza baja;
+  - si la diversidad se mantiene;
+  - si la ventaja de la divergencia sobre la influencia es robusta.
+
+**Después**, en este orden (§14.5 y la revisión):
+1. el crédito sin gradiente: selección entre mundos, o ablación por grupo localizado y de un signo;
+2. PS2 (lectura causal), para el daño residual en table1 y compare2;
+3. los benchmarks.
+
+### 15.4 Preguntas para validar
+
+1. **¿R1 → R2 → R3 en ese orden?** Recomendado: no tiene sentido otra vida sobre la física con errores.
+2. **El cruce:** ¿local (vecindario) o basta con mismo mundo y misma especie?
+3. **R3:** ¿3 semillas con 8 mundos por brazo y los cinco brazos? Coste estimado con R2: unos 25 min por semilla en
+   exacto, más 1 min de sustituto.
