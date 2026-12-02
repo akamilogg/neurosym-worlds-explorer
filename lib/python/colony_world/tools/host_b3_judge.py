@@ -41,6 +41,7 @@ def main():
     ap.add_argument("--run", default=os.path.join(root, "runs", "colony-host-b3s-k16-f1-recomb"))
     ap.add_argument("--conditions", default="contingent,contingent niche-only,shuffled (yoked),no pay")
     ap.add_argument("--m", type=int, default=8)
+    ap.add_argument("--seed-list", default=None, help="the seeds to judge (all of the run's if not given)")
     ap.add_argument("--max-new", type=int, default=8)
     a = ap.parse_args()
     out = Path(a.out)
@@ -79,9 +80,10 @@ def main():
     sur_A = torch.cat([cache["reserved tables"]["A"], cache["reserved outside"]["A"]]).to(dev)[..., :k]
     sur_m0 = torch.cat([cache["reserved tables"]["m0"], cache["reserved outside"]["m0"]]).to(dev)
     conds = a.conditions.split(",")
+    seeds = [int(x) for x in a.seed_list.split(",")] if a.seed_list else list(range(ra["seeds"]))
     rows, cs, fs = [], [], []
     for cname in conds:
-        for seed in range(ra["seeds"]):
+        for seed in seeds:
             pop = torch.load(run / f"population_s{seed}_{FILES[cname]}.pt", weights_only=True)
             if len(pop["E"]) == 0:
                 log(f"  {cname} seed {seed}: extinct")
@@ -181,7 +183,7 @@ def main():
         out_ = {}
         for part in ("tables", "outside"):
             res = dam = fres = fdam = 0
-            for seed in range(ra["seeds"]):
+            for seed in seeds:
                 cols = [j for j, r in enumerate(rows) if r[0] == cname and r[1] == seed]
                 if not cols:
                     continue

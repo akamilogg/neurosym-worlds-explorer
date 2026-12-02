@@ -251,9 +251,12 @@ appear, belong to the operator's instruments only.
     each rescue minus each damage against Qwen alone. With the **same total energy** handed out regardless of help
     (shuffled, equalized, none), nothing is selected. Paid for its help, the population ends up helping: judged in exact
     Qwen, +24.5 net per individual on 200 tables in free generation against +1.9 for the shuffled one (paired p ~ 1e-10),
-    and no net damage outside; paid for the tables alone, it learns them and damages the rest (-39). The life ran on the
-    surrogate; **B3a-x**, the life in the exact host with free-generation verdicts only and no gradient anywhere, is
-    running.
+    and no net damage outside; paid for the tables alone, it learns them and damages the rest (-39). That life ran on
+    the surrogate. **B3a-x** ran it again entirely in the exact host - paid only by free-generation verdicts against
+    Qwen alone, with no gradient, competitor token or forced margin anywhere - and in all three seeds the paid
+    population ends up helping both in its niche (+15.6 to +20.8 net per individual of 200) and outside it (+6.5 to
+    +8.0 of 500), above the shuffled and no-pay populations in both, while paying for the tables alone damages the rest
+    in two of three.
 - **Next** (`SPEC-ESPECIALIZACION-BENCHMARKS.md`, proposed): the same cycle - traces, surrogate screening, exact
   judgment, a collateral benchmark - on public benchmarks (ARC-Challenge, GSM8K).
 
@@ -317,9 +320,9 @@ condition. Run-to-run variance is large.
 12. **A linear surrogate is a reliable screen inside its regime** *(solid)*: it orders candidates as the exact host
     does and finds as much as an exact search thousands of times faster, but it misses format damage in free
     generation and large writes, so the exact host keeps the last word.
-13. **Helping the host is what keeps the symbionts that help** *(solid on the surrogate's life, judged in the exact
-    host)*: with energy contingent on verified help a population evolves to help, and with the same energy paid
-    regardless of help it does not; what the pay does not see (other tasks) is what it damages.
+13. **Helping the host is what keeps the symbionts that help** *(solid: three seeds with the whole life in the exact
+    host, no gradient anywhere)*: with energy contingent on verified help a population evolves to help, and with the
+    same energy paid regardless of help it does not; what the pay does not see (other tasks) is what it damages.
 
 Failure modes seen: pretraining priors (an imagined Connect Four), over-caution with complete evidence, anchoring on a
 noisy score, understanding a rule without carrying it into the model, leaving instruments unused, stating as a fact what

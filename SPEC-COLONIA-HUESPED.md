@@ -3199,3 +3199,116 @@ Resultado: **unos 3,5 s por tick** con las dos poblaciones evaluadas (hasta 64 f
 - guarda las poblaciones finales en el formato del juez (`host_b3_judge.py --run`).
 
 En marcha: la semilla 0 (`runs/colony-host-b3x`) y su juez exacto (`runs/colony-host-b3x-judge-s0`).
+
+### 31.15 B3a-x, semilla 0: la vida entera en Qwen exacto, sin gradientes (01/12/2026)
+
+`runs/colony-host-b3x` (`tools/host_b3_exact.py`, 200 ticks en 15,5 min) y su juez, `runs/colony-host-b3x-judge-s0`
+(4,7 min). El pago sale sólo del veredicto exacto en generación libre frente al de Qwen solo. Configuración: k = 8,
+lote de 12, 32 individuos, recombinación, f = 1,0. Unos 600 nacimientos por condición.
+
+**La ayuda en vivo durante la vida** (rescates / daños de toda la población en cada ventana de 25 ticks; tablas | fuera):
+
+| tick | contingente | contingente sólo-nicho |
+|---|---|---|
+| 25 | 84 / 168 \| 125 / 248 | 115 / 177 \| 103 / 390 |
+| 50 | 189 / 204 \| 243 / 114 | 266 / 196 \| 191 / 295 |
+| 100 | 195 / 137 \| 354 / 124 | 363 / 119 \| 244 / 233 |
+| 150 | 391 / 180 \| 134 / 98 | 400 / 151 \| 93 / 282 |
+| 200 | 320 / 123 \| 189 / 180 | 494 / 105 \| 124 / 432 |
+
+ρ(ayuda a lo largo de la vida, hijos): contingente +0,28; sólo-nicho +0,35.
+
+**El juez exacto** (8 individuos sorteados según su energía por condición; ayuda neta por individuo en 200 tablas y 500
+preguntas competentes reservadas; forzada | libre | lo que predecía el sustituto):
+
+| condición | tablas | fuera |
+|---|---|---|
+| **contingente** | +10,4 ± 2,3 \| **+15,6 ± 2,4** \| +9,9 | +5,9 ± 0,9 \| **+7,2 ± 1,2** \| +2,8 |
+| contingente sólo-nicho | +19,6 \| +22,6 \| +15,5 | −13,4 \| **−37,6** \| −13,6 (`update2first` −30,9) |
+| barajado (acoplado) | +7,6 \| +5,2 \| +0,2 | −20,6 \| **−44,2** \| −21,5 |
+| sin pago | +0,9 \| +0,1 \| −0,5 | −14,2 \| −19,0 \| −15,8 |
+
+Pregunta a pregunta frente al barajado: el contingente es mejor en tablas en libre 53 / 27 (p 0,005), no en forzada
+(38 / 30, n.s.); fuera, 132 / 15 en libre (p 10⁻²⁴).
+
+**Lectura:**
+1. **La reciprocidad aguanta sin gradientes.**
+   - Con la vida entera en Qwen exacto, pagada sólo por el veredicto de la generación libre, la población contingente
+     ayuda: +15,6 netos por individuo en tablas y **+7,2 fuera**, frente a +5,2 / −44,2 del barajado con la misma
+     energía y +0,1 / −19,0 sin pago.
+   - En la vida en vivo, su proporción de rescates frente a daños en tablas pasa de 84 / 168 a 320 / 123.
+2. **Fuera, ahora ayuda de verdad,** no sólo equilibra como en B3a-s (+1,0): el pago en vivo ve el daño de formato que
+   el sustituto no veía.
+3. **En tablas gana menos que en B3a-s** (+15,6 frente a +24,5 en libre), con 200 ticks, k = 8 y 32 individuos. Frente
+   al barajado sólo es significativo en libre. El barajado de esta semilla acabó algo positivo en tablas (+5,2) y muy
+   dañino fuera.
+4. **El sólo-nicho repite el patrón de siempre:** aprende tablas (+22,6) y destroza fuera (−37,6).
+
+Faltan las semillas 1 y 2 (en marcha) y su juez conjunto.
+
+### 31.16 B3a-x, semillas 1 y 2: la vida completa; el juez conjunto, interrumpido (01/12/2026)
+
+Las tres vidas terminaron (200 ticks cada una; `runs/colony-host-b3x`, con las poblaciones finales de las tres
+semillas guardadas). El juez conjunto de las tres (`runs/colony-host-b3x-judge`) se detuvo a petición del usuario antes
+de terminar: **sólo la semilla 0 tiene juez exacto en reservadas** (§31.15). Lo que dan las vidas:
+
+**Ayuda neta en vivo** (rescates − daños de toda la población en cada ventana de 25 ticks: 6 preguntas × 25 ticks × 32
+individuos = 4 800 evaluaciones por parte):
+
+| semilla | contingente, tablas: ventana 1 → media de las 3 últimas | contingente, fuera | sólo-nicho, tablas | sólo-nicho, fuera |
+|---|---|---|---|---|
+| 0 | −84 → **+229** | −123 → +16 | −62 → +277 | −287 → **−263** |
+| 1 | +43 → **+313** | −4 → +39 | +145 → +459 | −50 → **−271** |
+| 2 | +32 → **+310** | −99 → −16 | +70 → +403 | −177 → **−94** |
+
+ρ(ayuda a lo largo de la vida, hijos): contingente +0,28 / +0,32 / +0,26; sólo-nicho +0,35 / +0,25 / +0,23.
+
+**Lectura:**
+1. **En las tres semillas, la población que vive del pago contingente aprende a ayudar en tablas durante la propia
+   vida en Qwen exacto:** de un neto cercano a cero o negativo al principio a unos +230 a +310 por ventana al final, en
+   torno a un 6 % de las evaluaciones con neto a favor.
+2. **Persistir sigue a ayudar en las tres** (ρ entre +0,23 y +0,35 en las dos condiciones que se evalúan).
+3. **Fuera, el contingente queda cerca de cero** (de −16 a +39 al final). El sólo-nicho daña fuera de forma persistente
+   en las tres semillas (de −94 a −271 por ventana). El criterio 3 se repite en vivo.
+4. **Lo que falta para cerrarlo del todo:**
+   - las condiciones acopladas (barajado, igualado) y la sin pago no se evalúan durante la vida, por diseño, así que la
+     comparación con ellas sólo sale del juez;
+   - y el juez sólo está hecho para la semilla 0 (contingente +15,6 / +7,2 frente al barajado +5,2 / −44,2 en libre).
+
+   Juzgar las poblaciones ya guardadas de las semillas 1 y 2 costaría unos 10 minutos de GPU
+   (`host_b3_judge.py --run runs/colony-host-b3x`).
+
+### 31.17 B3a-x cerrado: el juez de las tres semillas (02/12/2026)
+
+`runs/colony-host-b3x-judge-s12` (semillas 1 y 2, 7,9 min; `host_b3_judge.py --seed-list`), junto con
+`runs/colony-host-b3x-judge-s0` (§31.15). Ayuda neta por individuo en **generación libre**, media de 8 individuos
+sorteados según su energía, sobre 200 tablas y 500 preguntas competentes reservadas (tablas / fuera):
+
+| semilla | **contingente** | sólo-nicho | barajado (acoplado) | sin pago |
+|---|---|---|---|---|
+| 0 | **+15,6 / +7,2** | +22,6 / −37,6 | +5,2 / −44,2 | +0,1 / −19,0 |
+| 1 | **+17,2 / +8,0** | +19,5 / −27,2 | −2,6 / +0,5 | +3,0 / −21,0 |
+| 2 | **+20,8 / +6,5** | +23,5 / −2,0 | −14,0 / −64,5 | +13,9 / −6,9 |
+
+En las semillas 1 y 2, pregunta a pregunta frente al barajado: tablas 78 / 22 en libre (p 2·10⁻⁸) y 46 / 28 en forzada
+(p 0,05); fuera, 179 / 21 en libre (p 2·10⁻³²) y 118 / 23 en forzada (p 10⁻¹⁶). Medias de las semillas 1 y 2, en
+forzada: contingente +14,8 / +6,4; sólo-nicho +18,0 / −12,3; barajado +4,4 / −15,9; sin pago +7,8 / −8,1.
+
+**Lectura: B3a-x queda cerrado.**
+1. **En las tres semillas, con la vida entera en Qwen exacto y sin gradientes en ninguna parte,** la población que
+   vive del pago contingente ayuda en tablas (+15,6 a +20,8 netos por individuo en libre) y **también fuera** (+6,5 a
+   +8,0). Supera en las dos partes, en las tres semillas, al barajado y al sin pago con la misma energía.
+2. **Fuera, ahora ayuda en las tres semillas,** cuando en B3a-s quedaba en un equilibrio (+1,0) con una semilla dañina.
+   El pago en vivo ve el daño de formato en generación libre, que el sustituto no veía (§30.14), y lo selecciona en
+   contra.
+3. **Pagar sólo por las tablas** las aprende tanto o más (+19,5 a +23,5), pero daña fuera en dos de tres semillas
+   (−37,6 y −27,2; −2,0 en la tercera). El criterio 3 se repite.
+4. **Los controles derivan al azar.** El barajado acaba entre −14 y +5 en tablas y entre −64 y +0,5 fuera. El sin pago,
+   entre +0,1 y +13,9 en tablas y negativo fuera en las tres semillas.
+
+**Lo cerrado, dicho con precisión:** una población de genomas compactos (88 números de dirección cada uno), que empieza
+al azar y vive dentro de un LLM congelado cobrando sólo por el acierto de su respuesta en generación libre frente al de
+Qwen solo, sin gradientes, sin token competidor y sin margen forzado, evoluciona hacia ayudar a Qwen en su nicho y
+fuera de él. Y lo hace cuando, y sólo cuando, su energía depende de esa ayuda. **Primera demostración, en vivo y
+repetida en tres semillas, de reciprocidad entre un LLM congelado y sus simbiontes.** Sigue siendo la misma familia de
+tareas sintéticas, y el mismo tipo de genoma (una dirección fija).
