@@ -578,3 +578,52 @@ en su propio código. Ganan +47,5 / +2,1 en las tablas y +10,4 en las competente
 
 **Advertencias.** Una semilla de A y una de B, todo sobre los mismos 8 huéspedes. El coste de preparación es
 ~7 minutos por mundo y por capa apilada; no escala a muchas capas sin pasar a exacto.
+
+### 13.10 Réplica (semillas 1 y 2 de B) y Darwin: la selección sola basta (03/12/2026)
+
+`runs/parasite-stack/s1-s{1,2}`: los mismos 8 huéspedes y la semilla de B distinta, con un quinto brazo, "apilada,
+libre, darwin": B sin aprendizaje en vida, sólo economía y selección. `s1-s0-darwin` es ese brazo en la semilla 0,
+emparejado con `s1-s0`.
+
+Media de 24 mundos (3 semillas × 8), neto libre frente a Qwen solo (tablas 1.ª / 2.ª / C):
+
+| huésped final | tablas 1.ª | tablas 2.ª | C |
+|---|---|---|---|
+| A sola | +38,6 | −8,0 | −44,6 |
+| **Qwen + A + B, apilada libre (Lamarck)** | **+49,0** | **+1,7** | **+8,8** |
+| **Qwen + A + B, apilada libre, Darwin** | **+45,5** | **+2,0** | **+8,5** |
+| Qwen + A + B, sólo C | +30,7 | +0,9 | +10,0 |
+| Qwen + A + B, forzado | +53,1 | −5,2 | −11,8 |
+| Qwen + B, sola | +50,5 | −7,2 | −5,2 |
+
+Por semilla, la apilada libre suma +60,0 / +61,1 / +57,1 de total.
+
+Emparejado mundo a mundo, 24 mundos, en libre:
+
+| comparación | tablas 1.ª | tablas 2.ª | C | total |
+|---|---|---|---|---|
+| apilada − A sola | +10,3 ± 2,5 | +9,7 ± 2,0 | +53,4 ± 6,9 | **+73,4 ± 6,8** (23/1, p = 2e-10) |
+| apilada − sola | −1,6 ± 1,2 | +8,9 ± 2,1 | +14,0 ± 2,4 | **+21,3 ± 3,5** (22/2, p = 4e-6) |
+| apilada − sólo C | **+18,2 ± 2,0** | +0,8 | −1,2 | +17,8 ± 3,6 (22/2, p = 4e-5) |
+| apilada − forzado | −4,2 ± 1,3 | +6,9 ± 1,7 | **+20,6 ± 5,0** | +23,3 ± 6,0 (17/6, p = 7e-4) |
+| apilada (Lamarck) − Darwin | +3,4 ± 1,2 | −0,4 | +0,2 | +3,3 ± 2,9 (p = 0,3) |
+| Darwin − A sola | +6,9 ± 2,3 | +10,0 ± 1,5 | +53,2 ± 7,1 | **+70,1 ± 6,9** (24/0, p = 6e-10) |
+
+**Lectura**
+1. **Se replica.** Las tres semillas de B dan lo mismo. Todas las comparaciones de 13.9 se sostienen con 24 mundos y
+   p entre 1e-4 y 1e-10.
+2. **Sin gradiente en el simbionte, la composición sale casi igual.** Darwin solo (pago por el veredicto, renta,
+   nacimientos y muertes, selección) consigue +70 sobre A, frente a +73 con Lamarck. El aprendizaje en vida sólo añade
+   +3,4 en las tablas preguntadas primero; en el total, la diferencia no es significativa. **El resultado es del
+   ecosistema: la economía y la selección.** El gradiente en el código de los simbiontes no es necesario.
+3. **El margen libre es imprescindible en C:** +20,6 sobre el forzado, que en C acaba por debajo de Qwen (−11,8).
+4. **El ensayo de las tareas de A es imprescindible en T:** +18,2. Sin él, B cancela 8 de los 39 de A (+30,7).
+
+**Lo que sigue haciendo falta, y no es gradiente sobre Qwen**
+- G, calculada a través de Qwen congelado, una vez por pregunta y huésped. Sostiene el sustituto y el crédito.
+- La percepción, de una pasada limpia.
+
+**Lo que sigue sin medir**
+- La transmisión de energía (τ = 0 en todos estos brazos).
+- La estructura o agregación de las poblaciones.
+- Otra A: todo está sobre las mismas 8 A de la semilla 0.

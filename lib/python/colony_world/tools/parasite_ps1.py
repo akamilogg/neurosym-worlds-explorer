@@ -159,6 +159,7 @@ ARMS_S1 = [  # COMPOSICION §13: B (from scratch, perceiving, Lamarck) on a froz
     ("stacked, free, C only", "influence", 0., "outside", None, "lamarck", "mixed", "", "own", "A", "free"),
     ("stacked, forced", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "A", "forced"),
     ("alone, free", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "qwen", "free"),
+    ("stacked, free, darwin", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),  # §13.10
 ]
 
 
