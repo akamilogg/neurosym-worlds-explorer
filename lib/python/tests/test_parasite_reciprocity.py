@@ -10,7 +10,7 @@ from colony_world.es import midranks
 from colony_world.tools.host_b1 import Writer
 from colony_world.tools.parasite_divergence import divergence_G, first_divergence, written_logits
 from colony_world.tools.parasite_judge import paired_questions, world_stats
-from colony_world.tools.parasite_ps1 import (K, aggregation, decide_parasites, free_species, influence_rate, initial_world,
+from colony_world.tools.parasite_ps1 import (K, aggregation, decide_parasites, merit_exchange, free_species, influence_rate, initial_world,
                                              local_mates,
                                              midranks_fast, place, spearman, world_writes)
 from colony_world.tools.parasite_fuse import fuse_world
@@ -215,6 +215,59 @@ class Learning(unittest.TestCase):
         side = ((v > 0) & (c > 0)) | ((v < 0) & (c < 0))  # where the pay is differentiable and nonzero
         self.assertTrue(torch.allclose(num[side], ana[side], atol=1e-3))
         self.assertTrue(bool((ana[v < 0] > 0).all()), "a damage must teach to push the margin up")
+
+    def test_blind_field_write(self):
+        """COMPOSICION §14.6: a write blind to the field decides as with the field at 0; its move and pull still see
+        the field; the others are untouched."""
+        g = torch.Generator().manual_seed(9)
+        S, n, L, H = 3, 6, 2, 4
+        W0, U, V = torch.randn(S, 3, 7, generator=g), torch.randn(S, K, 3, generator=g) / 8,             torch.randn(S, K, 7, generator=g) / 3
+        nd = torch.tensor([0, 1, 5, 7, 2, 3])
+        w_of = torch.zeros(n, dtype=torch.long)
+        E_, age_ = torch.rand(n, generator=g) * 6, torch.rand(n, generator=g) * 40
+        sp = torch.tensor([0, 1, 2, 0, 1, 2])
+        cd = torch.rand(n, K, generator=g) * 2 - 1
+        field = torch.randn(1, L * H, generator=g) * 3
+        nbr = torch.tensor([[1, 2], [0, 3], [3, 0], [2, 1], [5, 6], [4, 7], [7, 4], [6, 5]])
+        cw = torch.full((L * H, 2), .5)
+        xq = torch.randn(n, 4, generator=g)
+        mask = torch.tensor([True, False, True, False, True, False])
+        args = (nd, w_of, E_, age_, sp, cd)
+        with_f = decide_parasites(*args, field, nbr, cw, W0, U, V, L, H, 6., xq=xq)
+        zero_f = decide_parasites(*args, torch.zeros_like(field), nbr, cw, W0, U, V, L, H, 6., xq=xq)
+        blind = decide_parasites(*args, field, nbr, cw, W0, U, V, L, H, 6., xq=xq, blind_write=mask)
+        self.assertTrue(torch.allclose(blind[0][mask], zero_f[0][mask], atol=1e-6))
+        self.assertTrue(torch.allclose(blind[0][~mask], with_f[0][~mask], atol=1e-6))
+        self.assertTrue(torch.allclose(blind[1], with_f[1]) and torch.allclose(blind[2], with_f[2]))
+        self.assertFalse(torch.allclose(with_f[0][mask], zero_f[0][mask]))
+
+    def test_merit_exchange(self):
+        """COMPOSICION §15.2: what is given goes only to whoever has merit, by conductance times merit, never to the
+        giver itself; what finds no one with merit goes back; nothing is lost."""
+        # one world, 6 nodes on a line 0-1-2-3-4-5 (k = 2, padded with self and conductance 0 at the ends)
+        nbr = torch.tensor([[1, 0], [0, 2], [1, 3], [2, 4], [3, 5], [4, 5]])
+        cw = torch.tensor([[1., 0.], [.5, .5], [.5, .5], [.5, .5], [.5, .5], [1., 0.]])
+        wi = torch.zeros(6, dtype=torch.long)
+        nd = torch.tensor([0, 1, 1, 2, 4, 5])  # two on node 1
+        merit = torch.tensor([1., 2., 0., 3., 0., 0.])
+        give = torch.tensor([1., 1., 1., 1., 1., 1.])
+        got, back, arr = merit_exchange(give, wi, nd, merit, nbr, cw, 1, 6, True)
+        self.assertAlmostEqual(float(got.sum() + back.sum()), float(give.sum()), places=5)
+        self.assertTrue(bool((got[merit == 0] == 0).all()))
+        # the giver on node 5 has one neighbour (4), empty of merit: its gift goes back; so does node 4's (3 and 5)
+        self.assertEqual(float(back[5]), 1.)
+        self.assertEqual(float(back[4]), 1.)
+        # node 0 gives all to node 1, shared 2:0 by merit
+        # node 1's two give to nodes 0 (merit 1) and 2 (merit 3) by .5*1 : .5*3
+        # node 2 gives to node 1 (merit 2) and node 3 (empty): all to node 1
+        self.assertAlmostEqual(float(got[0]), 2 * .25, places=5)
+        self.assertAlmostEqual(float(got[3]), 2 * .75, places=5)
+        self.assertAlmostEqual(float(got[1]), 2., places=5)
+        self.assertAlmostEqual(float(arr.sum()), float(got.sum()), places=5)
+        g2, b2, _ = merit_exchange(give, wi, nd, merit, nbr, cw, 1, 6, False)
+        self.assertTrue(torch.allclose(g2, 6 * merit / merit.sum()) and float(b2.sum()) == 0.)
+        g3, b3, _ = merit_exchange(give, wi, nd, torch.zeros(6), nbr, cw, 1, 6, False)
+        self.assertTrue(float(g3.sum()) == 0. and torch.equal(b3, give))
 
     def test_aggregation(self):
         """COMPOSICION §14.2 on a ring of 400 neurons (each with its two neighbours): 40 parasites in one run of 20

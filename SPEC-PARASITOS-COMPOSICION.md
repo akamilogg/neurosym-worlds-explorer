@@ -724,3 +724,265 @@ Las neuronas ocupadas son unas 1.750–1.820 por mundo.
 
 Se distinguen con un brazo τ > 0 en el que el campo no entre en la decisión de escribir: sólo en el movimiento y el
 tirón.
+
+### 14.6 Brazo con la escritura ciega al campo (S3, semillas 0–2, 03/12/2026)
+
+**Brazos** (`--arm-set s3`, mismos argumentos que S2, `runs/parasite-stack/chain-s3.sh`), los tres Darwin apilados
+con margen libre, percepción propia y A = p1-fix s0:
+- τ = 0;
+- τ = 0,5;
+- τ = 0,5 con la escritura ciega al campo: para decidir *a*, los perceptos 4 y 5 (tanh del campo propio y del de los
+  vecinos) valen 0. El movimiento y el tirón sí ven el campo (`blind_write` en `decide_parasites`; test
+  `test_blind_field_write`).
+
+**Resultado** (juez exacto, libre, neto por mundo frente a Qwen, 24 mundos = 8 × 3 semillas; diferencias emparejadas
+por mundo de A):
+
+| brazo | tablas, 1.ª | tablas, 2.ª | fuera | total |
+|---|---|---|---|---|
+| τ = 0 | +44,2 | +2,3 | +7,7 | **+54,2** |
+| τ = 0,5 | +36,5 | −4,0 | −18,5 | **+14,0** |
+| τ = 0,5, escritura ciega al campo | +37,1 | −3,2 | −12,6 | **+21,2** |
+| ciega − τ 0,5 | +0,6 | +0,7 | +5,9 | **+7,2 ± 4,8** (13+/11−, p = 0,15) |
+| ciega − τ 0 | −7,1 | −5,6 | −20,3 | **−33,0 ± 6,6** (3+/21−, p = 4e-5) |
+| τ 0,5 − τ 0 | −7,7 | −6,3 | −26,2 | **−40,2 ± 5,4** (1+/23−, p = 2e-7) |
+
+Frente a host' (Qwen + A): +68,2 / +28,0 / +35,2.
+
+**Selección y ecología** (último registro, media de las semillas):
+
+| | τ = 0 | τ = 0,5 | τ = 0,5, ciega |
+|---|---|---|---|
+| ρ(crédito por tick, hijos) | +0,19 / +0,18 / +0,22 | +0,11 / +0,10 / +0,10 | +0,13 / +0,10 / +0,12 |
+| especies vivas (s0) | 9 | 21 | 25 |
+| Σp_s² (asortatividad esperada) | 0,72 | 0,34 | 0,38 |
+| "varía con q" (s0) | 0,006 | 0,20 | 0,15 |
+| ρ(densidad, pago) | +0,28 | +0,04 | +0,06 |
+| transmitido | 0 | 1,1 % | 1,2 % |
+
+**Lectura**
+1. **El daño del intercambio es sobre todo económico.** Quitar el campo de la escritura recupera +7 de los −40, es
+   decir un 18 %, y no es significativo. El brazo ciego sigue 33 por debajo de τ = 0 en las tres partes.
+2. **El mecanismo es la selección debilitada.** Con τ = 0,5 el vínculo entre crédito y descendencia cae a la mitad
+   (+0,19 → +0,10). Sobreviven más del doble de especies, y la población es menos dominada por las que ayudan (Σp_s²
+   0,72 → 0,34). Se pierde además la relación entre vivir en zonas densas y cobrar.
+3. **Lo que en S2 parecía ruido de percepción es también efecto económico.** Con τ = 0 la escritura casi no varía con
+   la pregunta (0,006), porque la selección fija una escritura estática que ayuda. Con τ = 0,5 varía mucho (0,15–0,20)
+   aunque la escritura no vea el campo. Esa variación viene del percepto de la propia neurona (x_q), que la selección
+   debilitada ya no poda.
+4. **Consecuencia de diseño.** Un intercambio que reparte energía a los vecinos, contribuyan o no, es un subsidio a
+   quien no ayuda. Para que el intercambio sirva a la simbiosis, la energía tendría que fluir hacia quien contribuye
+   (por ejemplo, en proporción a su crédito o a lo que se paga a sí misma la colonia), no por vecindad. Eso es una
+   regla nueva y necesita su propia spec.
+
+## 15. Intercambio por mérito: la energía va a quien contribuye (spec, 03/12/2026, pendiente de validar)
+
+**De dónde sale.** §14.6 mostró que el intercambio vecinal perjudica la ayuda por economía: reparte a los vecinos
+ayuden o no, y eso subsidia a quien no ayuda. Con τ = 0,5 el vínculo entre crédito y descendencia cae a la mitad y
+sobreviven el doble de especies. El usuario pide que la energía vaya a quien contribuye ("nada de comunismo").
+
+**La pregunta.** Si la energía compartida sólo llega a quien contribuye, ¿deja el intercambio de perjudicar? ¿Las
+colonias con intercambio ayudan entonces más que sin él (τ = 0)? ¿Importa que el intercambio sea local (la colonia) o
+basta con que sea por mérito?
+
+### 15.1 Mérito
+Cada parásito lleva un mérito *m*: la media móvil exponencial de su pago positivo.
+
+  m ← λ·m + (1 − λ)·max(pago, 0), con λ = 0,9 (vida media unos 7 ticks).
+
+- Nace con m = 0: no se hereda. Un hijo tiene que cobrar antes de recibir.
+- Es la misma señal que ya le paga el mundo (el crédito de influencia en la apilada libre), y no un juicio nuevo: el
+  intercambio sólo decide a quién llega lo que se comparte.
+- Se actualiza con el pago del tick *antes* del intercambio, de modo que quien no ha ayudado nunca tiene m = 0.
+
+### 15.2 La regla local por mérito
+1. Cada parásito i cede g_i = τ·max(pago_i, 0), como ahora.
+2. g_i se reparte entre los ocupantes j de las neuronas vecinas de la suya (las mismas aristas k = 8 de ahora, sin
+   incluirse a sí mismo) con peso cw(i → nodo de j) · m_j. Dentro de una neurona, entre sus ocupantes en proporción a
+   su mérito.
+3. Si ningún vecino tiene mérito (Σ cw·m = 0), g_i vuelve a i. La energía no se pierde ni va a quien no contribuye.
+
+Consecuencias:
+- quien no ayuda nunca recibe;
+- un contribuidor aislado no pierde nada (su cesión vuelve);
+- entre contribuidores vecinos la energía se reparte en proporción al mérito; el total de la colonia se conserva, se
+  amortiguan las rachas malas, y quien más contribuye recibe más.
+
+### 15.3 El campo y el movimiento
+El campo sigue siendo lo que ha llegado a cada neurona por intercambio (decae a la mitad en cada tick). Con la regla
+por mérito marca dónde viven contribuidores que reciben, y el tirón lleva hacia ellos.
+
+Quien no contribuye puede ir allí y ocupar sitio (node_cap = 4), pero no recibe nada. Eso se mide (15.5) en vez de
+prohibirse.
+
+La escritura sigue viendo el campo como en §14. §14.6 mostró que ese canal pesa poco.
+
+### 15.4 Brazos
+Los cuatro brazos son "apilada, libre, darwin", con percepción propia y A = p1-fix s0. Mismos argumentos que S2/S3:
+48 preguntas por tick, κ = 75, sqrtn, 4000 ticks, 8 mundos por brazo. Semillas de B 0, 1 y 2, cada una con juez
+exacto (`--arm-set s4`).
+
+| brazo | intercambio |
+|---|---|
+| τ = 0 | ninguno (referencia) |
+| τ = 0,5 vecinal | el de ahora, a todos los vecinos por igual (referencia del subsidio) |
+| τ = 0,5 local por mérito | 15.2 |
+| τ = 0,5 global por mérito | control: lo cedido se junta por mundo y se reparte entre todos los vivos del mundo en proporción a su mérito, sin vecindad. El campo queda a 0 |
+
+El control global separa las dos cosas que la regla local mezcla: que el intercambio sea por mérito y que sea dentro
+de la colonia.
+
+### 15.5 Medidas
+Además de las de §14.2:
+1. **Ayuda.** Neto libre emparejado por mundo de A contra τ = 0, y entre los brazos por mérito.
+2. **Selección.** ρ(crédito por tick, hijos) y el número de especies vivas: los indicadores que separaron economía de
+   percepción en §14.6.
+3. **A quién llega.** La parte de lo cedido que llega a individuos con mérito por encima de la mediana de los vivos, y
+   la parte devuelta al cedente por falta de receptores.
+4. **Concentración.** Gini del ingreso por intercambio entre los vivos.
+5. **Ocupación sin mérito.** La fracción de ocupantes con m = 0 en neuronas vecinas de contribuidores, frente a la
+   misma fracción en el resto.
+
+### 15.6 Qué cuenta como resultado
+- **El intercambio deja de perjudicar.** "Local por mérito" ≈ τ = 0 en ayuda y en ρ(crédito, hijos), sin diferencia
+  significativa, cuando "vecinal" queda por debajo como en §14.6.
+- **Las colonias con intercambio aportan.** "Local por mérito" > τ = 0 de forma emparejada y significativa.
+- **Lo que aporta es la colonia y no sólo el mérito.** "Local por mérito" > "global por mérito".
+
+Si local ≈ global > τ = 0, lo que ayuda es el reparto por mérito y la vecindad no añade nada. Si local por mérito
+sigue por debajo de τ = 0, el perjuicio no se explicaba sólo por el subsidio; se mira entonces la concentración y la
+ocupación sin mérito.
+
+### 15.7 Riesgos
+- **Rico se hace más rico.** La energía fluye hacia el mérito alto. Puede concentrar la población en pocas especies y
+  perder variedad, que la búsqueda necesita. Se ve en el Gini, en las especies y en la ayuda fuera.
+- **Mérito con retraso.** La media móvil premia lo que ayudó hace unos ticks, no lo de este. λ = 0,9 es una elección;
+  si el resultado depende de ella, se repite con λ = 0,5.
+- **Devoluciones.** Si los contribuidores son escasos y dispersos, casi todo se devuelve y "local por mérito" se
+  vuelve τ = 0 por construcción. Se ve en la parte devuelta.
+- **La renta basal.** Se reparte a partes iguales entre los vivos: 2400 por tick y mundo, más o menos igual al
+  metabolismo con unos 2300 vivos. También es un subsidio igualitario, pero es la capacidad de carga del mundo y es
+  igual en todos los brazos. No se toca aquí.
+
+### 15.8 Preguntas para validar
+1. ¿Mérito = media móvil del pago positivo propio, sin herencia (los hijos empiezan en 0)?
+2. ¿Lo que no encuentra receptor con mérito vuelve al cedente, en vez de perderse?
+3. ¿Los cuatro brazos de 15.4 (con el control global por mérito), τ = 0,5, tres semillas de B directamente? Cada
+   semilla son unos 5 minutos más el juez.
+4. ¿La renta basal igualitaria se queda como está (15.7)?
+
+### 15.9 Validación (usuario, 03/12/2026) y resultado S4, semillas 0–2
+
+**Validación.** El usuario validó las cuatro preguntas de 15.8 tal como están ("Valido, adelante con las pruebas").
+
+**Implementación.** En `parasite_ps1.py`:
+- `merit_exchange`, `exchange_of`, `MERIT_LAMBDA = 0,9` y `ARMS_S4` (`--arm-set s4`), con su test
+  `test_merit_exchange`: conservación, nada a quien no tiene mérito, devolución al cedente;
+- el mérito se pone a 0 al nacer;
+- las medidas de 15.5 en una línea "exchange" por brazo;
+- `runs/parasite-stack/chain-s4.sh`.
+
+**Ayuda** (juez exacto, libre, neto por mundo frente a Qwen, 24 mundos; diferencias emparejadas por mundo de A):
+
+| brazo | tablas, 1.ª | tablas, 2.ª | fuera | total |
+|---|---|---|---|---|
+| τ = 0 | +44,7 | +3,5 | +12,2 | **+60,4** |
+| τ = 0,5 vecinal | +36,9 | −3,8 | −11,4 | **+21,7** |
+| τ = 0,5 local por mérito | +37,6 | −0,0 | −3,2 | **+34,4** |
+| τ = 0,5 global por mérito | +44,7 | +1,5 | −1,0 | **+45,2** |
+
+| comparación emparejada | total |
+|---|---|
+| vecinal − τ 0 | −38,7 ± 5,7 (1+/23−, p = 7e-7) |
+| local por mérito − τ 0 | −26,0 ± 5,5 (2+/22−, p = 1e-4) |
+| global por mérito − τ 0 | −15,1 ± 6,6 (8+/15−, p = 0,03) |
+| local por mérito − vecinal | **+12,7 ± 5,0** (16+/8−, p = 0,02) |
+| local por mérito − global por mérito | **−10,9 ± 4,0** (4+/20−, p = 0,01) |
+
+Frente a host': +74,4 / +35,7 / +48,4 / +59,2.
+
+**Selección, ecología e intercambio** (último registro, media de las semillas):
+
+| | τ = 0 | vecinal | local por mérito | global por mérito |
+|---|---|---|---|---|
+| ρ(crédito por tick, hijos) | +0,19 | +0,12 | +0,13 | +0,14 |
+| especies vivas | 6–7 | 19–22 | 11 | 10–12 |
+| vivos por mundo | 2.550 | 2.295 | 2.430 | 2.495 |
+| índice de vecindad | 5,5 | 6,1 | 7,0 | 5,4 |
+| persistencia | 0,12 | 0,11 | 0,17 | 0,11 |
+| transmitido (parte del ingreso) | 0 | 1,2 % | 4,7 % | 6,0 % |
+| a mérito sobre la mediana | — | 0,60 | 0,76 | 0,70 |
+| devuelto al cedente | — | 0 | 0,08 | 0 |
+| Gini de lo recibido | — | 0,68 | 0,75 | 0,61 |
+| ρ(densidad, pago) | +0,30 | +0,06 | +0,19 | +0,25 |
+
+**Lectura**
+1. **El mérito arregla una parte.** Llevar la energía a quien contribuye recupera +13 de los −39 del reparto vecinal.
+   Se recupera sobre todo en las tablas preguntadas en segundo lugar y fuera. Sobreviven la mitad de especies que con
+   el reparto vecinal, y vuelve el vínculo entre vivir en zona densa y cobrar.
+2. **Ningún intercambio supera a no intercambiar.** El mejor, global por mérito, queda 15 por debajo de τ = 0
+   (p = 0,03), y el local por mérito 26 por debajo. Con τ = 0,5 el vínculo entre crédito e hijos sigue en +0,13–0,14,
+   frente a +0,19.
+3. **La colonia no añade; resta.** Local por mérito queda 11 por debajo de global por mérito (20 de 24 mundos), sobre
+   todo en las tablas preguntadas en primer lugar (−7). Agrega más (índice 7,0) y persiste algo más (0,17), pero ayuda
+   menos. El criterio "lo que aporta es la colonia" (15.6) no se cumple.
+4. **La comparación local–global no es limpia.** El brazo global tiene el campo a 0: sin tirón al moverse y sin campo
+   percibido. El local tiene ambos, y lo mismo el vecinal. §14.6 sólo cegó al campo la escritura, no el movimiento.
+   Así que el −11 de lo local y parte del daño vecinal pueden venir del **tirón**: el campo lleva a los parásitos a
+   moverse fuera de las neuronas donde su escritura ayudaba. Esto también encaja con que el reparto vecinal mueve sólo
+   el 1,2 % del ingreso y aun así cuesta −39. Para separarlo hace falta un brazo local por mérito con el campo fuera de
+   todo (ni percibido ni tirón), y otro vecinal igual.
+5. **Lo que queda aun sin campo.** Global por mérito no tiene campo y sigue 15 por debajo de τ = 0. El mérito es una
+   media móvil (λ = 0,9) y nace en 0, así que el reparto favorece a los ya establecidos y llega con retraso respecto
+   a lo que ayuda ahora. Por eso debilita algo la selección sobre la contribución presente (ρ 0,14 frente a 0,19).
+
+### 15.10 El campo apagado del todo (S5, semillas 0–2, 03/12/2026)
+
+**Pregunta (15.9, 4).** ¿El coste de lo local viene de la vecindad o del tirón del campo?
+
+**Implementación.** Etiqueta `field-off` (`field_off`, `ARMS_S5`, `--arm-set s5`, `chain-s5.sh`): la energía se
+reparte igual, pero no se deposita campo. Nada se percibe y no hay tirón al moverse. Se comprobó en el estado que el
+campo de esos mundos queda en 0 y el del brazo local con campo no.
+
+**Ayuda** (juez exacto, libre, neto por mundo frente a Qwen, 24 mundos; diferencias emparejadas por mundo de A):
+
+| brazo | total |
+|---|---|
+| τ = 0 | **+56,0** |
+| τ = 0,5 vecinal, campo apagado | +25,3 |
+| τ = 0,5 local por mérito | +33,5 |
+| τ = 0,5 local por mérito, campo apagado | +38,7 |
+| τ = 0,5 global por mérito (sin campo por construcción) | +49,6 |
+
+| comparación emparejada | total |
+|---|---|
+| local por mérito: sin campo − con campo | **+5,1 ± 3,3** (p = 0,13) |
+| local por mérito sin campo − global por mérito | **−10,9 ± 3,9** (p = 0,01) |
+| local por mérito sin campo − vecinal sin campo | +13,3 ± 3,8 (p = 0,002) |
+| vecinal sin campo − τ 0 | −30,7 ± 4,8 (p = 2e-6) |
+| global por mérito − τ 0 | −6,4 ± 4,2 (p = 0,14) |
+
+Juntando S4 y S5 (48 mundos):
+- global por mérito − τ 0: **−10,8 ± 3,9** (p = 0,008);
+- local por mérito − global por mérito: **−13,5 ± 2,8** (p = 2e-5).
+
+**Lectura**
+1. **El campo pesa poco.** Apagarlo del todo (ni percibido ni tirón) mejora lo local en unos 5 puntos, sin
+   significación. El reparto vecinal sin campo cuesta −31, frente a −39 con campo en S4 (entre ejecuciones, no
+   emparejado). Junto con §14.6, la física del campo explica unos 5–8 puntos del daño. La lectura económica de §14.6 se
+   sostiene.
+2. **La vecindad cuesta por sí misma.** Sin campo, lo local por mérito sigue 11 por debajo de lo global por mérito.
+   Mecanismo probable: el mérito local es *relativo* a los vecinos. El mejor de un vecindario pobre recibe mucho
+   aunque aporte poco; el reparto global compara a todos con la misma vara. Lo local deja más especies vivas (10–14
+   frente a 8–10) y un vínculo crédito→hijos algo menor (0,12–0,13 frente a 0,13–0,17).
+3. **Ningún intercambio supera a no intercambiar.** El mejor, global por mérito, queda unos 11 por debajo de τ = 0
+   con 48 mundos.
+
+**Por qué, desde primeros principios.** En la apilada libre el mundo ya paga a cada parásito su crédito de influencia,
+es decir su parte del veredicto. Esa es la asignación justa: cualquier redistribución la emborrona, aunque sea hacia
+quien contribuye, porque el mérito es una media pasada y la ayuda de ahora no coincide del todo con ella. Para que
+juntarse compense, la colonia tendría que producir algo que el crédito individual no ve: una **sinergia**, ayuda que
+sólo aparece si varios escriben juntos. En el sustituto lineal las contribuciones se suman (shift = f Σ w·G), y la
+única no linealidad es el umbral del veredicto, que el crédito ya reparte. Mientras la ayuda sea aditiva, el
+intercambio de energía no tiene nada que añadir. Si se quiere que las colonias aporten, el siguiente paso es un
+pago o un sustituto que reconozca la ayuda conjunta, y eso es una spec nueva.

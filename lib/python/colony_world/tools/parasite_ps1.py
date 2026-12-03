@@ -161,6 +161,84 @@ ARMS_S1 = [  # COMPOSICION §13: B (from scratch, perceiving, Lamarck) on a froz
     ("alone, free", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "qwen", "free"),
     ("stacked, free, darwin", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),  # §13.10
 ]
+def blind_field_write(arm):
+    """COMPOSICION §14.6: its write does not see the energy field (only its move and pull do)."""
+    return "blind-field-write" in arm[11:]
+
+
+EXCHANGES = ("neighbours", "merit-local", "merit-global")
+MERIT_LAMBDA = .9  # COMPOSICION §15.1: half-life of about 7 ticks
+
+
+def exchange_of(arm):
+    """COMPOSICION §15: to whom what is given goes - the neighbours' occupants alike (§14), the neighbours' occupants
+    by their merit, or every living individual of the world by its merit."""
+    return next((x for x in arm[11:] if x in EXCHANGES), "neighbours")
+
+
+def merit_exchange(give, wi, nd, merit, nbr, cw, Wn, NODES, local):
+    """COMPOSICION §15.2: what each gives goes to whoever contributes. local: over the occupants of its neighbours'
+    neurons, by the edge's conductance times their merit (never to itself); global: over the world's living, by their
+    merit. What finds no one with merit goes back to the giver. Returns (got from the others, returned, arrived per
+    neuron (Wn, NODES): the field's input)."""
+    key = wi * NODES + nd
+    Mn = torch.zeros(Wn * NODES, device=give.device, dtype=give.dtype).index_add_(0, key, merit)
+    if local:
+        tgt = wi[:, None] * NODES + nbr[nd]  # (n, KN)
+        wk = cw[nd] * Mn[tgt]
+        sw = wk.sum(1)
+        has = sw > 0
+        share = give[:, None] * wk / sw.clamp_min(1e-30)[:, None]
+        arrived = torch.zeros_like(Mn).index_add_(0, tgt.reshape(-1), share.reshape(-1))
+        got = arrived[key] * merit / Mn[key].clamp_min(1e-30)
+        return got, torch.where(has, torch.zeros_like(give), give), arrived.view(Wn, NODES)
+    Mw = torch.zeros(Wn, device=give.device, dtype=give.dtype).index_add_(0, wi, merit)
+    pool = torch.zeros(Wn, device=give.device, dtype=give.dtype).index_add_(0, wi, give)
+    has = Mw[wi] > 0
+    got = torch.where(has, pool[wi] * merit / Mw[wi].clamp_min(1e-30), torch.zeros_like(give))
+    return got, torch.where(has, torch.zeros_like(give), give), torch.zeros(Wn, NODES, device=give.device)
+
+
+def gini(x):
+    x = torch.sort(x.double().clamp_min(0)).values
+    n, t = len(x), float(x.sum())
+    if n == 0 or t <= 0:
+        return float("nan")
+    return float((2 * torch.arange(1, n + 1, dtype=torch.double, device=x.device) - n - 1).mul(x).sum() / (n * t))
+
+
+def field_off(arm):
+    """COMPOSICION §15.10: the energy still flows, but no field is laid: none perceived, no pull when moving."""
+    return "field-off" in arm[11:]
+
+
+ARMS_S5 = [  # COMPOSICION §15.10: is the cost of the local exchange its neighbourhood or the field's pull?
+    ("darwin, tau 0", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5, neighbours, field off", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "field-off"),
+    ("darwin, tau 0.5, merit local", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "merit-local"),
+    ("darwin, tau 0.5, merit local, field off", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "merit-local", "field-off"),
+    ("darwin, tau 0.5, merit global", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "merit-global"),
+]
+ARMS_S4 = [  # COMPOSICION §15: the energy goes to whoever contributes
+    ("darwin, tau 0", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5, neighbours", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5, merit local", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "merit-local"),
+    ("darwin, tau 0.5, merit global", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "merit-global"),
+]
+
+
+ARMS_S3 = [  # COMPOSICION §14.6: is the harm of the exchange economic, or the field's noise in the write?
+    ("darwin, tau 0", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5, write blind to the field", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free",
+     "blind-field-write"),
+]
 ARMS_S2 = [  # COMPOSICION §14: colonies and the exchange of energy - the stacked Darwin arm with tau 0, 0.2, 0.5
     ("darwin, tau 0", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),
     ("darwin, tau 0.2", "influence", .2, "full", None, "none", "mixed", "", "own", "A", "free"),
@@ -177,7 +255,8 @@ P_IN, P_OUT, K = 6, 3, 64  # percepts (without the question's), outputs, code le
 S_MAX_DEFAULT = 4096  # species ids (rows of the maps)
 
 
-def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H, threshold, grad=False, xq=None):
+def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H, threshold, grad=False, xq=None,
+                     blind_write=None):
     """Per individual (its neuron nd, world w_of, energy, age, species, code): its write a, its chance to move, its pull
     towards the neighbours' field (the generated map W(s, c) = W0(s) + sum_k c_k u_k(s) v_k(s)^T on its percepts).
     grad: also da/dc (n, K) = (1 - a^2) U(s)_{k,0} (V(s)_k . p), the write's derivative in its own code
@@ -185,7 +264,9 @@ def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H,
     Maps with P_IN + 1 columns have a seventh percept, its own neuron's activation on the question (COMPOSICION §7-§8);
     the move and the pull see it as 0. xq (n, Q), that percept on each question (0 for a world that does not perceive):
     the write becomes (n, Q), a_q = tanh(alpha + beta x_q), the map being linear in its percepts; with grad, instead of
-    da/dc the pieces (U0, vp, vx), each (n, K), with da_q/dc = (1 - a_q^2) U0 (vp + vx x_q)."""
+    da/dc the pieces (U0, vp, vx), each (n, K), with da_q/dc = (1 - a_q^2) U0 (vp + vx x_q).
+    blind_write (n,) bool: for those, the write sees the energy field as 0 (its own and its neighbours'); the move
+    and the pull still see it (COMPOSICION §14.6)."""
     fh = field[w_of, nd]
     fn = (field[w_of[:, None], nbr[nd]] * cw[nd]).sum(1)
     p = torch.stack([torch.ones_like(fh), E_ / threshold, age_ / 50., (nd // H).float() / L,
@@ -195,6 +276,12 @@ def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H,
         p = torch.cat([p, torch.zeros_like(fh)[:, None]], 1)  # x = 0
     vp = torch.einsum("nkp,np->nk", V[sp], p)  # (n, K)
     o = torch.einsum("nop,np->no", W0[sp], p) + torch.einsum("nko,nk->no", U[sp], cd * vp)
+    if blind_write is not None and bool(blind_write.any()):  # the write's own percepts, without the field
+        pw_ = p.clone()
+        pw_[blind_write, 4:6] = 0.
+        vp = torch.einsum("nkp,np->nk", V[sp], pw_)
+        ow = torch.einsum("nop,np->no", W0[sp][:, :1], pw_) + torch.einsum("nko,nk->no", U[sp][:, :, :1], cd * vp)
+        o = torch.cat([ow, o[:, 1:]], 1)
     a = torch.tanh(o[:, 0])
     res = (torch.sigmoid(o[:, 1] - 2.), o[:, 2])
     if xq is None:
@@ -432,7 +519,7 @@ def main():
     ap.add_argument("--verdict", default="surrogate", choices=("surrogate", "exact"))
     ap.add_argument("--resume", default="", help="a saved state.pt to start from (each arm from its source arm)")
     ap.add_argument("--max-new", type=int, default=8)
-    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "s1", "s2"),
+    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "s1", "s2", "s3", "s4", "s5"),
                     help="ps: ARMS, x: ARMS_X, d: ARMS_D, r3: ARMS_R3 (default: x with --verdict exact, else ps)")
     ap.add_argument("--same-arm", action="store_true",
                     help="with --resume, each arm starts from the arm of its own name (a continuation)")
@@ -516,7 +603,7 @@ def main():
     layer_of = torch.arange(NODES, device=dev) // H
     # arms and worlds
     pool = {"ps": ARMS, "x": ARMS_X, "d": ARMS_D, "r3": ARMS_R3, "l1": ARMS_L1, "l1f": ARMS_L1F, "f1": ARMS_F1, "f2": ARMS_F2,
-            "p1": ARMS_P1, "p2": ARMS_P2, "s1": ARMS_S1, "s2": ARMS_S2}[
+            "p1": ARMS_P1, "p2": ARMS_P2, "s1": ARMS_S1, "s2": ARMS_S2, "s3": ARMS_S3, "s4": ARMS_S4, "s5": ARMS_S5}[
         a.arm_set or ("x" if a.verdict == "exact" else "ps")]
     assert a.verdict == "exact" or not any(x[1] == "divergence" for x in pool), "divergence needs --verdict exact"
     sel = [int(x) for x in a.arms.split(",")] if a.arms else list(range(len(pool)))
@@ -586,6 +673,9 @@ def main():
     U = torch.randn(S_MAX, K, P_OUT, device=dev, generator=g0) / math.sqrt(K)
     V = torch.randn(S_MAX, K, p_in, device=dev, generator=g0) / math.sqrt(p_in)
     perc_w = torch.tensor([perceives(arms[int(k)]) for k in arm_of], device=dev).float()  # (Wn,)
+    bfw_w = torch.tensor([blind_field_write(arms[int(k)]) for k in arm_of], device=dev)  # (Wn,) §14.6
+    foff_w = torch.tensor([field_off(arms[int(k)]) for k in arm_of], device=dev)  # (Wn,) §15.10
+    xch_w = torch.tensor([EXCHANGES.index(exchange_of(arms[int(k)])) for k in arm_of], device=dev)  # (Wn,) §15
     Xl = Xr = None
     if any(sees):  # the own neuron's down_proj input at the prompt's last token, z-scored on the development set
         emb = torch.load(a.percept, weights_only=False)
@@ -610,6 +700,8 @@ def main():
     kids = torch.zeros(T, device=dev)
     earned = torch.zeros(T, device=dev)  # what its credit paid it over its life (signed; §15.5)
     lived = torch.zeros(T, device=dev)  # ticks lived in this run
+    merit = torch.zeros(T, device=dev)  # COMPOSICION §15.1: the moving average of its positive pay; born at 0
+    got_acc = torch.zeros(T, device=dev)  # §15.5: what the exchange brought it since the last log
     wid = torch.arange(T, device=dev) // N
     # learning in life (APRENDIZAJE §4-§6): the code it was born with, the episode's gradient, whether it lived the
     # whole episode, its last update
@@ -684,6 +776,7 @@ def main():
         gr.manual_seed(a.seed + 2 + 1000003 * int(st.get("tick", 0)))
     tally_prev, tick_prev = tally.clone(), 0
     income = torch.zeros(Wn, 3, device=dev)  # §14.2, 5: per world since the last log: basal, pay (positive), got
+    given = torch.zeros(Wn, 2, device=dev)  # §15.5: per world since the last log: given, returned to the giver
     prev_occ = {}  # per world, the occupied neurons at the last log (the persistence)
     g_agg = torch.Generator().manual_seed(a.seed + 5)
     per_node = a.node_cap if a.write_scale == "sqrtn-cap" else 1
@@ -782,8 +875,21 @@ def main():
             sub = (m_ & (lived[idx] > 0)).nonzero().squeeze(1)
             sub = sub[torch.randperm(len(sub), device=dev, generator=gr)[:5000]]
             ag["rho_density_pay"] = spearman(dens[sub].tolist(), rate[sub].tolist())
+            # §15.5: to whom the exchange goes, what went back, its concentration, the meritless near contributors
+            iw = idx[m_]
+            ga, mw = got_acc[iw], merit[iw]
+            ag["to_above_median"] = float(ga[mw > mw.median()].sum() / ga.sum().clamp_min(1e-12))
+            ag["returned_share"] = float(given[w, 1] / given[w, 0].clamp_min(1e-12))
+            ag["gini_got"] = gini(ga)
+            mn_ = torch.zeros(NODES, device=dev).index_add_(0, node[iw], (mw > 0).float())
+            near = (mn_[node[iw]] - (mw > 0).float() > 0) | ((mn_[nbr[node[iw]]] > 0) & (cw[node[iw]] > 0)).any(1)  # others
+            z_ = (mw == 0).float()
+            ag["meritless_near"] = float(z_[near].mean()) if bool(near.any()) else float("nan")
+            ag["meritless_far"] = float(z_[~near].mean()) if bool((~near).any()) else float("nan")
             per_w.append(ag)
         income.zero_()
+        given.zero_()
+        got_acc.zero_()
         for i, arm in enumerate(arms):
             ags = [per_w[w] for w in (arm_of == i).nonzero().squeeze(1).tolist() if per_w[w] is not None]
             if not ags:
@@ -797,7 +903,7 @@ def main():
         """Per living individual: its write a, its chance to move, its pull towards the neighbours' field (and with
         grad, da/dc)."""
         return decide_parasites(node[idx], wid[idx], E[idx], age[idx], spc[idx], code[idx], field, nbr, cw, W0, U, V,
-                                L, H, a.threshold, grad)
+                                L, H, a.threshold, grad, blind_write=bfw_w[wid[idx]])
 
     def percept(idx, X, qs):
         """(n, Q) each individual's percept of its own neuron on the questions qs ((Wn, Q) per world, or (Q,) for
@@ -811,7 +917,7 @@ def main():
     def decide_q(idx, X, qs, grad=False):
         """decide with the question's percept: (n, Q) writes, the move, the pull (and with grad, (U0, vp, vx))."""
         return decide_parasites(node[idx], wid[idx], E[idx], age[idx], spc[idx], code[idx], field, nbr, cw, W0, U, V,
-                                L, H, a.threshold, grad, xq=percept(idx, X, qs))
+                                L, H, a.threshold, grad, xq=percept(idx, X, qs), blind_write=bfw_w[wid[idx]])
 
     def writes_q(aq, nd_, wi_, with_raw=False):
         """Per question the worlds' writes: (Wn, Q, NODES) and per individual its scale (n, Q) (and the raw norms
@@ -1092,16 +1198,30 @@ def main():
                 if first:
                     x_[2] += nm
                     x_[3] += 1
-        # transmission: tau of what was earned flows one step to the neighbours' occupants
+        # transmission: tau of what was earned flows one step to the neighbours' occupants (§14), or to whoever
+        # contributes (COMPOSICION §15: by merit, the moving average of the positive pay, updated before it)
+        merit[idx] = MERIT_LAMBDA * merit[idx] + (1 - MERIT_LAMBDA) * pay.clamp_min(0)
         tau = torch.tensor([arm[2] for arm in arms], device=dev)[arm_i]
         give = tau * pay.clamp_min(0)
         pay = pay - give
-        dep = torch.zeros(Wn * NODES, device=dev).index_add_(0, wi * NODES + nd, give).view(Wn, NODES)
+        xi = xch_w[wi]
+        g_nb = torch.where(xi == 0, give, torch.zeros_like(give))
+        dep = torch.zeros(Wn * NODES, device=dev).index_add_(0, wi * NODES + nd, g_nb).view(Wn, NODES)
         flow = torch.zeros(Wn, NODES, device=dev)
         flow.index_add_(1, nbr.reshape(-1), (dep[:, :, None] * cw[None]).reshape(Wn, -1))
         occ = torch.zeros(Wn * NODES, device=dev).index_add_(0, wi * NODES + nd, torch.ones(n, device=dev))
         got = flow.view(-1)[wi * NODES + nd] / occ[wi * NODES + nd].clamp_min(1)
-        field = 0.5 * field + flow  # the field the parasites perceive: what flowed recently
+        back = torch.zeros_like(give)
+        for k_, local_ in ((1, True), (2, False)):
+            if bool((xi == k_).any()):
+                g_k = torch.where(xi == k_, give, torch.zeros_like(give))
+                got_k, back_k, arr_k = merit_exchange(g_k, wi, nd, merit[idx], nbr, cw, Wn, NODES, local_)
+                got, back, flow = got + got_k, back + back_k, flow + arr_k
+        given.index_add_(0, wi, torch.stack([give, back], 1))
+        got_acc[idx] += got
+        pay = pay + back  # what found no one with merit goes back to its giver (§15.2, 3)
+        flow = torch.where(foff_w[:, None], torch.zeros_like(flow), flow)  # §15.10: no field laid
+        field = 0.5 * field + flow  # the field the parasites perceive: what flowed (or arrived by merit) recently
         # energy
         n_w = torch.zeros(Wn, device=dev).index_add_(0, wi, torch.ones(n, device=dev))
         E[idx] += a.basal / n_w[wi] + pay + got - a.metabolism
@@ -1201,6 +1321,7 @@ def main():
                 kids[ready] += 1
                 alive[slots], node[slots], spc[slots], code[slots] = True, nd_new, sp_new, cc
                 E[slots], age[slots], kids[slots], earned[slots], lived[slots] = E[ready], 0., 0., 0., 0.
+                merit[slots], got_acc[slots] = 0., 0.
                 code0[slots], gacc[slots], prev_dc[slots], ep_full[slots] = cc, 0., 0., False
                 births.index_add_(0, arm_of[rw], torch.ones(len(ready), device=dev))
         # the episode's end (APRENDIZAJE §4): whoever lived all of it moves its code along its gradient
@@ -1251,6 +1372,10 @@ def main():
                         f"(random {ag['largest_null']:.3f}); assortment {ag['assort']:.3f} (expected "
                         f"{ag['assort_expected']:.3f}); persistence {ag.get('persistence', float('nan')):.2f}; "
                         f"transmitted {ag['transmitted_share']:.3f}; rho(density, pay) {ag['rho_density_pay']:+.3f}")
+                    if "returned_share" in ag:
+                        log(f"     exchange, {name}: to merit above the median {ag['to_above_median']:.3f}; returned "
+                            f"{ag['returned_share']:.3f}; gini of what it got {ag['gini_got']:.3f}; meritless near "
+                            f"contributors {ag['meritless_near']:.3f} (elsewhere {ag['meritless_far']:.3f})")
             if any(forms):
                 fwin = fstats - fstats_prev
                 for i, arm in enumerate(arms):
