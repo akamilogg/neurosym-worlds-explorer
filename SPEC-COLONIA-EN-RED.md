@@ -860,3 +860,18 @@ pero que cada individuo elija entre todos sus vecinos físicos con su política 
    idénticas: como ahora; con las referencias calculando directamente sus acciones (la red se evalúa y luego la regla
    la pisa); y sin la contabilidad detallada. Como dato: 108 mundos × 20 000 ticks en 265 s, unos 8 150
    ticks-mundo/s de extremo a extremo, con captura y registro.
+
+### 16.12 Pendiente de rescate: cobertura del anillo y RN2 (03/12/2026)
+
+El anillo difusivo bajo la ley de disipación de §16.10–§16.11 sigue siendo el único resultado limpio y repetido de
+beneficio funcional de una estructura colectiva (`+20 a +37` residentes en 9/9 condiciones, intacto sin la máscara del
+operador). Quedó aparcado justo antes de RN2 al pasar a acoplar la colonia a Qwen (`SPEC-COLONIA-HUESPED`).
+
+**Pendiente:**
+1. **Cobertura del anillo:** comprobar si ampliar los nodos periféricos que cubre el anillo (a igual número de
+   fundadores) convierte el beneficio temporal de §16.10 en viabilidad a largo plazo.
+2. **RN2 sin andamio:** quitar la colocación inicial y la regla de quedarse quieto, dejando que los genomas muevan y
+   cedan energía bajo la ley de disipación desde fundadores dispersos.
+3. **Separar físicas:** no equiparar esta ley de transporte difusivo por gradiente de energía con el impuesto plano `τ`
+   en sustituto aditivo evaluado después en `SPEC-PARASITOS-COMPOSICION §14–§15`. Si se vuelve a llevar a Qwen,
+   hacerlo con sinergia real ([SPEC-PARASITOS-CANAL-SINERGIA](SPEC-PARASITOS-CANAL-SINERGIA.md)).

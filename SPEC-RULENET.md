@@ -189,3 +189,12 @@ Si en H1 y H2 la red no mejora a la media convexa, la SPEC no se justifica y no 
 2. En la cuadrícula, ¿un término de código directo en la salida, como la magnitud en código de orbit? Hoy toda la
    información llega a V a través de una regla de Jev; permitirlo haría a Jev opcional también allí.
 3. ¿Los límites de §4 (12 nodos, profundidad 4) son razonables, o mejor más estrictos al principio?
+
+## 13. Pendiente si se retoma la línea neurosimbólica (03/12/2026)
+
+1. **R4 (`fit` con regularización):** nunca se implementó al pasar de RuleNet a `output` en código libre, dejando sin
+   probar H4 (estructura simbólica propuesta por System 2 + ajuste numérico automático sobre datos propios).
+2. **Participación real de Jev:** en `SPEC-OBJETIVO §1–§1.3`, dar `output` libre permitió a System 2 resolver `orbit@1`
+   y `cells@1` sin leer `m.rules` (0 llamadas útiles a Jev). Si se retoma esta línea, conviene exigir un cuello de
+   botella conceptual verificable (o ablación obligatoria de §8) donde Jev aporte conceptos que el código no calcule
+   directamente.

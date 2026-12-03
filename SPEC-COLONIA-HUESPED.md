@@ -3312,3 +3312,18 @@ Qwen solo, sin gradientes, sin token competidor y sin margen forzado, evoluciona
 fuera de él. Y lo hace cuando, y sólo cuando, su energía depende de esa ayuda. **Primera demostración, en vivo y
 repetida en tres semillas, de reciprocidad entre un LLM congelado y sus simbiontes.** Sigue siendo la misma familia de
 tareas sintéticas, y el mismo tipo de genoma (una dirección fija).
+
+### 31.18 Pendiente de rescate: memoria de 1–2 bits, lectura temporal y síntesis A + B (03/12/2026)
+
+Al revisar los hitos de §29–§30 quedaron tres piezas de alto valor aparcadas sin falsar:
+1. **La tarea de memoria de 1–2 bits (§28.3, §29.4.4, §30.19):** nunca llegó a implementarse. Mientras la lectura se
+   mida sólo en `tablas` (donde un vector fijo ya captura `+39` de `+54`), su valor queda subestimado. Formalizada
+   ahora en [SPEC-BANCO-MEMORIA-SIMBIONTE](SPEC-BANCO-MEMORIA-SIMBIONTE.md).
+2. **Lectura con memoria temporal (`ema` de B2b §30.18):** el diagnóstico por gradiente sí demostró que leer con
+   acumulación temporal alcanza `+49` de `+54` (frente a `+35` estático); quien falló fue ES en ~1 100 dimensiones y
+   la búsqueda en dos etapas congelando primero `c` (§30.19). Pendiente de probar con parametrización multiplicativa
+   compacta (`pca-gate` + `ema`) y adaptación conjunta (M2 en `SPEC-BANCO-MEMORIA-SIMBIONTE.md`).
+3. **Síntesis A + B (§30, puentes de bajo rango entre capas):** abandonada tras `P0–P2a`, que estaban afectados por
+   cuatro defectos de implementación (§29.2–§29.3: `τ = 200` apagando la mitad ascendente del anillo, 27 neuronas,
+   ganancia sin signo `(0, 2)`, sesgo de empates `argsort().argsort()` y `way` sin máscara `valid`). Rescatada junto al
+   canal compartido en [SPEC-PARASITOS-CANAL-SINERGIA](SPEC-PARASITOS-CANAL-SINERGIA.md).

@@ -1354,3 +1354,20 @@ ajustada).
 - El reloj baja algo con la temperatura.
 - La CPU del proceso no pudo medirse: el `python.exe` del entorno virtual es un lanzador, y el intérprete real es un
   proceso que el muestreador no encontró.
+
+### 17.16 Pendiente de rescate: canal compartido y crédito hacia atrás con señal direccional (03/12/2026)
+
+La auditoría del historial muestra que la conclusión nula de §17.9–§17.10 (`−0,010 ± 0,031` frente a silenciado) no
+refutó la arquitectura de `shared_slots` + `channel_credit`, sino su primer evaluador:
+1. el reparto del pago usaba elegibilidad sin signo (`|a_eff|`), que `SPEC-PARASITOS-RECIPROCIDAD` demostró después
+   incapaz de seleccionar incluso sin canal (convirtiendo el crédito devuelto a los emisores en ruido);
+2. el pago contra gemelo aleatorio introdujo un 55 % de cambios de pago sin cambio real de veredicto (§17.6);
+3. la regla de 3 factores sobre ~4 000 individuos recibía una única señal binaria por tarea;
+4. el pago graduado propuesto en §17.10 nunca se llegó a ejecutar sobre el motor determinista completado en §17.15
+   (0,093 s por mundo-tarea con 16 mundos).
+
+**Pendiente:**
+- **Prioridad 1 (sustituto rápido con crédito direccional):** rescatar `shared_slots` + `channel_credit` con signo
+  sobre `G_free` en `parasite_ps1.py`, especificado en [SPEC-PARASITOS-CANAL-SINERGIA](SPEC-PARASITOS-CANAL-SINERGIA.md).
+- **Prioridad 2 (verificación en vivo):** si `CS0`–`CS2` pasan, ejecutar finalmente la vida con pago graduado sobre
+  el motor determinista de §17.15 (CS3).

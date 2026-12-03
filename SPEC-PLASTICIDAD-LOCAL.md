@@ -1281,3 +1281,19 @@ servicio de usuarios es una operación del sistema que lo sirve, con su validaci
 solo ni fusiona adaptaciones de usuarios en el checkpoint base. El servicio multiusuario completo y la consolidación
 en pesos base son integraciones posteriores. Aprendizaje individual, conservación explícita de códigos dentro del
 piloto, evaluación distribuida y el motor que las hace posibles sí quedan dentro de esta arquitectura.
+
+## 17. Pendiente de rescate: reevaluación con aptitud suave y sustituto (03/12/2026)
+
+Esta línea no fue refutada experimentalmente: se detuvo tras una única generación de integración (16 candidatos, 2
+episodios con aptitud discreta empatada → gradiente ES nulo) y un piloto de relojes de 12 casos (`7/12` propio frente
+a `7/12` intercambiado, `SPEC-ECOSISTEMA-PARASITOS §17.1`). Es el mismo bloqueo por empates de aptitud binaria que se
+resolvió después en [SPEC-COLONIA-HUESPED](SPEC-COLONIA-HUESPED.md) (§29.4.3) con `midranks` y margen suave
+`φ(m) = σ(m/τ) − σ(m₀/τ)`.
+
+**Pendiente para evaluarla o cerrarla con rigor** (integrado como fase M4 en
+[SPEC-BANCO-MEMORIA-SIMBIONTE](SPEC-BANCO-MEMORIA-SIMBIONTE.md)):
+1. Sustituir la aptitud binaria 0/1 por margen suave `φ(m)` + `midranks` en el optimizador ES de `symbiont_runtime`.
+2. Calibrar `eta_max` y los sesgos iniciales de compuerta en un recorte pequeño de sitios (1–2 capas) antes de escalar
+   a 114 688 sitios.
+3. Correr una campaña evolutiva real (≥ 30 generaciones) sobre `mem1` con el control donante de `code-carry@1` para
+   decidir con datos reales si la plasticidad local aporta frente a los parásitos con canal/compuerta.

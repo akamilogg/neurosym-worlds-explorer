@@ -327,3 +327,21 @@ Darwin (a), el aprendizaje que ve la forma convierte en ganancia real lo que hoy
    Recomendado: sólo el aprendizaje, para aislar el efecto.
 2. ¿Una muestra exacta por episodio con las 12 preguntas del tick, o sólo preguntas fuera?
 3. ¿Sólo (a), dejando (b) para después?
+
+## 14. Pendiente de rescate: repetir aprendizaje en vida con el signo corregido (03/12/2026)
+
+Tal como se documentó en §4 y en `SPEC-PARASITOS-COMPOSICION §11`, **todos los runs originales de esta SPEC (`L0`,
+`L1` en §12–§12.1 y `L1f`) se ejecutaron con el signo invertido en los daños (`v / S` en lugar de `|v| / S`)**,
+enseñando al código a empujar aún más los daños. Y la única comparación posterior con el signo corregido (`S1` en
+`SPEC-PARASITOS-COMPOSICION §13.10`) se hizo en un entorno estacionario donde la escritura colapsó a un vector casi
+estático (`varies with q = 0,006`), pegado al mismo techo que Darwin alcanza en 4 000 ticks.
+
+**Pendiente (con el signo ya corregido y sobre el sustituto rápido `G_free`):**
+1. **Repetir `L1 (b)` (bloques no estacionarios):** Darwin vs Baldwin vs Lamarck en 3 semillas. Aun con el bug de signo
+   Lamarck superó a Baldwin en bloques (`+6,3`, p = 0,03); hay que medir su ventaja limpia sin el sesgo destructivo en
+   los daños.
+2. **Repetir `L1f` (muestras exactas de divergencia por episodio):** comprobar si, con el signo correcto, las muestras
+   exactas reducen el daño de formato `fuera` y convierten la ventaja de margen en ganancia en generación libre.
+3. **Comparar Lamarck vs Darwin en espacios condicionales no saturados:** en `pca-gate` (`ARMS_P3`/`P4`) y en `mem1`
+   ([SPEC-BANCO-MEMORIA-SIMBIONTE](SPEC-BANCO-MEMORIA-SIMBIONTE.md), fase M3), donde la mayor dimensionalidad efectiva
+   evita el efecto techo estático de S1.

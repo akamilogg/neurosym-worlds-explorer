@@ -1005,3 +1005,16 @@ Aceptación:
    puntuaciones Wanda que salen de ellas coinciden con las calculadas a mano.
 10. Con la misma partida, el mismo corte y las mismas semillas, las trayectorias de `rl-probes@1` se reproducen token a
     token; un grupo con recompensas distintas cambia los logits de la máscara, y uno sin variación no cambia nada.
+
+## 16. Pendiente de ejecución real y cruce con la línea de parásitos (03/12/2026)
+
+WE1–WE7a (incluyendo `input_norms`, `wandaScores`, `deletion_sft.py` y la composición determinista bit a bit `mask@1`)
+quedaron implementados y verificados con pruebas unitarias e imitación en Python puro, pero **sin ninguna ejecución
+real en GPU** al pivotar hacia simbiontes/parásitos el 26/11.
+
+**Pendiente:**
+1. Ejecutar el primer run real en GPU de WE7 (`deletion@1` / máscara Wanda) sobre Qwen2.5-0.5B-Instruct (tras validar
+   el aislamiento del backend).
+2. Comparar directamente, sobre el mismo banco (`tablas` + `fuera` o `mem1`), el borrado selectivo de pesos (`mask@1`)
+   frente a la perturbación aditiva de parásitos (`SPEC-PARASITOS-COMPOSICION`), para ver si ambos atacan obstáculos
+   distintos o complementarios del modelo congelado.

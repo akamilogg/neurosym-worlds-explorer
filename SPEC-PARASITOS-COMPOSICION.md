@@ -986,3 +986,26 @@ sólo aparece si varios escriben juntos. En el sustituto lineal las contribucion
 única no linealidad es el umbral del veredicto, que el crédito ya reparte. Mientras la ayuda sea aditiva, el
 intercambio de energía no tiene nada que añadir. Si se quiere que las colonias aporten, el siguiente paso es un
 pago o un sustituto que reconozca la ayuda conjunta, y eso es una spec nueva.
+
+### 15.11 Pendiente de ejecución y rescate tras S5 (03/12/2026)
+
+A raíz de la auditoría de esta SPEC y del historial del repositorio quedan pendientes de ejecución/validación los
+siguientes frentes (los tres primeros ya implementados en `70cdbf3`):
+
+1. **Control de presupuesto de norma en la apilada (`--arm-set s1b` + `parasite_stack_diag.py`):** confirmar con
+   4 000 ticks y juez exacto cuánto de la ventaja de `B` sobre la sola viene de la relinealización sobre `Qwen + A` y
+   cuánto del presupuesto `‖D_A + D_B‖ ≈ √2`.
+2. **Composición condicional por enrutamiento desacoplado (`--arm-set p3` y `p4`, modo `pca-gate`):** rescata PCA-8
+   del residual (que separa `T` vs `C` con precisión `1,00` desde la capa 1, descartado en §8 por mezclar enrutamiento
+   inter-tarea con memoria intra-tarea) con compuerta multiplicativa `a_q = tanh(α) · σ(γ₀ + W_g · z_{l,q})` para evitar
+   la saturación `|α| > 2` de §10. Incluye comparar Darwin frente a Lamarck en este espacio más rico.
+3. **Intercambio corregido sin fuga ni mérito sin signo (`--arm-set s6`):** validar `neighbours-occ` (corrige la fuga
+   del ~80 % a neuronas vacías) y `merit-net-local` / `merit-net-global` (mérito con signo, autoinclusión local y
+   herencia al nacer) tanto en `mixed` como en `blocks`, para cerrar limpiamente si el reparto corregido sigue limitado
+   por la aditividad del sustituto.
+4. **Sinergia real y colonias con división de trabajo (spec nueva):**
+   [SPEC-PARASITOS-CANAL-SINERGIA](SPEC-PARASITOS-CANAL-SINERGIA.md) rescata `shared_slots` + `channel_credit` con
+   señal direccional y puentes de bajo rango para dar al intercambio de energía un motivo computacional no aditivo.
+5. **Banco sin techo estático y reevaluación de aprendizaje en vida (spec nueva):**
+   [SPEC-BANCO-MEMORIA-SIMBIONTE](SPEC-BANCO-MEMORIA-SIMBIONTE.md) (memoria de 1–2 bits + `L1 (b)` y `L1f` con signo
+   corregido).
