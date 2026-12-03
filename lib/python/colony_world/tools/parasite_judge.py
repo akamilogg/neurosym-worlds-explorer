@@ -7,8 +7,17 @@ the best wrong token) and the free-generation verdict with the key-value cache, 
 arm, the mean over its worlds of rescued / damaged on the tables, by where the table asked stands (first / second), and
 outside, forced and free, with the sign test on the arm's pooled counts; and the surrogate's prediction for the same
 writes.
+The statistics are over worlds (§15.1, 5): per arm and part, each world's net (rescued - damaged) with the mean +- se
+over its worlds, how many are positive, a t test and a sign test over worlds; per competent family outside; and paired
+per question against the controls (the arm's mean over its worlds minus the control's, a sign test over questions).
+The pooled sign test of the earlier version treated correlated worlds as independent and is no longer reported.
 One prefill per question by default (exact_one_shared, checked against the two-prefill path by
 parasite_psx_check.py); --two-prefills for the reference path.
+A run whose parasites perceive the question (COMPOSICION §8) saves each individual's write on its neuron per reserved
+question (writes.pt "qwrites"); then each question gets its own writes, and the surrogate too.
+A stacked run (COMPOSICION §13: writes.pt "host_of", world w on Qwen + A_j, A frozen from its run) adds a row per A_j
+alone; each stacked world is written A_j + B, and is reported against Qwen alone and, as "<arm> (vs host')", against
+A_j alone; "A alone" against Qwen alone.
 Usage: parasite_judge.py <out_dir> [--run runs/parasite-ps1] [--max-new 8] [--two-prefills]
 """
 import argparse
@@ -117,6 +126,28 @@ def exact_one_shared(model, tok, plain, writer, Pf, eos, t, D, F, max_new, token
     return forced, torch.tensor(free)
 
 
+def world_stats(net):
+    """net (Q, n): each question's net verdict (-1, 0, +1) for each of an arm's n worlds. Per world its sum, and over
+    worlds the mean, standard error, positives / negatives, a two-sided t test and a sign test (§15.1, 5)."""
+    import math
+    from scipy import stats
+    x = net.float().sum(0)
+    n = len(x)
+    mean = float(x.mean())
+    se = float(x.std() / math.sqrt(n)) if n > 1 else float("nan")
+    pos, neg = int((x > 0).sum()), int((x < 0).sum())
+    p_t = float(stats.ttest_1samp(x.numpy(), 0.).pvalue) if n > 1 and float(x.std()) > 0 else float("nan")
+    return dict(per_world=[int(v) for v in x.tolist()], mean=mean, se=se, positive=pos, negative=neg, p_t=p_t,
+                p_sign_worlds=sign_test(pos, neg)[1])
+
+
+def paired_questions(net_a, net_b):
+    """Per question, the mean over arm a's worlds minus arm b's: better / worse questions and a sign test over them."""
+    d = net_a.float().mean(1) - net_b.float().mean(1)
+    up, down = int((d > 0).sum()), int((d < 0).sum())
+    return dict(diff=float(d.sum()), better=up, worse=down, p=sign_test(up, down)[1])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -124,6 +155,7 @@ def main():
     ap.add_argument("--b1", default=os.path.join(root, "runs", "colony-host-b1"))
     ap.add_argument("--cache", default=os.path.join(root, "runs", "parasite-ps-G.pt"))
     ap.add_argument("--max-new", type=int, default=8)
+    ap.add_argument("--percept", default=os.path.join(root, "runs", "parasite-embed-diag", "embeddings.pt"))
     ap.add_argument("--two-prefills", action="store_true", help="the reference path (exact_one) instead of one prefill")
     a = ap.parse_args()
     out = Path(a.out)
@@ -157,54 +189,130 @@ def main():
     eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
     w = W["writes"].float().to(dev)  # (Wn, L, H)
     Wn = w.shape[0]
-    D = torch.cat([torch.zeros(1, len(layers), H, device=dev), w])
-    F = torch.full((Wn + 1,), float(W["f"]), device=dev)
+    host_of = W.get("host_of") or [None] * Wn
+    hosts_j = sorted({j for j in host_of if j is not None})
+    off = 1 + len(hosts_j)  # row 0 Qwen alone, rows 1..off-1 A_j alone, then the worlds
+    R = off + Wn
+    DA = None
+    if hosts_j:  # A frozen: its write per reserved question, world by world (as parasite_free_margin.py)
+        from colony_world.tools.parasite_free_margin import population_writes, z_percept
+        from colony_world.tools.parasite_ps1 import graph
+        meta = W["host_meta"][hosts_j[0]]
+        st_a = torch.load(Path(meta["base_run"]) / "state.pt", weights_only=False)
+        ra_a = json.load(open(Path(meta["base_run"]) / "ps1.json"))["args"]
+        emb = torch.load(a.percept, weights_only=False)
+        _, mu, sd = z_percept(emb, "life", len(P["life tables"]) + len(P["life outside"]))
+        Xr, _, _ = z_percept(emb, "reserved", len(reserved), mu, sd)
+        nbr, cw = graph(lo, len(layers), H, dev)
+        DA = torch.stack([population_writes(st_a, meta["base_arm"], j, Xr, ra_a, nbr, cw, len(layers), H, dev).half()
+                          for j in hosts_j])  # (nJ, Q, L, H)
+        assert float(ra_a["f"]) == float(W["f"])
+        del st_a, emb
+    jpos = torch.tensor([hosts_j.index(j) if j is not None else -1 for j in host_of], device=dev)
+    stacked = (jpos >= 0).nonzero().squeeze(1)
+    D = torch.zeros(R, len(layers), H, device=dev)
+    D[off:] = w
+    F = torch.full((R,), float(W["f"]), device=dev)
     F[0] = 0.
     writer = Writer(model, layers, beta)
-    forced = torch.zeros(len(reserved), Wn + 1)
-    free = torch.zeros(len(reserved), Wn + 1, dtype=torch.bool)
+    forced = torch.zeros(len(reserved), R)
+    free = torch.zeros(len(reserved), R, dtype=torch.bool)
     log(f"{Wn} worlds ({len(W['arms'])} arms) + the host alone, {len(reserved)} reserved questions; "
         f"{time.time() - t_start:.0f}s")
+    data = torch.load(a.cache, weights_only=False)
+    G = torch.cat([data["reserved tables"]["G"], data["reserved outside"]["G"]]).float()
+    qw = W.get("qwrites")
+    if qw is not None:  # per question, every world's write rebuilt from its individuals' writes on their neurons
+        q_node, q_wid, q_A = qw["node"].to(dev), qw["wid"].to(dev), qw["A"].to(dev)
+        assert q_A.shape[1] == len(reserved)
+        LH = len(layers) * H
+        sur_q = torch.zeros(len(reserved), Wn)
     with torch.no_grad():
         for qi, t in enumerate(reserved):
+            if qw is not None:
+                wq = torch.zeros(Wn * LH, device=dev).index_add_(0, q_wid * LH + q_node, q_A[:, qi].float())
+                D[off:] = wq.view(Wn, len(layers), H)
+                sur_q[qi] = float(W["f"]) * (wq.view(Wn, LH) @ G[qi].reshape(-1).to(dev)).cpu()
+            if DA is not None:
+                D[1:off] = DA[:, qi].float()
+                if qw is None:
+                    D[off:] = w
+                D[off + stacked] += DA[jpos[stacked], qi].float()
             fn = exact_one if a.two_prefills else exact_one_shared
             forced[qi], free[qi] = fn(model, tok, plain, writer, Pf, eos, t, D, F, a.max_new)
             if qi % 100 == 99:
                 log(f"  {qi + 1} questions; {time.time() - t_start:.0f}s")
     writer.close()
-    data = torch.load(a.cache, weights_only=False)
-    G = torch.cat([data["reserved tables"]["G"], data["reserved outside"]["G"]]).float()
     m0s = torch.cat([data["reserved tables"]["m0"], data["reserved outside"]["m0"]])
-    sur = m0s[:, None] + float(W["f"]) * torch.einsum("wlh,qlh->qw", w.cpu(), G)  # (Q, Wn)
-    m0, v0 = forced[:, 0], free[:, 0]
-    nf = ((forced[:, 1:] > 0) & (m0[:, None] <= 0)).float() - ((forced[:, 1:] <= 0) & (m0[:, None] > 0)).float()
-    nv = (free[:, 1:] & ~v0[:, None]).float() - (~free[:, 1:] & v0[:, None]).float()
+    sur = m0s[:, None] + (sur_q if qw is not None else float(W["f"]) * torch.einsum("wlh,qlh->qw", w.cpu(), G))
+    def nets(cols, refs):
+        """Each column's forced and free net per question against its reference column."""
+        fc, vc, m0, v0 = forced[:, cols], free[:, cols], forced[:, refs], free[:, refs]
+        return (((fc > 0) & (m0 <= 0)).float() - ((fc <= 0) & (m0 > 0)).float(),
+                (vc & ~v0).float() - (~vc & v0).float())
+    nf, nv = nets(list(range(off, R)), [0] * Wn)
     ns = ((sur > 0) & (m0s[:, None] <= 0)).float() - ((sur <= 0) & (m0s[:, None] > 0)).float()
+    ao = W["arm_of"].clone()
+    arm_names = list(W["arms"])
+    if hosts_j:  # the stacked worlds against their host (A_j alone), and A alone against Qwen alone
+        st_cols = stacked.cpu().tolist()
+        hf, hv = nets([off + c for c in st_cols], [1 + int(jpos[c]) for c in st_cols])
+        af, av_ = nets(list(range(1, off)), [0] * len(hosts_j))
+        nf, nv = torch.cat([nf, hf, af], 1), torch.cat([nv, hv, av_], 1)
+        ns = torch.cat([ns, torch.zeros(len(reserved), len(st_cols) + len(hosts_j))], 1)
+        k0 = len(arm_names)
+        extra = []
+        for c in st_cols:
+            nm = W["arms"][int(W["arm_of"][c])] + " (vs host')"
+            if nm not in arm_names:
+                arm_names.append(nm)
+            extra.append(arm_names.index(nm))
+        arm_names.append("A alone")
+        extra += [len(arm_names) - 1] * len(hosts_j)
+        ao = torch.cat([ao, torch.tensor(extra, dtype=ao.dtype)])
+        assert k0 < len(arm_names)
     parts = {"tables, asked first": [i for i in range(nt) if first[i]],
              "tables, asked second": [i for i in range(nt) if not first[i]],
              "outside": list(range(nt, len(reserved)))}
-    ao = W["arm_of"]
+    fams = [t["family"] for t in reserved]
+    outside_fams = sorted({fams[i] for i in parts["outside"]})
     summary = {}
-    log("== the exact judge: per arm, the mean over its worlds of rescued / damaged (forced | free | surrogate), and "
-        "the sign test on the pooled free counts")
-    for k, arm in enumerate(W["arms"]):
-        cols = (ao == k).nonzero().squeeze(1)
+    log("== the exact judge, over worlds: per arm and part, the mean net (rescued - damaged) per world +- se, worlds "
+        "positive / negative, t test p (forced | free | surrogate); rescued / damaged means")
+    cols_of = {arm: (ao == k).nonzero().squeeze(1) for k, arm in enumerate(arm_names)}
+    for arm, cols in cols_of.items():
         summary[arm] = {}
-        line = []
         for part, q in parts.items():
             ent = {}
             for name, net in (("forced", nf), ("free", nv), ("surrogate", ns)):
                 x = net[q][:, cols]
-                ent[name] = [float((x > 0).sum(0).float().mean()), float((x < 0).sum(0).float().mean())]
-            pooled = nv[q][:, cols]
-            ent["p_free"] = sign_test(int((pooled > 0).sum()), int((pooled < 0).sum()))[1]
+                ent[name] = world_stats(x)
+                ent[name]["rescued_damaged"] = [float((x > 0).sum(0).float().mean()), float((x < 0).sum(0).float().mean())]
             summary[arm][part] = ent
-            line.append(f"{part}: {ent['forced'][0]:.1f}/{ent['forced'][1]:.1f} | {ent['free'][0]:.1f}/"
-                        f"{ent['free'][1]:.1f} | {ent['surrogate'][0]:.1f}/{ent['surrogate'][1]:.1f} "
-                        f"(p {ent['p_free']:.1e})")
-        log(f"  {arm}: " + "; ".join(line))
+            f_, v_ = ent["forced"], ent["free"]
+            log(f"  {arm}, {part}: forced {f_['mean']:+.1f}±{f_['se']:.1f} | free {v_['mean']:+.1f}±{v_['se']:.1f} "
+                f"({v_['positive']}+/{v_['negative']}- worlds, p_t {v_['p_t']:.2g}) | surrogate "
+                f"{ent['surrogate']['mean']:+.1f}; free rescued/damaged {v_['rescued_damaged'][0]:.1f}/"
+                f"{v_['rescued_damaged'][1]:.1f}; per world {v_['per_world']}")
+        fam_ent = {}
+        for fam in outside_fams:
+            q = [i for i in parts["outside"] if fams[i] == fam]
+            fam_ent[fam] = world_stats(nv[q][:, cols])
+        summary[arm]["outside per family (free)"] = fam_ent
+        log("     outside per family (free): " + ", ".join(f"{f} {e['mean']:+.1f}±{e['se']:.1f}" for f, e in fam_ent.items()))
+    controls = [c for c in cols_of if c.startswith("shuffled") or c == "no pay"]
+    for arm, cols in cols_of.items():
+        for c in controls:
+            if c == arm:
+                continue
+            ent = {}
+            for part, q in parts.items():
+                ent[part] = paired_questions(nv[q][:, cols], nv[q][:, cols_of[c]])
+            summary[arm][f"paired per question vs {c} (free)"] = ent
+            log(f"  {arm} vs {c}, per question (better/worse, p): " + "; ".join(
+                f"{part} {e['better']}/{e['worse']} (p {e['p']:.1e})" for part, e in ent.items()))
     json.dump(dict(args=vars(a), summary=summary), open(out / "parasite_judge.json", "w"), indent=1)
-    torch.save(dict(forced=forced, free=free), out / "verdicts.pt")
+    torch.save(dict(forced=forced, free=free, rows_before_worlds=off, hosts_j=hosts_j), out / "verdicts.pt")
     log(f"written {out / 'parasite_judge.json'}; {time.time() - t_start:.0f}s")
 
 

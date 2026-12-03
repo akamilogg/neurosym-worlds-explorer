@@ -1,0 +1,580 @@
+# SPEC · Poblaciones de parásitos que aprenden tareas y se componen
+
+Estado (03/12/2026): **validada en sus líneas; F1–F2 (fusión) en implementación**. Sigue a SPEC-PARASITOS-APRENDIZAJE.
+L1f (el aprendizaje que ve una muestra exacta) queda aparcado (APRENDIZAJE §13).
+
+## 1. El cambio de enfoque (usuario, 03/12/2026)
+
+El objetivo es **aprender mediante una población de simbiontes**. No dañar otras tareas no es un objetivo aparte: el
+daño en otra tarea es el rendimiento en una tarea que esa población no ha aprendido. Por tanto:
+- se entrenan **poblaciones por tarea**;
+- se **componen**;
+- se mide si cada una conserva lo aprendido en su tarea, formato incluido.
+
+Las poblaciones aprenden en vida con **Lamarck**: el código se actualiza al final de cada episodio y se hereda
+(APRENDIZAJE §4, η = 3, K = 10). La física es la de R1 + R1b, con `sqrtn`.
+
+## 2. Qué hay que aprender en cada tarea
+
+Qwen solo, sobre las 700 preguntas reservadas:
+
+| familia | acierta | margen bien, respuesta libre mal (formato) | falla |
+|---|---|---|---|
+| tablas p4 / p8 | 53 / 43 | 4 / 9 | 43 / 48 |
+| update2first / update2last | 79 / 85 | 4 / 2 | 17 / 13 |
+| add2 | 90 | 0 | 10 |
+| table1 / compare2 | 96 / 99 | 0 | 4 / 1 |
+
+- **Tarea T (las tablas):** ~45 % de fallos que rescatar.
+- **Tarea C (las familias competentes):** 10–17 % de fallos en tres de ellas, y conservar los aciertos.
+- **El formato como tarea aparte apenas existe con Qwen solo** (19 de 700). Se rompe cuando otra población escribe
+  fuerte. Por eso sólo la composición apilada (§4) puede enseñar a preservarlo.
+
+## 3. Composición por fusión (primero: todo en el sustituto salvo el juez)
+
+**F1 · Especializar.** Una vida en el sustituto, 4000 ticks, 8 mundos por brazo, con Lamarck en los tres brazos:
+
+| brazo | se le paga por | papel |
+|---|---|---|
+| tablas | sólo las tablas (pago `niche`) | la población A |
+| competentes | sólo las familias competentes (pago `outside`, nuevo) | la población B |
+| las dos | todas las preguntas (pago `full`) | referencia: una sola población que aprende ambas |
+
+Cada tick sirve, como siempre, 6 preguntas de tablas y 6 de familias competentes; cada brazo sólo cobra (y aprende) de
+las suyas. El juez exacto da el rendimiento por tarea en generación libre.
+
+**F2 · Fusionar.** El mundo j fusionado es la unión del mundo j de A y del mundo j de B. Los mundos de un mismo j
+comparten el inicio (R1b), así que la fusión empareja poblaciones que partieron del mismo punto.
+- **Sin cruce entre poblaciones.** Las especies de B se reetiquetan con identificadores nuevos (sus mapas se copian),
+  de modo que A y B no se cruzan.
+- **Presupuesto de norma por capa compartido.** Es la física del mundo: con `sqrtn`, la escritura de la capa es la
+  suma de todos sobre √(M_A + M_B), así que con poblaciones iguales cada una escribe ~1/√2 de lo que escribía sola.
+  La proyección actúa si la norma pasa de 1.
+- **Capacidad.** Una neurona admite como mucho 4. Si la unión pasa de 4, se eliminan al azar los sobrantes, y se
+  registra cuántos.
+- **Tamaño.** Los mundos fusionados admiten 8192 individuos (`--n-max 8192`). La renta basal se reparte entre todos,
+  así que la vida conjunta los irá reduciendo.
+
+**Medidas de F2:**
+1. **Al instante** (0 ticks): el juez sobre los mundos fusionados. ¿Conserva cada población su tarea, T para A y C
+   para B, y el formato?
+2. **Vida conjunta** de 2000 ticks en el sustituto, con Lamarck y pago completo, juzgada a 0, 500 y 2000 ticks. Brazos:
+   - **fusionado:** A ∪ B;
+   - **sólo A, pago completo:** ¿aprende A la tarea C por sí misma en el mismo tiempo?;
+   - **sólo B, pago completo:** ¿aprende B la tarea T por sí misma en el mismo tiempo?;
+   - **las dos:** la referencia de F1 continuada.
+
+**Qué cuenta como resultado.** La fusión compone si, al instante o tras la vida conjunta:
+- el mundo fusionado rinde en T como A sola y en C como B sola (en generación libre);
+- y supera a la referencia "las dos" o la iguala con menos coste.
+
+Si al fusionar se pierde lo de A (por la escala 1/√2) o lo de B (por la escritura fuerte de A), la vida conjunta dice si
+la selección y el aprendizaje lo recuperan, y cuánto tarda frente a aprender desde cero.
+
+## 4. Composición apilada (después)
+
+A, entrenada en F1, se congela como parte del huésped: Qwen + A. B se entrena encima, pagada por las familias
+competentes con el **veredicto exacto en generación libre**, porque el daño de forma que causa A sólo existe ahí.
+Coste: una vida exacta de B (unos 15–20 minutos por semilla). Se especifica en detalle tras F2.
+
+## 5. Decisiones tomadas con valores por defecto (a revisar con F2)
+
+- **Presupuesto compartido**, no un presupuesto por población.
+- **Sin cruce entre poblaciones al principio.** El cruce, o la reproducción entre A y B, se prueba después como
+  variante.
+- **Una semilla primero (la 0)**, y las semillas 1 y 2 si el resultado lo merece.
+
+## 6. F1–F2, semilla 0 (03/12/2026)
+
+`runs/parasite-f-s0`: F1 con 4000 ticks, la fusión (`fuse.json`) y F2 juzgada a 0, 500 y 2000 ticks. Juez exacto en
+generación libre, neto por mundo:
+- **T** = tablas, preguntadas primero + segundo.
+- **C** = las familias competentes (500 preguntas). Entre paréntesis, update2first / update2last.
+
+| mundo | T | C | C forzado |
+|---|---|---|---|
+| F1 · A, tablas | +35,5 | −60,6 (−39,5 / −8,6) | −21,8 |
+| F1 · B, competentes | +4,9 | −1,6 (−6,9 / **+9,2**) | −3,1 |
+| F1 · las dos | +38,0 | −23,4 (−22,2 / +5,2) | −3,9 |
+| F2 · fusionado, al instante | +32,6 | −50,4 (−36,8 / +0,1) | −20,5 |
+| F2 · fusionado, 500 ticks | +36,5 | −33,5 | −10,9 |
+| F2 · sólo B (pago completo), 500 ticks | +32,5 | −25,5 | −8,1 |
+| F2 · fusionado, 2000 ticks | +40,2 | −32,8 (−21,0 / +1,5) | −9,0 |
+| F2 · sólo A, 2000 ticks | +37,4 | −39,1 | −10,4 |
+| F2 · sólo B, 2000 ticks | +36,8 | −31,8 | −8,0 |
+| F2 · las dos, 2000 ticks | +42,1 | −29,1 | −7,0 |
+
+Al fusionar sobraron entre 18 y 57 individuos por mundo por falta de capacidad, de unos 4.600.
+
+**Lectura**
+1. **Al instante, la fusión suma.** El mundo fusionado conserva el 92 % de lo que A gana en T (+32,6 frente a +35,5).
+   En C queda entre A y B, pero dominado por A: lo que B aprendió (update2last +9,2) se diluye a +0,1.
+2. **La vida conjunta borra las diferencias.** Con pago completo, las cuatro poblaciones llegan en 500 ticks al mismo
+   atractor (T ≈ +37–42, C ≈ −29 a −39). Incluso B aprende T desde cero en 500 ticks (+4,9 → +32,5). La fusión no da
+   ventaja sobre aprender desde cero.
+3. **B no aprendió su tarea:** −1,6 en libre y −3,1 en forzado. Ganó update2last (+9,2) a costa de update2first
+   (−6,9), y A hace lo mismo pero con mucha más fuerza (−39,5 / −8,6). Las dos familias tiran en sentidos opuestos.
+4. **El daño en C es sobre todo de forma:** −29 a −39 en libre frente a −7 a −10 en forzado al final de F2. El
+   sustituto no lo ve, así que ni B ni la vida conjunta pueden aprenderlo.
+
+**El límite de fondo: la escritura de un mundo no depende de la pregunta.** La Writer añade, en cada capa,
+F·β·‖h‖·D_l: una dirección fija por capa, escalada por la norma de la activación de cada token. Las percepciones de un
+parásito son una constante, su energía, su edad, su capa y el campo; ninguna lleva información sobre la pregunta. Por
+tanto, una población es un **vector de dirección (steering vector) estático**, evolucionado y aprendido. De ahí salen
+tres cosas:
+- **Componer es sumar vectores.** Al fusionar, A y B se suman con escala 1/√2; no hay nada que decida cuál actúa en
+  cada pregunta.
+- **Dos tareas que piden desplazamientos opuestos no pueden coexistir.** Es el caso de update2first frente a
+  update2last, y de las tablas preguntadas primero frente a segundo.
+- **Lo encontrado en las tablas es coherente con un calibrador del sesgo de posición de Qwen** (como en B,
+  ESPECIALIZACION/B1). Es justo lo que daña update2first.
+
+Para que una población pueda aprender una tarea sin desaprender otra, y para que componer signifique algo más que sumar,
+**los parásitos necesitan percibir la entrada**. La propuesta está en §7.
+
+## 7. Propuesta: parásitos que perciben la entrada (pendiente de validar)
+
+**Idea.** Añadir a las percepciones de cada parásito la activación de su propia neurona en la pregunta actual: h̄_{l,n}(q),
+la entrada de down_proj promediada sobre las posiciones del prompt y normalizada por neurona (z-score sobre las preguntas
+de desarrollo). Es el estado del propio huésped, no una etiqueta de tarea ni un oráculo. Opcionalmente, también la media
+de sus vecinos en el grafo.
+
+**Qué cambia**
+- **La escritura pasa a depender de la pregunta.** a_i(q) = tanh(W(s, c)·p_i(q)) y w(q) = Σ_i a_i(q) e_{n_i} / √M.
+  Las poblaciones dejan de ser un vector fijo y pasan a ser una función de la entrada: pueden empujar en un sentido en
+  update2last y en el contrario, o nada, en update2first.
+- **El sustituto sigue siendo el mismo**, una pregunta cada vez: shift_q = f Σ_i a_i(q) s_l G_{q,n_i}. Hace falta
+  guardar h̄ para las 400 preguntas de desarrollo y las 700 reservadas, unos 85 + 150 MB en float32, con una pasada de
+  Qwen.
+- **En exacto, la Writer recibe una D por pregunta** (la de esa pregunta en cada fila). `exact_one` ya trabaja pregunta
+  a pregunta.
+- **El aprendizaje en vida no cambia de forma.** El gradiente de §4 de APRENDIZAJE se calcula con p_i(q) pregunta a
+  pregunta.
+- **Coste:** las decisiones pasan de n a n × Q por tick (Q = 12), barato en GPU.
+
+**Versión 2 (después), por token.** a_i(h_t) dentro del hook, token a token: un pequeño circuito condicional dentro
+del MLP. Su sustituto necesita G por token, que es mucho más caro de guardar; sólo si la versión por pregunta se queda
+corta.
+
+**Cómo se prueba.** Repetir F1–F2 con parásitos que perciben:
+1. **B aprende C de verdad:** gana update2last sin perder update2first. Es la prueba directa de que la percepción sirve.
+2. **A aprende T con menos daño en C** (en forzado, y en libre lo que permita el sustituto).
+3. **La fusión compone:** el mundo fusionado al instante rinde en T como A y en C como B, y no sólo como su suma
+   diluida.
+
+Además, con los mismos brazos sin percepción, se mide cuánto aporta.
+
+**Preguntas para validar**
+1. ¿La activación promediada sobre el prompt, o la del último token del prompt?
+2. ¿Sólo la propia neurona, o también la media de los vecinos?
+3. ¿Primero la versión por pregunta, dejando la versión por token para después?
+
+## 8. Diagnóstico: ¿distingue el propio Qwen las tareas? (03/12/2026)
+
+`lib/python/colony_world/tools/parasite_embed_diag.py` → `runs/parasite-embed-diag` (embeddings.pt guarda las
+activaciones y las bases). Una pasada de Qwen limpio, sin parásitos, sobre las 400 preguntas de desarrollo y las 700
+reservadas. Se guardan dos cosas en cada capa 0–10:
+- el residuo que entra en la capa, en el último token del prompt y promediado sobre el contenido;
+- la entrada de down_proj de cada neurona, es decir, la percepción "propia neurona".
+
+Clasificación: las clases se aprenden en desarrollo y se aplican a las reservadas.
+- **PCA**: sin etiquetas y ajustada sólo en desarrollo; se clasifica por el centroide más cercano.
+- **Sonda lineal (ridge)** sobre todas las dimensiones: mide si la información está en el estado, no si un parásito
+  puede verla.
+- **Una sola característica**: cada neurona por separado, con un umbral en el punto medio entre las medias de las dos
+  clases.
+
+Azar = 0,50 en las parejas y 0,14 en las 9 clases.
+
+| percepción | familia (9 clases) | update2first / update2last | tablas preguntadas 1.ª / 2.ª |
+|---|---|---|---|
+| residuo, media del prompt, PCA-8 | 0,66–0,74 | 0,52–0,58 (todas las capas) | 0,42–0,52 |
+| residuo, último token, PCA-8 | 0,71–0,75 (capas 1–5); 0,86–0,90 (capas 6–10) | 0,52–0,65 (capas 1–5); **0,92–1,00** (capas 6–10) | 0,48–0,64 |
+| residuo, último token, ridge | — | 0,98–1,00 (desde la capa 1) | 0,69–0,76 (capas 2–4); **0,92–0,99** (capas 5–10) |
+| neurona propia, último token: la mejor | — | 0,77–0,94 (capas 0–3); **1,00** (capas 4–10) | 0,62–0,81 |
+| neuronas con más de 0,8 en una pareja | — | 0–18 por capa (0–3); 541–2002 por capa (4–10) | 0–1 por capa |
+| entrada de down_proj, último token, ridge | — | 1,00 | **0,99–1,00** (desde la capa 1) |
+
+Separar las tablas de las familias competentes es trivial: 1,00 desde la capa 1 con PCA-8.
+
+**Lectura**
+1. **El último token, no la media del prompt.** Las dos familias de cada pareja usan las mismas palabras y difieren en
+   el orden o en lo que se pregunta. La media no lo ve; el último token sí. Responde a la pregunta 1 de §7.
+2. **update2first frente a update2last: la neurona propia basta.** Desde la capa 4, entre 500 y 2000 neuronas por capa
+   lo separan cada una por sí sola con más del 80 % de acierto, y la mejor con el 100 %. Un parásito que percibe su
+   neurona puede empujar en un sentido en una familia y en el contrario en la otra.
+3. **Tablas preguntadas primero frente a segundo: la información está, pero repartida.** El estado completo la contiene
+   (ridge 0,99–1,00 en down_proj). Ninguna neurona sola pasa de 0,81, y no está entre las direcciones de mayor varianza
+   (PCA-8/32 cerca del azar).
+   - Un parásito solo no la ve.
+   - Una población sí podría verla en conjunto, porque el desplazamiento es Σ_i a_i(x_i)·s·G_i. Es una lectura
+     ponderada de muchas neuronas débiles, como la sonda lineal, aunque no lineal y restringida al lugar de cada
+     parásito.
+   - Que lo consiga la selección más el aprendizaje en vida es justo lo que hay que medir.
+4. **Una proyección PCA fija no aporta frente a la neurona propia.** Separa lo que ya separa la neurona propia (la
+   pareja update2) y no ve la pareja de las tablas. Una proyección supervisada sí la vería, pero usaría las etiquetas de
+   familia del entorno: sería un oráculo, y queda descartada.
+5. **Capa 0, último token: sin información en el residuo.** El último token del prompt es siempre el mismo token de la
+   plantilla, y en la capa 0 aún no ha atendido a nada. La entrada de down_proj de la capa 0 ya lleva algo: ha pasado
+   una atención.
+
+**Propuesta revisada para §7**
+- **Percepción:** la entrada de down_proj de la propia neurona en el último token del prompt, de Qwen limpio y
+  normalizada por neurona (z-score en desarrollo). Sin vecinos al principio: si la pareja de las tablas no sale, los
+  vecinos son la siguiente variante.
+- **Primero la versión por pregunta.**
+- **En exacto:** una pasada limpia del prompt (sin parásitos) da la percepción; después, la generación con la escritura
+  de esa pregunta. Es exactamente lo que se ha medido aquí.
+
+Validada por el usuario el 03/12/2026.
+
+## 9. Implementación (03/12/2026)
+
+**La percepción**
+- Una séptima columna en los mapas W0 y V, y por tanto un séptimo percepto: x_q, el z-score de la propia neurona en
+  la pregunta q, recortado a ±3.
+- Fuente: `--percept`, por defecto `runs/parasite-embed-diag/embeddings.pt`, ajustado en desarrollo.
+- El mapa es lineal en sus perceptos, así que la escritura es a_q = tanh(α + β·x_q), con
+  β = W0(s)₀,₇ + Σ_k U(s)_k,0 c_k V(s)_k,7. El código c aprende tanto α como β.
+- Moverse y la atracción del campo ven x = 0.
+- Un mundo que no percibe recibe x = 0 en todas las preguntas, con los mismos mapas de 7 columnas, así que los brazos
+  ciegos y los que perciben están emparejados mundo a mundo.
+- Las ejecuciones sin brazos que perciben conservan los mapas de 6 columnas: nada cambia para ellas.
+
+**Las escrituras, por pregunta.** Cada par (mundo, pregunta) es un mundo de `world_writes`: con `sqrtn`, el mismo
+recuento por capa; la proyección, por pregunta.
+- Sustituto: shift_q = f·Σ w_q·G_q.
+- Pago: c_iq = f·a_iq·s_iq·G_q,n_i.
+- Aprendizaje: dJ/dc = Σ_q (dJ/da_q)(1 − a_q²)·U0·(vp + vx·x_q), con test de diferencias finitas.
+
+**Medidas y juez**
+- Medidas sobre las 700 reservadas, por bloques de 25 preguntas. Se añade "varies with q": la parte de la energía de
+  la escritura que cambia con la pregunta, 1 − ‖w̄‖² / media‖w_q‖².
+- `writes.pt` guarda, si hay brazos que perciben, la escritura a·s de cada individuo en su neurona por pregunta
+  reservada (`qwrites`). El juez reconstruye con ella la escritura de cada pregunta, en exacto y en el sustituto. Se ha
+  comprobado que reproduce exactamente las medidas del run.
+- La vida exacta con percepción queda sin implementar (assert).
+
+**Ejecuciones**
+- `--arm-set p1` (ARMS_P1): los tres brazos de F1 ciegos y los mismos tres percibiendo, emparejados.
+- `parasite_fuse.py --suffix ", perceives"`, seguido de `--arm-set p2`: F2 de las poblaciones que perciben.
+
+## 10. P1, semilla 0: percibir no se usa (03/12/2026)
+
+`runs/parasite-p-s0/p1`: 4000 ticks en el sustituto, 8 mundos por brazo, `sqrtn`, Lamarck con η = 3; juez en
+`p1-judge`. Diferencia emparejada mundo a mundo, percibe menos ciego, en generación libre:
+
+| brazo | tablas 1.ª | tablas 2.ª | C | total |
+|---|---|---|---|---|
+| tablas | +4,4 ± 3,6 | +0,1 ± 1,1 | +1,2 ± 5,2 | +5,8 ± 6,2 |
+| competentes | −0,9 ± 1,5 | +0,4 ± 1,6 | −1,4 ± 5,2 | −1,9 ± 6,7 |
+| las dos | −0,6 ± 6,0 | +0,1 ± 1,9 | −3,8 ± 10,6 | −4,3 ± 9,2 |
+
+En forzado tampoco hay diferencias. Los brazos ciegos reproducen F1: el calibrador de posición (tablas 1.ª
+alrededor de +40, 2.ª alrededor de −9) y update2first roto (−28 a −31).
+
+**Qué hicieron con la percepción**
+
+Fuera de los brazos de tablas, la escritura de los ciegos y de los que perciben es la misma. Se mide con:
+- β: el peso de la percepción en la escritura de cada parásito vivo;
+- la pendiente útil de su neurona: la regresión de G_q sobre x_q en las preguntas de su tarea, es decir, hacia dónde
+  le conviene que dependa su escritura de la pregunta.
+
+| brazo | \|α\| mediana | α saturado (\|α\| > 2) | \|β\| mediana (al nacer) | signo de a con la G media | signo de β con la pendiente útil |
+|---|---|---|---|---|---|
+| tablas, percibe | 2,71 | 85 % | 0,19 (0,18) | 0,63 | 0,49 |
+| competentes, percibe | 0,82 | 11 % | 0,42 (0,42) | 0,48 | 0,50 |
+| las dos, percibe | 2,50 | 78 % | 0,16 (0,15) | 0,52 | 0,52 |
+
+Los acuerdos de signo están ponderados por la magnitud de lo útil; 0,5 es el azar.
+
+1. **β no se aprende ni se selecciona.** Su magnitud sigue igual que al nacer, y su signo coincide con lo útil sólo al
+   azar en los tres brazos.
+2. **Las tablas: un empuje fijo saturado.** La población de tablas aprende el empuje fijo (signo de a acorde con la G
+   media en el 63 %) y lo satura (85 % con |α| > 2). Así la percepción deja de mover a; por eso "varies with q" cae a
+   0 en los brazos de tablas y en "las dos".
+3. **La población de competentes no aprende nada, ni siquiera el empuje fijo** (0,48 de acuerdo). C no se aprende en
+   este mundo, perciba o no la población.
+
+**¿Había algo que aprender?** Cuánto de G explica, neurona a neurona, una escritura constante frente a una escritura
+lineal en x. Es la parte de E[G²] que capta cada una, ponderada por neurona:
+
+| preguntas | constante | lineal en x |
+|---|---|---|
+| tablas | 0,013 | 0,017 |
+| competentes | 0,118 | 0,184 |
+| competentes con m0 < 1 | 0,052 | 0,131 |
+
+En las tablas, la neurona propia apenas añade nada, como ya anticipaba §8. En C sí hay margen: ×1,5, y ×2,5 en las
+preguntas cerca del umbral. Pero la señal de crédito no lo ve.
+
+**Principio roto.** Un parásito sólo aprende lo que su crédito le enseña. El crédito, y el gradiente de Lamarck, sólo
+existen cuando el veredicto del mundo cambia en una pregunta. En C esos cambios son raros: el 90 % ya está bien. Cuando
+ocurren, la parte de la contribución de un parásito que depende de x es ruido frente a la que no depende. Ni la
+selección ni el gradiente reciben una señal sobre β por encima del ruido. F2 con percepción no se ejecuta: sin
+poblaciones que usen la percepción, fusionarlas repetiría §6.
+
+## 11. Un error de signo en el aprendizaje en vida, y C se aprende (03/12/2026)
+
+**La señal escasa (§10, opción 1).** Con 48 preguntas competentes por tick en vez de 6 y κ = 37,5 (la misma energía
+por tick), la población de competentes seguía sin aprender C (`runs/parasite-p-s0/c48`):
+- libre −0,2 sin percepción y −6,2 percibiendo;
+- en el sustituto, la que percibe empeoraba con el tiempo, de −6,9 a −10,0.
+
+Su aprendizaje era coherente (coseno entre actualizaciones sucesivas de +0,36), pero no iba hacia lo útil. Eso apuntaba
+al signo.
+
+**El error.** El pago linealizado de APRENDIZAJE §4 era J_i = κ Σ v_q c_iq / S_q.
+- Con un daño (v = −1), su derivada en c_i es −κ/S: enseña a empujar el margen más abajo, a dañar más.
+- El pago real de quien dañó es κ·c_i/S⁻ (con c_i < 0), que crece con c_i.
+- Lo correcto es |v_q| en lugar de v_q: tanto un rescate como un daño enseñan a subir el margen.
+- El texto de la spec ya lo decía ("si hubo daño, premia dejar de empujarlo hacia abajo"); la fórmula no.
+
+Corregido en `influence_rate` (parasite_ps1.py) y en APRENDIZAJE §4, con un test contra las diferencias finitas del
+pago real. Con la fórmula antigua, ese test falla.
+
+**Todo el aprendizaje en vida anterior usó el signo equivocado en los daños:** L0, L1, L1f, F1, F2 y P1. Sus
+conclusiones sobre el aprendizaje, y sobre B en particular ("B no aprende C", §6), quedan en suspenso hasta repetirlas.
+La crianza (Darwin) no usa ese gradiente y no se ve afectada.
+
+**Con el signo corregido, semilla 0**, en generación libre:
+
+| ejecución | brazo | C | update2first / update2last | tablas 1.ª / 2.ª |
+|---|---|---|---|---|
+| p1 (antes) | competentes | −7,1 | −5,1 / −0,8 | +5,1 / −1,2 |
+| p1-fix | competentes | **+6,2 ± 1,5** (7+/1−) | +0,4 / +5,0 | +3,4 / +1,1 |
+| p1-fix | competentes, percibe | +4,8 ± 1,8 | −1,5 / +5,6 | +5,2 / −0,6 |
+| p1-fix | las dos | −14,4 ± 6,4 (antes −28,5) | −13,8 / +4,9 | +40,2 / −6,0 |
+| p1-fix | las dos, percibe | −28,8 ± 7,1 | −22,8 / +2,6 | +38,0 / −6,0 |
+| p1-fix | tablas | −54,0 | −35,5 / −7,6 | +39,0 / −7,6 |
+| c48-fix (48 por tick) | competentes | **+8,2 ± 2,4** (7+/1−) | +0,6 / +7,9 | +5,4 / +0,2 |
+| c48-fix (48 por tick) | competentes, percibe | **+12,6 ± 3,3** (7+/1−) | +0,5 / +11,9 | +4,5 / +1,2 |
+
+**Lectura**
+1. **La población B aprende su tarea**, y sin romper update2first: gana en update2last sin perder en update2first,
+   que era la prueba que §7 pedía a la percepción. En la semilla 0 lo consigue también sin percibir.
+2. **La percepción, con la señal densa (48 por tick), suma +4,4 ± 3,0 en libre y +4,9 ± 2,6 en forzado**,
+   emparejado mundo a mundo; p = 0,19 y 0,10, una sola semilla. Con 6 preguntas por tick, nada (−1,5 ± 3,1).
+3. **En "las dos", percibir empeora C** (−14,4 ± 6,0 emparejado, p = 0,05).
+4. **β sigue sin alinearse de forma medible** con la pendiente útil: 0,52 en c48-fix, 0,51 en p1-fix. La medida del
+   acuerdo con la G media también sale cerca de 0,5 en poblaciones que sí aprenden C. Esa medida no capta lo que
+   importa, que son las preguntas cerca del umbral; no sirve para juzgar la percepción.
+5. **Las tablas:** el mismo calibrador de posición, con y sin percepción.
+
+## 12. Con el signo corregido: la percepción se sostiene en tres semillas; la fusión sigue sumando (03/12/2026)
+
+**Percepción con la señal densa** (`runs/parasite-p-s{0,1,2}/c48-fix`: 48 preguntas competentes por tick, κ = 37,5;
+juez exacto). Percibe menos ciego, emparejado mundo a mundo, 24 mundos:
+
+| | C, libre | C, forzado | total, libre |
+|---|---|---|---|
+| diferencia | **+5,2 ± 1,6** (17/7, p = 0,004) | **+5,0 ± 1,3** (16/6, p = 0,0009) | +5,3 ± 2,0 (p = 0,015) |
+| por semilla, libre | +4,4 / +7,8 / +3,4 | +4,9 / +8,4 / +1,9 | +4,5 / +8,1 / +3,4 |
+
+| semilla | C ciego (libre) | C percibe (libre) |
+|---|---|---|
+| 0 | +8,2 | +12,6 |
+| 1 | +4,9 | +12,6 |
+| 2 | +3,5 | +6,9 |
+
+Las dos poblaciones ganan sobre todo en update2last (+7 a +13) y dejan update2first cerca de 0 (−3,8 a +2,4). Las
+tablas no se tocan.
+
+**Lectura.** Con una señal de crédito suficiente, percibir la propia neurona mejora el aprendizaje de C en las tres
+semillas, en libre y en forzado. Es la primera ventaja medida de que la escritura dependa de la pregunta. Lo que gana
+es update2last sin pagarlo con update2first. Que perciba no basta para ganar también update2first.
+
+**F2 desde p1-fix** (`runs/parasite-p-s0/f2-{blind,perceives}`), neto libre por mundo, tablas 1.ª / 2.ª / C:
+
+| | ciegos | perciben |
+|---|---|---|
+| A sola (tablas) | +39,0 / −7,6 / −54,0 | +38,6 / −8,0 / −44,6 |
+| B sola (competentes) | +3,4 / +1,1 / **+6,2** | +5,2 / −0,6 / **+4,8** |
+| fusionado, al instante | +35,0 / −5,8 / **−39,1** | +35,5 / −7,0 / **−31,8** |
+| fusionado, 2000 ticks | +48,2 / −5,6 / −25,1 | +40,8 / −5,1 / −25,9 |
+| las dos, 2000 ticks | +46,2 / −2,9 / −14,5 | +44,9 / −4,6 / −18,9 |
+
+Al fusionar sobraron entre 22 y 45 individuos por mundo, de unos 4.600.
+
+1. **Al instante, la fusión sigue siendo una suma diluida.** Conserva el 90 % de lo que A gana en T. En C queda entre
+   A y B, pero cerca de A: lo que B aprendió (+6) no sobrevive a la escritura de A, que es unas cinco veces mayor en
+   C. Percibir no cambia esto en la semilla 0 (B sabe C, pero no "se impone" a A en las preguntas de C).
+2. **La vida conjunta lleva todos los brazos al mismo atractor**, con T ≈ +41–48. En forzado C queda cerca de 0 (−4 a
+   +1); en libre, en −15 a −29. El daño que queda en C es de forma, y el sustituto no lo ve.
+3. **Componer de verdad, con las dos poblaciones activas cada una en su tarea, requiere que A deje de escribir en
+   las preguntas de C.** La población A no tiene motivo para hacerlo: se le paga sólo por las tablas. B, por su parte,
+   no puede aprender a contrarrestar a A, porque nunca vivió con ella. Por eso la composición apilada de §4 (B
+   entrenada sobre A congelada) es el siguiente paso natural. Lo mismo vale para que A perciba y sea pagada (o al
+   menos no le salga gratis) por lo que hace fuera de su tarea.
+
+## 13. Composición apilada: B aprende sobre Qwen + A congelada (propuesta, 03/12/2026)
+
+**La pregunta.** La población A (tablas) congelada pasa a ser parte del huésped. Huésped' = Qwen + la escritura de A
+en cada pregunta. Una población B nueva vive encima y se le paga por lo que cambia respecto a huésped'. ¿Puede B
+recuperar C (lo que A rompe, sobre todo el formato) sin deshacer lo que A gana en T?
+
+Es la composición que la fusión no consigue (§12, punto 3): B vive con A desde el principio, y a A no se le toca.
+
+### 13.1 Qué es fijo
+- **A:** la población "lamarck, tables, perceives" de `p1-fix`, mundo j, congelada. Su escritura depende de la
+  pregunta (percibe), así que huésped'_j tiene una escritura de A por pregunta, D_A(q). A conserva su propio
+  presupuesto de norma por capa: forma parte del huésped, no comparte con B.
+- **B:** el mundo j de B vive sobre huésped'_j, de modo que los 8 mundos de B tienen 8 huéspedes distintos.
+  - Parte desde cero (R1b): sin heredar nada de F1.
+  - Percibe; su percepción es la de Qwen limpio, como en §9.
+  - Aprende con Lamarck (η = 3), con el signo corregido.
+- **La señal:** 48 preguntas por tick, 24 de tablas y 24 competentes, con κ = 75 (la energía de 12 preguntas con
+  κ = 300). Es la señal densa que funcionó en §12.
+- **El pago:** completo (`full`), respecto a huésped'. A B se le paga por rescatar lo que huésped' falla, en T o en C,
+  y se le cobra por romper lo que huésped' acierta. Deshacer la ganancia de A en T le cuesta lo mismo que romper C.
+
+### 13.2 El sustituto que ve el formato
+Huésped' está congelado, así que todo lo suyo se calcula una vez. En lugar del margen forzado (que no ve el daño de
+formato), se usa un **margen de la generación libre** de huésped' en cada pregunta:
+- **Si huésped' responde mal en libre:** m = logit(token correcto) − logit(token de huésped') en el primer paso donde
+  su generación se aparta de la respuesta correcta. Rescatar es que m pase a positivo. Es el margen de divergencia de
+  RECIPROCIDAD §13, ahora contra la respuesta correcta.
+- **Si huésped' responde bien en libre:** m = el menor, sobre los pasos de su generación hasta el fin, de logit(token
+  elegido) − logit(el segundo). Si cualquier paso cambia de token, la respuesta cambia. Dañar es que m pase a negativo.
+- **El gradiente G de cada margen:** una pasada hacia atrás por pregunta en huésped'_j (con la Writer de A activa), en
+  el paso de ese margen.
+
+Coste: 1100 preguntas × 8 mundos, una generación y una pasada hacia atrás cada una. Estimación: unos 30–40 minutos de
+GPU, una sola vez.
+
+El margen forzado de huésped' (como hoy, retrazado con A activa) se calcula a la vez, para el brazo de control.
+
+**Primero, una calibración sin vidas.** El mismo margen libre, calculado sobre Qwen solo, debe predecir los veredictos
+libres de A que dio el juez exacto (`p1-fix-judge`), en particular el daño de formato en C. Medida: el acuerdo, por
+pregunta y mundo, entre el cambio de veredicto que predice el sustituto libre y el exacto, frente al que predice el
+sustituto forzado de hoy. Si el libre no predice mejor el daño de formato, la variante "libre" no tiene sentido y se
+pasa a 13.4.
+
+### 13.3 Brazos (en el sustituto, 4000 ticks, 8 mundos)
+
+| brazo | huésped | margen del sustituto | qué responde |
+|---|---|---|---|
+| apilada, libre | Qwen + A_j | libre de huésped' | la composición con un sustituto que ve el formato |
+| apilada, forzado | Qwen + A_j | forzado de huésped' | ¿hace falta ver el formato? |
+| sola, libre | Qwen | libre de Qwen | la referencia: B sin A, mismo sustituto |
+
+**El juez exacto, extendido.** Una fila de Qwen solo, una por huésped'_j (A sola) y una por mundo de B (A_j + B). Se
+informa, frente a Qwen solo y frente a huésped'_j:
+- T (tablas 1.ª / 2.ª);
+- C (por familia);
+- en libre y en forzado.
+
+### 13.4 Después, si el sustituto se queda corto
+B vive en exacto sobre huésped' (la vida exacta de R2, con la escritura por pregunta de A y de B), unos 15–20 minutos
+por semilla. Sólo si el juez muestra que el sustituto libre no ve lo que importa.
+
+### 13.5 Qué cuenta como resultado
+La apilada compone si el huésped final (Qwen + A + B):
+- en T rinde como A sola, dentro del error;
+- en C, en generación libre, queda por encima de A sola y cerca de Qwen solo o mejor.
+
+Una semilla primero; tres si funciona.
+
+### 13.6 Riesgos
+- **El margen de los aciertos puede ser demasiado conservador.** Un paso con poca diferencia en un token irrelevante
+  (puntuación) cuenta como frágil. La calibración de 13.2 lo dirá. Si pasa, se restringe a los pasos de la respuesta.
+- **El orden de los ganchos en down_proj.** La Writer de A y el gancho del gradiente comparten capa. Se comprueba con
+  un test: el gradiente con A activa debe coincidir con las diferencias finitas.
+- **B puede limitarse a deshacer A**, escribiendo −A. Lo impide el pago completo, porque perdería T, pero se mide:
+  coseno entre las escrituras de B y de A.
+
+### 13.7 Preguntas para validar
+1. ¿El margen de la generación libre de huésped' (13.2) como sustituto, con la calibración previa como filtro?
+2. ¿Pago completo respecto a huésped' (B cobra en T y en C), o sólo en C?
+3. ¿A = la población de tablas que percibe de p1-fix, y B desde cero y percibiendo?
+4. ¿Los tres brazos de 13.3, una semilla primero?
+
+### 13.8 Validación (usuario, 03/12/2026) e implementación
+
+Validadas las cuatro recomendaciones de 13.7: margen libre con calibración previa, pago completo respecto a huésped',
+A = "lamarck, tables, perceives" de `p1-fix`, y B desde cero percibiendo, con tres brazos y una semilla primero.
+
+**Las herramientas**
+- **`parasite_free_margin.py`:** calcula, por pregunta, el margen libre y el forzado de un huésped congelado (Qwen
+  solo, o Qwen + A_j) y la G de cada uno. A se reconstruye desde su `state.pt` con su percepción y se comprueba contra
+  sus `qwrites`. G = Σ_t β‖h_t‖·∂m/∂entrada_t, con h la entrada antes de cualquier escritura, como hace la Writer, y
+  con la escritura de A siguiendo a h. Tarda 0,37 s por pregunta.
+- **`parasite_free_calib.py`:** la calibración.
+- **`parasite_ps1.py --arm-set s1`:** cada brazo con su huésped y su margen (`host_of`; los huéspedes en
+  `--host-dir`). El mundo j de B usa huésped'_j.
+- **El juez:** filas de Qwen solo, de A_j sola y de A_j + B; los mundos apilados se informan frente a Qwen y frente a
+  huésped'.
+
+**La calibración** (sobre Qwen solo, los 48 mundos de `p1-fix` frente a su juez exacto):
+- El veredicto libre de Qwen que calcula la herramienta coincide con el del juez en 700 de 700 preguntas.
+
+| | sustituto libre | sustituto forzado |
+|---|---|---|
+| neto de C, tablas ciegas (exacto −54,0) | −46,1 | −16,9 |
+| neto de C, tablas que perciben (exacto −44,6) | −37,6 | −13,8 |
+| daños libres exactos en C predichos | **73 %** (predice 1398; hay 1486) | 37 % (predice 753) |
+| rescates libres exactos en C predichos | 88 % | 81 % |
+| daños libres exactos en las tablas predichos | 80 % | 78 % |
+| correlación por mundo del neto de C, error medio | **+0,97, 6,4** | +0,90, 19,3 |
+
+El margen libre ve la mayor parte del daño de formato; el forzado ve un tercio. La calibración pasa y la variante
+"libre" sigue adelante.
+
+**Un cuarto brazo (usuario, 03/12/2026): "apilada, libre, sólo C".** B sobre huésped' pagada sólo por las familias
+competentes (pago `outside`), sin las tablas en su pago.
+- Hipótesis del usuario: sin ensayo de las tareas de A, B cancelará la ganancia de A en T.
+- La alternativa: la percepción separa tablas y competentes (1,00 desde la capa 1, §8), así que B podría no tocar las
+  tablas sin que nada se lo pida. La pregunta es si lo hace por generalización.
+- Los brazos con pago completo incluyen el ensayo: B cobra por deshacer lo que A acierta.
+
+### 13.9 S1, semilla 0: la apilada compone (03/12/2026)
+
+`runs/parasite-stack/s1-s0` (4 brazos × 8 mundos, 4000 ticks, 48 preguntas por tick con 24 de tablas, κ = 75,
+Lamarck, B percibe), juez exacto en `s1-s0-judge`. Neto libre por mundo frente a **Qwen solo**:
+
+| huésped final | tablas 1.ª | tablas 2.ª | C | update2first / update2last |
+|---|---|---|---|---|
+| A sola (huésped') | +38,6 | −8,0 | −44,6 | −32,5 / −4,1 |
+| **Qwen + A + B, apilada libre** | **+47,5** | **+2,1** | **+10,4** (6+/1−) | **+16,2** / −4,8 |
+| Qwen + A + B, apilada libre, sólo C | +27,6 | +0,6 | +11,1 | +11,4 / +3,4 |
+| Qwen + A + B, apilada forzado | +51,9 | −3,5 | −0,9 ± 7,9 | +3,6 / −2,1 |
+| Qwen + B, sola libre (sin A) | +48,0 | −11,4 | −10,9 | +2,1 / 0,0 |
+
+Emparejado mundo a mundo, en libre:
+
+| comparación | tablas 1.ª | tablas 2.ª | C | total |
+|---|---|---|---|---|
+| apilada libre − A sola | +8,9 ± 3,9 | +10,1 ± 2,8 | **+55,0 ± 11,7** | +74,0 ± 10,8 (8/0) |
+| apilada libre − sola libre | −0,5 | +13,5 ± 2,6 | **+21,3 ± 4,1** | +34,3 ± 3,4 (8/0, p = 2e-5) |
+| apilada libre − sólo C | **+19,9 ± 3,8** | +1,5 | −0,8 | +20,6 ± 3,7 (8/0) |
+| apilada libre − apilada forzado | −4,4 | +5,6 | +11,3 ± 8,7 | +12,5 ± 10,4 |
+
+**Lectura**
+1. **La apilada compone, y cumple el criterio de 13.5 con creces.** Qwen + A + B supera a A en T (+8,9 en las
+   preguntadas primero y +10,1 en segundo: B corrige también el sesgo de posición de A). En C queda por encima de Qwen
+   solo (+10,4). B repara casi todo el daño de A en C (+55 frente a huésped') y gana update2first (+16 frente a Qwen),
+   la familia que A rompía.
+2. **Dos poblaciones apiladas superan a una sola entrenada en todo** (+34 de total, 8/0). La población sola, con el
+   mismo sustituto libre y el mismo pago, llega a T igual pero pierde en las tablas preguntadas segundo y en C.
+3. **Sin ensayo de las tareas de A, B cancela parte de su ganancia, como predijo el usuario.** El brazo "sólo C"
+   pierde 11 de los 39 de A en las tablas preguntadas primero; 20 menos que el brazo con ensayo. No la cancela entera.
+   La ganancia en C es la misma con ensayo y sin él (−0,8): ensayar las tablas no le cuesta nada a C.
+4. **El margen libre importa en C** (+11,3 sobre el forzado, con mucha varianza). Con el forzado, C queda en −0,9 ± 7,9
+   y update2first en +3,6 ± 7,8.
+
+**Formulación consolidada (usuario, 03/12/2026).** **Sin modificar los pesos de Qwen**, dos poblaciones de simbiontes
+apiladas mejoran a Qwen en **preguntas reservadas** de las familias entrenadas, en generación libre y con juez exacto
+(semilla 0). Las poblaciones son A (tablas) y B (todo, sobre A congelada), entrenadas por selección y por un gradiente
+en su propio código. Ganan +47,5 / +2,1 en las tablas y +10,4 en las competentes, en neto por mundo sobre 100 / 100 /
+500 preguntas. Precisiones:
+- **Ningún paso de optimización toca a Qwen.** Lo que actúa es una escritura aditiva en la entrada de down_proj
+  (capas 0–10), que depende de la pregunta a través de la percepción de cada parásito en una pasada limpia.
+- **Hay gradiente de dos clases.**
+  - A través de Qwen congelado, como instrumento: G, la sensibilidad del margen, calculada una vez por pregunta y por
+    huésped, para el sustituto y el crédito.
+  - En el código de los simbiontes (Lamarck, permitido para esta línea).
+- **No es transferencia a tareas nuevas.** Es generalización a preguntas nuevas (otras escenas e instancias) de
+  familias que se pagaron en desarrollo.
+
+**Advertencias.** Una semilla de A y una de B, todo sobre los mismos 8 huéspedes. El coste de preparación es
+~7 minutos por mundo y por capa apilada; no escala a muchas capas sin pasar a exacto.

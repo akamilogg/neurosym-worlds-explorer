@@ -78,7 +78,8 @@ def main():
     av = decide_parasites(nd, wid, st["E"].to(dev)[idx], st["age"].to(dev)[idx], st["spc"].to(dev)[idx],
                           st["code"].to(dev)[idx], st["field"].to(dev), nbr, cw, st["W0"].to(dev), st["U"].to(dev),
                           st["V"].to(dev), L, H, ra["threshold"])[0]
-    wv, scale = world_writes(av, nd, wid, Wn, L, H, st["write_scale"] == "sqrtn")
+    ws_ = st["write_scale"]
+    wv, scale = world_writes(av, nd, wid, Wn, L, H, ws_ != "cap", ra["node_cap"] if ws_ == "sqrtn-cap" else 1)
     wa = av * scale[wid, nd // H]  # each parasite's write on its neuron
     saved = torch.load(Path(a.run) / "writes.pt", weights_only=False)["writes"].float().to(dev).view(Wn, -1)
     log(f"{len(idx)} parasites in {Wn} worlds rebuilt; the writes against the saved ones: max |diff| "

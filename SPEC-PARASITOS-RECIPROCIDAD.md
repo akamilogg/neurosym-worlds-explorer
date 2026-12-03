@@ -958,3 +958,195 @@ filas.
 2. **El cruce:** ¿local (vecindario) o basta con mismo mundo y misma especie?
 3. **R3:** ¿3 semillas con 8 mundos por brazo y los cinco brazos? Coste estimado con R2: unos 25 min por semilla en
    exacto, más 1 min de sustituto.
+
+### 15.5 Decisiones (02/12/2026) y lo hecho en R1–R2
+
+Validado por el usuario: el orden R1 → R2 → R3, con los tests de R1 pasando antes de usar la GPU.
+
+**Cruce local.** La pareja es de la misma especie y del mismo mundo, y está lista para reproducirse. Se busca en la
+misma neurona o en una vecina del grafo (`local_mates`). Si no hay ninguna, el hijo es un clon con mutación, como en
+`world.py`.
+
+**Población inicial.** Cada mundo j (0..7) recibe su propia población inicial, con la semilla
+`seed·100003 + 7919·(j+1)`. Esa población es la misma para el mundo j en todos los brazos, de modo que los brazos
+quedan pareados por mundo.
+
+**La escala de escritura `sqrtn-cap`.** La escritura de una capa es Σ a_i / √(node_cap · M_l), con M_l los parásitos
+vivos en la capa. Con este divisor:
+- la norma 1 sólo se alcanza con todas las neuronas ocupadas llenas y del mismo signo;
+- un parásito por neurona a plena fuerza escribe 0,5;
+- la proyección a norma ≤ 1 deja de actuar siempre;
+- la fuerza pasa a ser algo que la población puede regular.
+
+Se registra la norma antes de proyectar (`raw`) junto a la proyectada.
+
+**La contribución para ρ.** Es el pago neto con signo que recibe cada parásito (`earned`), dividido por los ticks que
+vivió. Cuentan también los vivos al final.
+
+**R1, en código** (`parasite_ps1.py`, `parasite_judge.py`; tests en `tests/test_parasite_reciprocity.py`, 15 tests):
+- Capacidad:
+  - nacimientos y movimientos se colocan contra la ocupación actualizada (`place`);
+  - un nacimiento que no cabe en su neurona ni en las vecinas se cancela;
+  - `occ ≤ node_cap` se comprueba en cada registro.
+- Especies: los identificadores libres, que no lleva ningún vivo, se reutilizan con mapas nuevos (`free_species`).
+- Medida:
+  - coseno proyectado a las filas de W_down y fracción en su núcleo;
+  - fracción de parásitos que escriben en positivo (`a>0`), ocupación máxima y especies por mundo.
+- Reanudación: el estado guarda los generadores y el tick. El recuento exacto se registra por ventana.
+- Juez: estadística por mundo (media ± EE, mundos positivos, t y prueba de signo), desglose por familia y prueba pareada
+  por pregunta frente a los controles. Se retiran las pruebas sobre preguntas agregadas.
+
+**R2.** En la vida exacta sólo pasan por el modelo los mundos que cobran su propio veredicto: completo y sólo nicho. El
+barajado cobra el vector de su gemelo, y sin pago no cobra. La respuesta de Qwen solo se calcula una vez por pregunta y
+se guarda.
+
+**R3.** Cinco brazos (`--arm-set r3`), los cinco reanudados desde la población de influencia τ0 del sustituto:
+1. divergencia τ0;
+2. influencia τ0;
+3. sólo nicho con divergencia τ0;
+4. barajado acoplado a divergencia τ0;
+5. sin pago.
+
+Son 3 semillas, unos 600 ticks en exacto y 8 mundos por brazo. **Primero la semilla 0.** Antes de lanzar las semillas
+1 y 2 se revisan sus diagnósticos: coexistencia de signos, `raw`, diversidad y convergencia por ventana.
+
+**Prueba corta (02/12).** Se hicieron 60 ticks en el sustituto y 4 en exacto, con 2 mundos por brazo:
+- ocupación máxima 4;
+- 18–24 especies por mundo, y más de 100 especies nuevas en 60 ticks;
+- `a>0` entre 0,35 y 0,47;
+- |w| ≈ 0,30, igual a `raw`, es decir, sin proyección;
+- ρ(pago por tick, hijos) +0,26 con influencia τ0;
+- en exacto, unos 3 s por tick con 6 mundos exactos.
+
+### 15.6 R3, semilla 0 (02/12/2026)
+
+**Cadena.** PS1 en el sustituto (2000 ticks, `sqrtn-cap`, 86 s) → vida exacta de 600 ticks con los cinco brazos de R3,
+todos desde la población de influencia τ0 (26 min, 2,6 s por tick) → el juez. Salidas: `runs/parasite-r3-s0-ps1`,
+`runs/parasite-r3-s0` y sus `-judge`.
+
+**Diagnósticos de la población**
+- **Signos:** la fracción con a > 0 baja de 0,35 al principio del sustituto a 0,22 al final, y a 0,18 al final de la
+  vida exacta en los brazos pagados (0,21–0,23 en los controles). Conviven, con una deriva lenta hacia el negativo.
+- **Norma antes de proyectar:** siempre igual a la proyectada, así que la proyección no actúa nunca. |w| sube de 0,25 a
+  0,50 en el sustituto y se queda en 0,48–0,51 en exacto. Pero 0,5 es el techo de una población repartida:
+  - el 75–80 % de las neuronas ocupadas tienen un solo parásito, y las llenas (4) son ~1 %;
+  - con un parásito por neurona, la norma es rms(a)/2, de modo que |w| = 0,5 es |a| ≈ 1, la saturación.
+
+  La selección empuja la fuerza hacia arriba y la población está en el techo; no la baja. El techo depende de la
+  escala: con `sqrtn-cap` es la mitad del de `sqrtn`.
+- **Diversidad:** 15–35 especies por mundo (22 de media en los brazos pagados, 25–27 en los controles) y 2177 especies
+  nuevas en 600 ticks. La ocupación máxima es 4 en todos los registros.
+- **Convergencia por ventana de 50 ticks:** los rescates por tick oscilan entre 0,14 y 0,47 sin tendencia. El daño
+  fuera por tick es 0,04–0,09 con divergencia y 0,03–0,17 con influencia: la divergencia daña menos en 10 de las 12
+  ventanas. Es una meseta desde el principio, no una convergencia.
+- **ρ(pago por tick, hijos):** +0,24 divergencia, +0,20 influencia, +0,26 sólo nicho, +0,21 barajado, 0 sin pago. Que el
+  barajado también dé +0,21 indica que ρ mide la mecánica pago → energía → hijos, no la validez del crédito.
+
+**El juez exacto** (generación libre, neto por mundo, media ± EE, mundos +/−; reservadas: 200 tablas y 500 fuera)
+
+| brazo | tablas, 1.º | tablas, 2.º | fuera | fuera, rescatadas/dañadas |
+|---|---|---|---|---|
+| sustituto: influencia τ0 (origen) | +14,2 ± 1,9 (8/0) | 0,0 ± 0,5 | −2,0 ± 2,5 (3/4) | 5,4 / 7,4 |
+| divergencia τ0 | +10,4 ± 2,6 (7/0) | +0,6 ± 0,7 | **+2,1 ± 1,8 (4/2)** | 5,5 / 3,4 |
+| influencia τ0 | +10,6 ± 1,8 (8/0) | −2,6 ± 1,0 (1/6, p 0,03) | −3,6 ± 2,3 (3/5) | 4,5 / 8,1 |
+| sólo nicho (divergencia) | +11,0 ± 1,7 (8/0) | +0,5 ± 0,8 | −1,9 ± 1,9 (4/4) | 4,6 / 6,5 |
+| barajado (acoplado a divergencia) | +3,9 ± 1,1 (7/0) | −0,4 ± 0,6 | −3,5 ± 1,9 (2/5) | 3,2 / 6,8 |
+| sin pago | +2,6 ± 0,9 (7/0) | −0,2 ± 0,3 | −2,8 ± 1,2 (2/6) | 2,8 / 5,5 |
+
+**Pareado por mundo, fuera:**
+
+| comparación | diferencia | mundos +/− | p_t | p Wilcoxon |
+|---|---|---|---|---|
+| divergencia − influencia | +5,8 ± 3,9 | 5/3 | 0,19 | 0,40 |
+| divergencia − barajado | +5,6 ± 3,2 | 5/3 | 0,12 | — |
+| divergencia − sin pago | +4,9 ± 2,2 | 5/2 | 0,06 | 0,08 |
+| influencia − sin pago | −0,9 ± 2,5 | — | 0,73 | — |
+
+Por pregunta, divergencia frente a barajado fuera: 32 mejor y 12 peor (p 0,004). Por familia fuera, la divergencia gana
+sobre todo en update2last (+2,6) y deja de perder en update2first (−0,6 frente a −4,1 con influencia).
+
+**Lectura**
+1. **El patrón de D1 se repite con la física arreglada.** Con la divergencia, el neto fuera es el único positivo y la
+   pregunta en segundo lugar deja de perder; con la influencia pura sigue perdiendo en las dos. Con una semilla, es
+   sugerente y no establecido.
+2. **Todo es unas cinco veces más pequeño que con la física antigua.** En las tablas preguntadas primero se rescatan
+   10–14 por mundo, frente a ~51; fuera se dañan 3–8, frente a 47. Gran parte de la ayuda y del daño de antes venía de
+   la fuerza de más que daban las pilas por encima de la capacidad.
+3. **La vida exacta baja la ayuda en las tablas** de 14,2 a ~10,5 en los tres brazos pagados. En D1 se mantenía.
+4. **La pregunta de R3 sobre la fuerza** queda contestada de otra forma: no baja, porque está en el techo de la escala.
+
+### 15.7 La escala: `sqrtn` frente a `sqrtn-cap` en el sustituto (02/12/2026)
+
+PS1 con la semilla 0 y la física de R1, con capacidad respetada, cambiando sólo la escala (`runs/parasite-r3-s0-ps1-sqrtn`
+y su juez). Juez exacto, generación libre, neto por mundo:
+
+| brazo influencia τ0 | tablas, 1.º | tablas, 2.º | fuera (rescatadas/dañadas) | neto total | \|w\| (raw) | a>0 | especies |
+|---|---|---|---|---|---|---|---|
+| `sqrtn-cap` | +14,2 ± 1,9 | 0,0 ± 0,5 | −2,0 (5,4/7,4) | +12,2 | 0,50 (0,50) | 0,22 | 19–33 |
+| `sqrtn` | +46,9 ± 2,5 | −4,6 ± 1,0 | −29,9 ± 4,1 (9,5/39,4) | +12,4 | 1,00 (1,19) | 0,15 | 6–20 |
+| física antigua (PS1-sqrtn) | +50,9 | — | −37 (10/47) | — | 1 (1,18–1,24) | 0,04–0,08 | 1 |
+
+**Lectura**
+- **La caída de §15.6 era la escala, no el arreglo del fallo.** Con `sqrtn` y la capacidad respetada vuelven la ayuda
+  y el daño de antes, y la norma antes de proyectar es la misma (1,19). Las pilas por encima de la capacidad apenas
+  añadían fuerza.
+- **En el sustituto, las dos escalas dejan el mismo neto (+12).** `sqrtn` cambia más ayuda por mucho más daño fuera.
+- **Con `sqrtn` la población vuelve al techo de la proyección.** Además, pierde especies (6–20, frente a 28–37 sin
+  pago) y deriva hacia un solo signo (a>0 0,15), aunque menos que con la física antigua.
+- **Con `sqrtn`, influencia τ0,2 rescata menos en las tablas pero daña mucho menos fuera** (+21,8 / −1,4 / −3,1, neto
+  +17,3).
+
+### 15.8 `sqrtn` en el sustituto con las semillas 1 y 2: el despegue (02/12/2026)
+
+Juez exacto, generación libre, neto por mundo, brazo influencia τ0 (entre paréntesis, rescatadas/dañadas):
+
+| semilla | tablas, 1.º | tablas, 2.º | fuera | \|w\| (raw) a los 2000 ticks | a>0 | especies |
+|---|---|---|---|---|---|---|
+| 0 | +46,9 ± 2,5 | −4,6 ± 1,0 | −29,9 ± 4,1 (9,5/39,4) | 1,00 (1,19) | 0,15 | 6–20 |
+| 1 | +6,2 ± 1,3 | −0,4 ± 0,6 | −2,5 ± 1,3 (4,8/7,2) | 0,80 (0,80) | 0,30 | 22–36 |
+| 2 | +9,6 ± 1,8 | +0,1 ± 0,8 | +1,8 ± 2,2 (8,6/6,9) | 0,92 (0,92) | 0,59 | 23–33 |
+
+Los controles (sin pago, barajado) son parecidos en las tres semillas: unos 2–3,5 en las tablas preguntadas primero.
+
+**Las semillas 1 y 2 no repiten la 0. La diferencia es de calendario: es un despegue.**
+- En la semilla 0, |w| sube despacio hasta ~0,9 hacia el tick 1000. A partir de ahí, en ~700 ticks:
+  - los rescates por tick en las tablas pasan de ~13 a ~55;
+  - el daño fuera se triplica;
+  - la norma toca 1 y la proyección empieza a actuar;
+  - los signos se van al negativo y las especies caen.
+- Las semillas 1 y 2 suben más despacio (0,80 y 0,92 a los 2000 ticks) y no han despegado. Su ayuda es la de la
+  semilla 0 antes del despegue.
+- El signo dominante no lo fija la selección. En la semilla 2 gana el positivo (a>0 0,59), en la 0 el negativo.
+
+**Lectura.** La ayuda grande de las tablas, y el daño grande fuera, aparecen cuando la fuerza escrita cruza un umbral
+(~0,9–1) en el que muchos tokens de Qwen cambian. La física antigua llegaba antes porque las pilas por encima de la
+capacidad daban norma > 1 desde el principio. Así, el resultado de una semilla en un momento fijo (2000 ticks) mezcla
+dos cosas: si ha despegado y qué ha seleccionado el crédito. Para comparar créditos hay que hacerlo en poblaciones
+despegadas, o medir el despegue como resultado en sí.
+
+### 15.9 Las semillas 1 y 2 no despegan en 4000 ticks; lo que comparten los mundos (03/12/2026)
+
+Continuación de 2000 ticks en el sustituto, cada brazo desde sí mismo (`runs/parasite-r3-s{1,2}-ps1-sqrtn-c` y sus
+juicios). Brazo influencia τ0 al final, con el juez exacto (generación libre, neto por mundo):
+
+| semilla | tablas, 1.º | tablas, 2.º | fuera (rescatadas/dañadas) | \|w\| (raw) | a>0 | especies |
+|---|---|---|---|---|---|---|
+| 1 | +11,9 ± 1,7 | −2,2 ± 0,5 | −3,8 ± 2,2 (7,2/11,0) | 0,92 (0,93) | 0,17 | 19–35 |
+| 2 | +7,9 ± 3,2 | −1,2 ± 1,1 | −2,1 ± 2,1 (8,6/10,8) | 0,97 (0,99) | 0,64 | 12–31 |
+
+Ninguna despega. Los rescates por tick siguen en 7–16, cuando la semilla 0 llegó a ~55.
+
+**Esto corrige la lectura de §15.8.** La fuerza sola no explica el despegue: la semilla 2 lleva 2000 ticks con |w| ≈
+0,95–0,97 sin despegar. En cambio, en la semilla 0 despegaron los 8 mundos (38–55 rescatados cada uno) y en las
+semillas 1 y 2 ninguno de los 16. Así que el despegue depende de algo que los mundos de una semilla comparten.
+
+**Qué comparten.** En R1 cada mundo recibió su propia población inicial: neuronas, etiquetas de especie y códigos. Pero
+los mapas de las 16 especies iniciales (las filas 0..15 de W0, U y V) se sacan una sola vez por semilla y son los mismos
+en todos los mundos y brazos. Los mapas son el genoma de partida, y la selección sólo escoge entre especies y códigos
+sobre ellos. Por tanto, para lo que depende de ese genoma, la unidad de réplica es la semilla y no el mundo. La
+estadística por mundo de §15.2 y §15.6 sigue valiendo para comparar brazos dentro de una semilla, pero no para
+generalizar a otros puntos de partida.
+
+**Corrección propuesta (R1b).** Que cada mundo j tenga sus propios mapas iniciales: los identificadores
+j·16 … j·16+15, con filas propias, compartidos entre brazos para que sigan pareados. Así, cada semilla da 8 puntos de
+partida independientes, y la frecuencia del despegue se puede medir por mundo.

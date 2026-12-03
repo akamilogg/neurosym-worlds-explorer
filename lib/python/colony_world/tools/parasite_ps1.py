@@ -38,7 +38,16 @@ Credit "divergence" (§13, D1): every verdict change is shared by whoever pushed
 alone's d = logit(the world's token) - logit(its own) at the first step where their free generations part
 (parasite_divergence), its G from one backward of the host alone per new (question, step, pair), cached - in
 proportion to c_i = f a_i s_l G^d[l_i, n_i] > 0: +kappa for a rescue, -kappa for a damage (--arm-set d).
-Every run saves its state (state.pt) at every log and at the end, for a later start.
+Every run saves its state (state.pt) at every log and at the end, for a later start, with its random generators.
+R1 (§15.3, §15.5): each neuron holds at most --node-cap parasites, enforced for births (the parent's neuron or a
+neighbour's with room, else no birth) and moves (in a random order against the updated occupancy); the ids of extinct
+species are recycled (with new maps), so speciation never stops; the mate is local (same world and species, on the
+parent's neuron or a neighbour's; else a clone with mutation); each world j of an arm starts from its own population,
+the same j in every arm; --write-scale sqrtn-cap divides by sqrt(node_cap * parasites of the layer). The measures add
+the cosine projected on the rows of W_down (what Qwen sees) and the share of the write outside them, the norm before the
+projection, the share of positive writers, the most crowded neuron; the exact tallies are per window.
+R2: in an exact life, only the worlds paid by their own verdict (full or niche) are served to the host; the host
+alone's answer to each development question is computed once and kept.
 Usage: parasite_ps1.py <out_dir> [--ticks 2000] [--worlds-per-arm 8] [--n-max 4096] [--write-scale cap|sqrtn]
        parasite_ps1.py <out_dir> --verdict exact --resume runs/parasite-ps1-sqrtn2/state.pt --write-scale sqrtn
                        --ticks 300 --log-every 25
@@ -74,6 +83,58 @@ ARMS_D = [  # D1 (§13.5): all from PSx's "influence, tau 0" worlds
     ("shuffled (yoked to divergence, tau 0)", "divergence", 0., "shuffled", "influence, tau 0"),
     ("no pay", "influence", 0., "none", "influence, tau 0"),
 ]
+ARMS_R3 = [  # R3 (§15.5): all from the surrogate run's "influence, tau 0" worlds, world j from its world j
+    ("divergence, tau 0", "divergence", 0., "full", "influence, tau 0"),
+    ("influence, tau 0", "influence", 0., "full", "influence, tau 0"),
+    ("niche-only (divergence, tau 0)", "divergence", 0., "niche", "influence, tau 0"),
+    ("shuffled (yoked to divergence, tau 0)", "divergence", 0., "shuffled", "influence, tau 0"),
+    ("no pay", "influence", 0., "none", "influence, tau 0"),
+]
+ARMS_L1 = [  # SPEC-PARASITOS-APRENDIZAJE §5: + learning in life (none / baldwin / lamarck), tasks (mixed / blocks)
+    ("darwin (a)", "influence", 0., "full", None, "none", "mixed"),
+    ("baldwin (a)", "influence", 0., "full", None, "baldwin", "mixed"),
+    ("lamarck (a)", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("darwin (b)", "influence", 0., "full", None, "none", "blocks"),
+    ("baldwin (b)", "influence", 0., "full", None, "baldwin", "blocks"),
+    ("lamarck (b)", "influence", 0., "full", None, "lamarck", "blocks"),
+]
+
+
+def learn_of(arm):
+    return arm[5] if len(arm) > 5 else "none"
+
+
+def tasks_of(arm):
+    return arm[6] if len(arm) > 6 else "mixed"
+
+
+ARMS_F1 = [  # COMPOSICION §3, F1: populations that learn one task each (Lamarck), and the reference
+    ("lamarck, tables", "influence", 0., "niche", None, "lamarck", "mixed"),
+    ("lamarck, competent", "influence", 0., "outside", None, "lamarck", "mixed"),
+    ("lamarck, both", "influence", 0., "full", None, "lamarck", "mixed"),
+]
+ARMS_F2 = [  # COMPOSICION §3, F2: a joint life, all fully paid, from parasite_fuse.py's state
+    ("fused", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("tables alone", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("competent alone", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("both", "influence", 0., "full", None, "lamarck", "mixed"),
+]
+
+
+def form_of(arm):
+    """L1f (APRENDIZAJE §13): its learning sees an exact sample per episode, credited by the divergence."""
+    return len(arm) > 7 and arm[7] == "form"
+
+
+ARMS_L1F = [  # APRENDIZAJE §13: the learning of the last two sees the exact free generation once per episode
+    ("darwin (a)", "influence", 0., "full", None, "none", "mixed"),
+    ("baldwin (a)", "influence", 0., "full", None, "baldwin", "mixed"),
+    ("lamarck (a)", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("baldwin (a, form)", "influence", 0., "full", None, "baldwin", "mixed", "form"),
+    ("lamarck (a, form)", "influence", 0., "full", None, "lamarck", "mixed", "form"),
+]
+
+
 ARMS_X = [  # PSx: paid by the exact verdict, each from the surrogate run's matching arm
     ("influence, tau 0", "influence", 0., "full", "influence, tau 0"),
     ("influence+form, tau 0", "influence+form", 0., "full", "influence, tau 0"),
@@ -83,34 +144,180 @@ ARMS_X = [  # PSx: paid by the exact verdict, each from the surrogate run's matc
      "shuffled (yoked to influence, tau 0.2)"),
     ("no pay", "influence", .2, "none", "no pay"),
 ]
-P_IN, P_OUT, K = 6, 3, 64  # percepts, outputs, code length
+ARMS_P1 = [  # COMPOSICION §8: F1 with and without the perception of the own neuron, paired world by world
+    ("lamarck, tables", "influence", 0., "niche", None, "lamarck", "mixed"),
+    ("lamarck, competent", "influence", 0., "outside", None, "lamarck", "mixed"),
+    ("lamarck, both", "influence", 0., "full", None, "lamarck", "mixed"),
+    ("lamarck, tables, perceives", "influence", 0., "niche", None, "lamarck", "mixed", "", "own"),
+    ("lamarck, competent, perceives", "influence", 0., "outside", None, "lamarck", "mixed", "", "own"),
+    ("lamarck, both, perceives", "influence", 0., "full", None, "lamarck", "mixed", "", "own"),
+]
+ARMS_P2 = [x + ("", "own") for x in ARMS_F2]  # F2 from the perceiving F1 populations
+ARMS_S1 = [  # COMPOSICION §13: B (from scratch, perceiving, Lamarck) on a frozen host: Qwen + A_j, or Qwen alone;
+    # the surrogate's margin at that host: of its free generation, or forced
+    ("stacked, free", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "A", "free"),
+    ("stacked, free, C only", "influence", 0., "outside", None, "lamarck", "mixed", "", "own", "A", "free"),
+    ("stacked, forced", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "A", "forced"),
+    ("alone, free", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "qwen", "free"),
+]
 
 
-def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H, threshold):
+def host_of(arm):
+    """COMPOSICION §13: the arm's host and margin: ("cache", "forced") - Qwen alone, the G cache - by default."""
+    return (arm[9], arm[10]) if len(arm) > 10 else ("cache", "forced")
+
+
+P_IN, P_OUT, K = 6, 3, 64  # percepts (without the question's), outputs, code length
+S_MAX_DEFAULT = 4096  # species ids (rows of the maps)
+
+
+def decide_parasites(nd, w_of, E_, age_, sp, cd, field, nbr, cw, W0, U, V, L, H, threshold, grad=False, xq=None):
     """Per individual (its neuron nd, world w_of, energy, age, species, code): its write a, its chance to move, its pull
-    towards the neighbours' field (the generated map W(s, c) = W0(s) + sum_k c_k u_k(s) v_k(s)^T on its percepts)."""
+    towards the neighbours' field (the generated map W(s, c) = W0(s) + sum_k c_k u_k(s) v_k(s)^T on its percepts).
+    grad: also da/dc (n, K) = (1 - a^2) U(s)_{k,0} (V(s)_k . p), the write's derivative in its own code
+    (SPEC-PARASITOS-APRENDIZAJE §4).
+    Maps with P_IN + 1 columns have a seventh percept, its own neuron's activation on the question (COMPOSICION §7-§8);
+    the move and the pull see it as 0. xq (n, Q), that percept on each question (0 for a world that does not perceive):
+    the write becomes (n, Q), a_q = tanh(alpha + beta x_q), the map being linear in its percepts; with grad, instead of
+    da/dc the pieces (U0, vp, vx), each (n, K), with da_q/dc = (1 - a_q^2) U0 (vp + vx x_q)."""
     fh = field[w_of, nd]
     fn = (field[w_of[:, None], nbr[nd]] * cw[nd]).sum(1)
     p = torch.stack([torch.ones_like(fh), E_ / threshold, age_ / 50., (nd // H).float() / L,
                      torch.tanh(fh), torch.tanh(fn)], 1)  # (n, P)
+    sees = V.shape[2] > P_IN
+    if sees:
+        p = torch.cat([p, torch.zeros_like(fh)[:, None]], 1)  # x = 0
     vp = torch.einsum("nkp,np->nk", V[sp], p)  # (n, K)
     o = torch.einsum("nop,np->no", W0[sp], p) + torch.einsum("nko,nk->no", U[sp], cd * vp)
-    return torch.tanh(o[:, 0]), torch.sigmoid(o[:, 1] - 2.), o[:, 2]
+    a = torch.tanh(o[:, 0])
+    res = (torch.sigmoid(o[:, 1] - 2.), o[:, 2])
+    if xq is None:
+        return (a,) + res + ((1 - a ** 2)[:, None] * U[sp][:, :, 0] * vp,) if grad else (a,) + res
+    U0 = U[sp][:, :, 0]
+    vx = V[sp][:, :, P_IN] if sees else torch.zeros_like(vp)
+    beta = (W0[sp][:, 0, P_IN] if sees else torch.zeros_like(fh)) + (U0 * cd * vx).sum(1)
+    aq = torch.tanh(o[:, 0, None] + beta[:, None] * xq)
+    return (aq,) + res + ((U0, vp, vx),) if grad else (aq,) + res
 
 
-def world_writes(av, nd, wi, Wn, L, H, sqrtn):
-    """(Wn, L * H) the worlds' writes, each layer held to norm 1, and (Wn, L) each layer's scale of its parasites' a
-    (with sqrtn, 1 / sqrt(the parasites of its layer and world) times the projection's)."""
+def influence_rate(v, s_pos, s_neg):
+    """The influence credit's pay, linearized in each contribution c_i with the shares' sums S constant
+    (APRENDIZAJE §4, corrected 03/12/2026 in COMPOSICION §11): a rescue pays kappa c_i / S+ to those with c_i > 0, a
+    damage pays kappa c_i / S- (a charge: c_i < 0) to those with c_i < 0; both grow with c_i, so dJ/dc_i = kappa |v| / S.
+    (The earlier v / S rewarded pushing a damage further down.) v, s_pos, s_neg: (n, Q)."""
+    S = torch.where(v > 0, s_pos, torch.where(v < 0, s_neg, torch.zeros_like(v)))
+    return torch.where(S > 0, v.abs() / S.clamp_min(1e-12), torch.zeros_like(v))
+
+
+def perceives(arm):
+    """COMPOSICION §7-§8: its parasites perceive their own neuron on the question."""
+    return len(arm) > 8 and arm[8] == "own"
+
+
+def initial_world(seed, j, n0, species, NODES, dev, per_world_maps=True, p_in=P_IN):
+    """World j's start (§15.5, SPEC-PARASITOS-APRENDIZAJE §3, R1b): n0 parasites on distinct neurons, their species
+    and codes, and - with per_world_maps - its own species ids j * species .. j * species + species - 1 and their maps
+    (W0, U, V rows), all from its own generator; the same j gives the same start in every arm. Without per_world_maps
+    the ids are 0 .. species - 1 and the maps are left to the seed's (shared by every world: R1)."""
+    gj = torch.Generator(device=dev).manual_seed(seed * 100003 + 7919 * (j + 1))
+    init_node = torch.randperm(NODES, device=dev, generator=gj)[:n0]
+    init_sp = torch.randint(0, species, (n0,), device=dev, generator=gj)
+    init_code = torch.rand(n0, K, device=dev, generator=gj) * 2 - 1
+    if not per_world_maps:
+        return init_node, init_sp, init_code, None
+    maps = (torch.randn(species, P_OUT, p_in, device=dev, generator=gj) / math.sqrt(p_in),
+            torch.randn(species, K, P_OUT, device=dev, generator=gj) / math.sqrt(K),
+            torch.randn(species, K, p_in, device=dev, generator=gj) / math.sqrt(p_in))
+    return init_node, init_sp + j * species, init_code, maps
+
+
+def world_writes(av, nd, wi, Wn, L, H, sqrtn, per_node=1, with_raw=False):
+    """(Wn, L * H) the worlds' writes, each layer held to norm 1, and (Wn, L) each layer's scale of its parasites' a.
+    sqrtn: 1 / sqrt(per_node * the parasites of its layer and world) times the projection's. With per_node = the
+    neuron's capacity (--write-scale sqrtn-cap, §15.5), a layer reaches norm 1 only with every occupied neuron full
+    and every parasite writing the same sign at full strength, so the projection never acts and the strength is the
+    population's. with_raw: also (Wn, L) each layer's norm before the projection."""
     dev = av.device
     lw = wi * L + nd // H
     pre = torch.ones(Wn * L, device=dev)
     if sqrtn:
         cnt = torch.zeros(Wn * L, device=dev).index_add_(0, lw, torch.ones_like(av))
-        pre = 1 / cnt.clamp_min(1).sqrt()
+        pre = 1 / (per_node * cnt.clamp_min(1)).sqrt()
     wv = torch.zeros(Wn * L * H, device=dev).index_add_(0, wi * L * H + nd, av * pre[lw]).view(Wn, L, H)
     nrm = wv.norm(dim=2, keepdim=True)
     proj = torch.where(nrm > 1, 1 / nrm.clamp_min(1e-12), torch.ones_like(nrm)).view(Wn * L)
-    return (wv * proj.view(Wn, L, 1)).view(Wn, L * H), (pre * proj).view(Wn, L)
+    res = (wv * proj.view(Wn, L, 1)).view(Wn, L * H), (pre * proj).view(Wn, L)
+    return res + (nrm.view(Wn, L),) if with_raw else res
+
+
+def learning_summary(st, code, code0, mask):
+    """A learning arm's window (APRENDIZAJE §6, 2 and 6): updates, the median |delta c| of an update, the mean
+    coherence (cosine of consecutive updates) - mixed tasks, the same family again, another family - and the median
+    |c - c0| of the living."""
+    def cat(k):
+        return torch.cat(st[k]) if st[k] else torch.zeros(0)
+    nan = float("nan")
+    dcn, dcr, drift = cat("dc_norm"), cat("dc_raw"), (code[mask] - code0[mask]).norm(dim=1)
+    return dict(updates=st["updates"], dc_median=float(dcn.median()) if len(dcn) else nan,
+                dc_raw_median=float(dcr.median()) if len(dcr) else nan,
+                clipped=float((dcr > dcn + 1e-6).float().mean()) if len(dcr) else nan,
+                **{k: float(cat(k).mean()) if len(cat(k)) else nan for k in ("coh_mixed", "coh_same", "coh_diff")},
+                drift_median=float(drift.median()) if len(drift) else nan)
+
+
+def place(keys, occ, cap):
+    """Requests for room (key = world * NODES + neuron), in the order given: each is accepted while its neuron's
+    occupancy plus the requests accepted ahead of it stays below cap (§15.3). occ is updated with the accepted ones.
+    Returns the accepted mask."""
+    if len(keys) == 0:
+        return torch.zeros(0, dtype=torch.bool, device=keys.device)
+    order = torch.argsort(keys, stable=True)
+    ks = keys[order]
+    rank = torch.arange(len(ks), device=keys.device) - torch.searchsorted(ks, ks)
+    ok = torch.empty(len(ks), dtype=torch.bool, device=keys.device)
+    ok[order] = (occ[ks] + rank) < cap
+    occ.index_add_(0, keys[ok], torch.ones(int(ok.sum()), device=keys.device, dtype=occ.dtype))
+    return ok
+
+
+def free_species(spc_alive, k, s_max):
+    """k species ids that no living individual of any world carries (extinct or never used), lowest first; fewer if
+    there are not enough (§15.3: the ids are recycled, so speciation never stops)."""
+    used = torch.zeros(s_max, dtype=torch.bool, device=spc_alive.device)
+    used[spc_alive] = True
+    return (~used).nonzero().squeeze(1)[:k]
+
+
+def local_mates(parents, node, wid, spc, ready, nbr, NODES, cap, gen):
+    """For each parent, a mate: a ready individual of the same world and species on the parent's neuron or a
+    neighbour's (as world.py's local crossing), chosen at random; the parent itself where there is none (cloning with
+    mutation). The candidates are read from a table of each neuron's occupants (at most cap, §15.3)."""
+    dev = parents.device
+    live = ready.nonzero().squeeze(1)
+    keys = wid[live] * NODES + node[live]
+    order = torch.argsort(keys, stable=True)
+    ks, lv = keys[order], live[order]
+    rank = torch.arange(len(ks), device=dev) - torch.searchsorted(ks, ks)
+    keep = rank < cap
+    table = torch.full(((int(wid.max()) + 1) * NODES * cap,), -1, dtype=torch.long, device=dev)
+    table[ks[keep] * cap + rank[keep]] = lv[keep]
+    table = table.view(-1, cap)
+    nb = torch.cat([node[parents][:, None], nbr[node[parents]]], 1)  # (n, 1 + K)
+    cand = table[wid[parents][:, None] * NODES + nb].view(len(parents), -1)  # (n, (1 + K) * cap)
+    safe = cand.clamp_min(0)
+    ok = (cand >= 0) & (cand != parents[:, None]) & (spc[safe] == spc[parents][:, None]) & \
+         (wid[safe] == wid[parents][:, None])
+    score = torch.where(ok, torch.rand(cand.shape, device=dev, generator=gen), torch.full_like(cand, -1., dtype=torch.float))
+    pick = cand.gather(1, score.argmax(1, keepdim=True)).squeeze(1)
+    has = ok.any(1)
+    return torch.where(has, pick, parents), has
+
+
+def midranks_fast(x):
+    """Ranks of x (1-D) with ties sharing their mean rank, by sorting (es.midranks, without its n x n memory)."""
+    vals, inv, cnt = torch.unique(x, return_inverse=True, return_counts=True)
+    below = torch.cumsum(cnt, 0) - cnt
+    return (below + (cnt - 1) / 2.)[inv].float()
 
 
 def graph(lo, L, H, dev):
@@ -128,8 +335,9 @@ def graph(lo, L, H, dev):
 def spearman(x, y):
     if len(x) < 3:
         return float("nan")
-    rx = torch.tensor(x).argsort().argsort().float()
-    ry = torch.tensor(y).argsort().argsort().float()
+    rx, ry = midranks_fast(torch.tensor(x)), midranks_fast(torch.tensor(y))
+    if rx.std() == 0 or ry.std() == 0:
+        return float("nan")
     return float(torch.corrcoef(torch.stack([rx, ry]))[0, 1])
 
 
@@ -148,6 +356,8 @@ def main():
     ap.add_argument("--f", type=float, default=1.0)
     ap.add_argument("--ticks", type=int, default=2000)
     ap.add_argument("--batch", type=int, default=12)
+    ap.add_argument("--tables-batch", type=int, default=-1,
+                    help="tables among the batch's questions (default half; COMPOSICION §11: 0 for a competent-only batch)")
     ap.add_argument("--kappa", type=float, default=300., help="energy per rescue (and per damage) of a world")
     ap.add_argument("--basal", type=float, default=2400., help="a world's basal income per tick, shared by the living")
     ap.add_argument("--metabolism", type=float, default=1.)
@@ -156,15 +366,24 @@ def main():
     ap.add_argument("--sigma", type=float, default=.1)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--write-scale", default="cap", choices=("cap", "sqrtn"))
+    ap.add_argument("--write-scale", default="cap", choices=("cap", "sqrtn", "sqrtn-cap"))
     ap.add_argument("--verdict", default="surrogate", choices=("surrogate", "exact"))
     ap.add_argument("--resume", default="", help="a saved state.pt to start from (each arm from its source arm)")
     ap.add_argument("--max-new", type=int, default=8)
-    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d"),
-                    help="ps: ARMS, x: ARMS_X, d: ARMS_D (default: x with --verdict exact, else ps)")
+    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "s1"),
+                    help="ps: ARMS, x: ARMS_X, d: ARMS_D, r3: ARMS_R3 (default: x with --verdict exact, else ps)")
     ap.add_argument("--same-arm", action="store_true",
                     help="with --resume, each arm starts from the arm of its own name (a continuation)")
     ap.add_argument("--gcache-max", type=int, default=6000, help="divergence G kept (about 100 KB each)")
+    ap.add_argument("--maps", default="per-world", choices=("per-world", "shared"),
+                    help="the initial species' maps: each world its own (R1b) or the seed's for all (R1)")
+    ap.add_argument("--episode", type=int, default=10, help="ticks per learning episode and per block (APRENDIZAJE §4)")
+    ap.add_argument("--eta", type=float, default=1.0, help="the learning step on the episode's gradient")
+    ap.add_argument("--step-clip", type=float, default=.5, help="the largest |delta c| per episode")
+    ap.add_argument("--percept", default=os.path.join(root, "runs", "parasite-embed-diag", "embeddings.pt"),
+                    help="the own neuron's activations per question (parasite_embed_diag.py), for the arms that perceive")
+    ap.add_argument("--host-dir", default=os.path.join(root, "runs", "parasite-stack"),
+                    help="COMPOSICION §13: parasite_free_margin.py's hosts (qwen/qwen.pt, hostA/world<j>.pt)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
@@ -195,7 +414,11 @@ def main():
     from parasite_world.__main__ import load
     model, tok = load(Path(root) / "runs" / ".models" / "qwen05", torch.float32)
     B64 = row_space_bases(model, list(range(lo, hi)), 64, b1["seed"], dev)
-    if a.verdict == "exact":
+    with torch.no_grad():  # an orthonormal basis of each layer's rows of W_down: what Qwen sees of a write (§15.1, 7)
+        Qrow = torch.stack([torch.linalg.qr(model.model.layers[li].mlp.down_proj.weight.float().T)[0]
+                            for li in range(lo, hi)])  # (L, H, d)
+    need_exact = a.verdict == "exact" or a.arm_set == "l1f"
+    if need_exact:
         from colony_world.host_link import Conduits
         from colony_world.tools.host_b1 import Writer
         from colony_world.tools.parasite_judge import exact_one_shared as exact_one
@@ -230,12 +453,62 @@ def main():
     KN = nbr.shape[1]
     layer_of = torch.arange(NODES, device=dev) // H
     # arms and worlds
-    pool = {"ps": ARMS, "x": ARMS_X, "d": ARMS_D}[a.arm_set or ("x" if a.verdict == "exact" else "ps")]
+    pool = {"ps": ARMS, "x": ARMS_X, "d": ARMS_D, "r3": ARMS_R3, "l1": ARMS_L1, "l1f": ARMS_L1F, "f1": ARMS_F1, "f2": ARMS_F2,
+            "p1": ARMS_P1, "p2": ARMS_P2, "s1": ARMS_S1}[
+        a.arm_set or ("x" if a.verdict == "exact" else "ps")]
     assert a.verdict == "exact" or not any(x[1] == "divergence" for x in pool), "divergence needs --verdict exact"
     sel = [int(x) for x in a.arms.split(",")] if a.arms else list(range(len(pool)))
     arms = [pool[i] for i in sel]
+    learns = [learn_of(x) != "none" for x in arms]
+    assert all(x[1] == "influence" and x[3] in ("full", "niche", "outside") for x, l_ in zip(arms, learns) if l_), \
+        "learning in life: influence credit, paid by its own verdict (APRENDIZAJE §5, COMPOSICION §3)"
+    assert a.verdict == "surrogate" or all(tasks_of(x) == "mixed" for x in arms), "blocks: surrogate only for now"
+    forms = [form_of(x) for x in arms]
+    assert all(learn_of(x) != "none" and tasks_of(x) == "mixed" for x, f_ in zip(arms, forms) if f_), \
+        "the form sample: learners on mixed tasks (APRENDIZAJE §13)"
+    assert a.verdict == "surrogate" or not any(forms), "the form sample is for a surrogate life"
+    sees = [perceives(x) for x in arms]
+    assert not any(sees) or (a.verdict == "surrogate" and not any(forms)),         "the perception: a surrogate life for now (the judge is exact)"
     Wn = len(arms) * a.worlds_per_arm
     arm_of = torch.tensor([i for i in range(len(arms)) for _ in range(a.worlds_per_arm)], device=dev)
+    # COMPOSICION §13: each world's host and the surrogate's margin there; combo 0 is the G cache (Qwen, forced)
+    LGh, Lm0h, RGh, Rm0h = [LG.half()], [Lm0], [RG.half()], [Rm0]
+    combos = {("cache", "forced", None): 0}
+    comb_w = torch.zeros(Wn, dtype=torch.long, device=dev)
+    host_meta = {}
+
+    def host_file(kind, j):
+        f_ = Path(a.host_dir) / ("qwen" if kind == "qwen" else "hostA") / ("qwen.pt" if kind == "qwen" else f"world{j}.pt")
+        return torch.load(f_, weights_only=False)
+    for w in range(Wn):
+        kind, mg = host_of(arms[int(arm_of[w])])
+        if kind == "cache":
+            continue
+        j = None if kind == "qwen" else w % a.worlds_per_arm
+        key = (kind, mg, j)
+        if key not in combos:
+            hf = host_file(kind, j)
+            host_meta[j] = dict(base_run=hf["base_run"], base_arm=hf["base_arm"])
+            for part, gl, ml, ids in (("life", LGh, Lm0h, list(data["life tables"]["id"]) + list(data["life outside"]["id"])),
+                                      ("reserved", RGh, Rm0h, list(data["reserved tables"]["id"]) + list(
+                                          data["reserved outside"]["id"]))):
+                x = hf[part]
+                assert x["ids"] == ids, "the host's questions must be the cache's"
+                G_ = x[f"G_{mg}"].view(len(ids), -1).to(dev)
+                m_ = x[f"m_{mg}"].to(dev)
+                if mg == "free":  # right in free: m >= 0 is its frailest step's gap; wrong: m <= 0; unreadable: inert
+                    rt, ok = x["right"].to(dev), x["valid"].to(dev)
+                    m_ = torch.where(rt, m_.clamp_min(1e-4), m_.clamp_max(-1e-4))
+                    m_ = torch.where(ok, m_, (rt.float() * 2 - 1) * 1e-4)
+                    G_ = G_ * ok[:, None].half()
+                gl.append(G_.half())
+                ml.append(m_.float())
+            combos[key] = len(LGh) - 1
+            log(f"  host {key}: right in free (life) {int(hf['life']['right'].sum())}/{len(Lm0)}, margin > 0 "
+                f"{int((Lm0h[-1] > 0).sum())}")
+        comb_w[w] = combos[key]
+    LGh, Lm0h, RGh, Rm0h = torch.stack(LGh), torch.stack(Lm0h), torch.stack(RGh), torch.stack(Rm0h)
+    del LG, RG
     # a shuffled world pays its paired world's vector: the arm fully paid with the same credit and tau
     sh = next((x for x in arms if x[3] == "shuffled"), None)
     ref_arm = None if sh is None else next(
@@ -245,10 +518,26 @@ def main():
     T = Wn * N
     g0 = torch.Generator(device=dev).manual_seed(a.seed)
     # the species' generated maps: W0 (S, O, P), U (S, K, O), V (S, K, P); new species draw new rows
-    S_MAX = 4096
-    W0 = torch.randn(S_MAX, P_OUT, P_IN, device=dev, generator=g0) / math.sqrt(P_IN)
+    S_MAX = S_MAX_DEFAULT
+    p_in = P_IN + 1 if any(sees) else P_IN  # the question's percept: a seventh column for every species
+    W0 = torch.randn(S_MAX, P_OUT, p_in, device=dev, generator=g0) / math.sqrt(p_in)
     U = torch.randn(S_MAX, K, P_OUT, device=dev, generator=g0) / math.sqrt(K)
-    V = torch.randn(S_MAX, K, P_IN, device=dev, generator=g0) / math.sqrt(P_IN)
+    V = torch.randn(S_MAX, K, p_in, device=dev, generator=g0) / math.sqrt(p_in)
+    perc_w = torch.tensor([perceives(arms[int(k)]) for k in arm_of], device=dev).float()  # (Wn,)
+    Xl = Xr = None
+    if any(sees):  # the own neuron's down_proj input at the prompt's last token, z-scored on the development set
+        emb = torch.load(a.percept, weights_only=False)
+        assert emb["layers"] == b1["layers"], "the percept's layers must be the colony's"
+        assert emb["sets"]["life"]["ids"] == list(data["life tables"]["id"]) + list(data["life outside"]["id"])
+        assert emb["sets"]["reserved"]["ids"] == list(data["reserved tables"]["id"]) + list(
+            data["reserved outside"]["id"])
+        Xl = emb["sets"]["life"]["neuron_last"].float().reshape(len(Lm0), -1)
+        Xr = emb["sets"]["reserved"]["neuron_last"].float().reshape(len(Rm0), -1)
+        mu_x, sd_x = Xl.mean(0), Xl.std(0).clamp_min(1e-6)
+        Xl = ((Xl - mu_x) / sd_x).clamp(-3, 3).to(dev)
+        Xr = ((Xr.to(dev) - mu_x.to(dev)) / sd_x.to(dev)).clamp(-3, 3)
+        del emb
+        log(f"  the percept: {a.percept}, {tuple(Xl.shape)} development, {tuple(Xr.shape)} reserved")
     # state
     alive = torch.zeros(T, dtype=torch.bool, device=dev)
     node = torch.zeros(T, dtype=torch.long, device=dev)
@@ -257,22 +546,48 @@ def main():
     E = torch.zeros(T, device=dev)
     age = torch.zeros(T, device=dev)
     kids = torch.zeros(T, device=dev)
-    contrib = torch.zeros(T, device=dev)  # its lifetime direct contribution to the margins it served
+    earned = torch.zeros(T, device=dev)  # what its credit paid it over its life (signed; §15.5)
     lived = torch.zeros(T, device=dev)  # ticks lived in this run
     wid = torch.arange(T, device=dev) // N
-    # the same start in every world: n0 parasites at random neurons, `species` species, random codes
-    init_node = torch.randint(0, NODES, (a.n0,), device=dev, generator=g0)
-    init_sp = torch.randint(0, a.species, (a.n0,), device=dev, generator=g0)
-    init_code = (torch.rand(a.n0, K, device=dev, generator=g0) * 2 - 1)
-    for w in range(Wn):
-        s = slice(w * N, w * N + a.n0)
-        alive[s], node[s], spc[s], code[s], E[s] = True, init_node, init_sp, init_code, a.threshold / 2
-    next_species = a.species
+    # learning in life (APRENDIZAJE §4-§6): the code it was born with, the episode's gradient, whether it lived the
+    # whole episode, its last update
+    code0 = torch.zeros(T, K, device=dev)
+    gacc = torch.zeros(T, K, device=dev)
+    ep_full = torch.zeros(T, dtype=torch.bool, device=dev)
+    prev_dc = torch.zeros(T, K, device=dev)
+    learn_w = torch.tensor([{"none": 0, "baldwin": 1, "lamarck": 2}[learn_of(arms[int(k)])] for k in arm_of],
+                           device=dev)
+    block_w = torch.tensor([tasks_of(arms[int(k)]) == "blocks" for k in arm_of], device=dev)
+    fam_life = ["tables"] * n_tab + list(data["life outside"]["family"])
+    FAMS = ["tables"] + sorted(set(data["life outside"]["family"]))
+    fam_q = {f: torch.tensor([i for i, x in enumerate(fam_life) if x == f], device=dev) for f in FAMS}
+    fam_p = torch.tensor([.5] + [.5 / (len(FAMS) - 1)] * (len(FAMS) - 1))
+    gb = torch.Generator().manual_seed(a.seed + 3)  # the blocks' order, the same for every (b) arm
+    fam_now, fam_prev, fam_last_tick = None, None, {}
+    lstats = {i: dict(updates=0, dc_norm=[], dc_raw=[], coh_same=[], coh_diff=[], coh_mixed=[])
+              for i in range(len(arms))}
+    retention = {}  # (arm, family, episodes since it was last served) -> [net sum, ticks]
+    # world j of every arm starts from its own population (§15.5): n0 parasites on distinct neurons, `species`
+    # species, random codes; the same j in every arm, so the arms stay paired world by world
+    # R1b (SPEC-PARASITOS-APRENDIZAJE §3): with --maps per-world, its own initial species and their maps too
+    per_world_maps = a.maps == "per-world"
+    for j in range(a.worlds_per_arm):
+        init_node, init_sp, init_code, maps = initial_world(a.seed, j, a.n0, a.species, NODES, dev, per_world_maps,
+                                                            p_in)
+        if maps is not None:
+            ids_ = torch.arange(j * a.species, (j + 1) * a.species, device=dev)
+            W0[ids_], U[ids_], V[ids_] = maps
+        for k in range(len(arms)):
+            s = slice((k * a.worlds_per_arm + j) * N, (k * a.worlds_per_arm + j) * N + a.n0)
+            alive[s], node[s], spc[s], code[s], E[s] = True, init_node, init_sp, init_code, a.threshold / 2
+    next_species = a.species * (a.worlds_per_arm if per_world_maps else 1)
     field = torch.zeros(Wn, NODES, device=dev)
     if a.resume:  # each arm's worlds from its source arm's worlds, one by one; the species' maps as they were
         st = torch.load(a.resume, weights_only=False)
         assert st["n_max"] == N and st["write_scale"] == a.write_scale, "the start must share n-max and write-scale"
         W0, U, V = st["W0"].to(dev), st["U"].to(dev), st["V"].to(dev)
+        assert V.shape[2] == p_in or not any(sees), "the start's maps must have the percepts of this run's arms"
+        p_in = V.shape[2]
         next_species = st["next_species"]
         for k, arm in enumerate(arms):
             sk = st["arms"].index(arm[0] if a.same_arm else arm[4])
@@ -282,38 +597,86 @@ def main():
                 for name_, x_ in (("alive", alive), ("node", node), ("spc", spc), ("code", code), ("E", E),
                                   ("age", age)):
                     x_[d_] = st[name_][s_].to(dev)
+                code0[d_] = st["code0"][s_].to(dev) if "code0" in st else code[d_]
                 field[w] = st["field"][ws_].to(dev)
         log(f"  started from {a.resume} (its tick {st.get('tick', '?')}): "
             + ", ".join(f"{arm[0]} <- {arm[0] if a.same_arm else arm[4]}" for arm in arms))
+    if not a.resume:
+        code0.copy_(code)
+    ep_full.copy_(alive)  # the first episode starts now
     gcache, g_stats = {}, dict(new=0, used=0, no_divergence=0)
+    hcache = {}  # R2: the host alone's (forced, free, tokens) per development question
     tally = torch.zeros(Wn, 5, device=dev)  # served: rescues, damages of the margin, damages of form, outside dmg
     records = {i: [] for i in range(len(arms))}  # tensors (lifetime contribution per tick, children) at death
     births = torch.zeros(len(arms), device=dev)
+    new_species = 0
     history = []
     gq = torch.Generator().manual_seed(a.seed + 1)
     gr = torch.Generator(device=dev).manual_seed(a.seed + 2)
+    if a.resume and "gq" in st:  # continue the questions and the chance where the start left them (§15.1, 8)
+        gq.set_state(st["gq"])
+        if a.same_arm and len(arms) == len(st["arms"]):
+            gr.set_state(st["gr"])
+    elif a.resume:  # an older state: at least do not repeat its sequence of questions
+        gq.manual_seed(a.seed + 1 + 1000003 * int(st.get("tick", 0)))
+        gr.manual_seed(a.seed + 2 + 1000003 * int(st.get("tick", 0)))
+    tally_prev, tick_prev = tally.clone(), 0
+    per_node = a.node_cap if a.write_scale == "sqrtn-cap" else 1
     t0 = time.time()
 
     def world_write(av, nd, wi):
         """(Wn, NODES) the worlds' writes, each layer held to norm 1, and per individual its scale (with
         --write-scale sqrtn, 1 / sqrt(the parasites of its layer and world) times the projection's)."""
-        return world_writes(av, nd, wi, Wn, L, H, a.write_scale == "sqrtn")
+        return world_writes(av, nd, wi, Wn, L, H, a.write_scale != "cap", per_node)
+
+    def reserved_writes(idx, keep=False, chunk=25):
+        """On the reserved questions, chunk by chunk (each write may depend on the question): the shifts (Wn, Qr),
+        the mean write (Wn, NODES), the mean per-layer norm and raw norm (Wn, L), the share of the write's energy that
+        varies with the question (Wn,), the share of positive writes (Wn,); with keep, each individual's write on its
+        neuron per question (n, Qr), a * scale, for the judge."""
+        Qr = len(Rm0)
+        nd_, wi_ = node[idx], wid[idx]
+        shift_ = torch.zeros(Wn, Qr, device=dev)
+        wsum, sq = torch.zeros(Wn, NODES, device=dev), torch.zeros(Wn, device=dev)
+        nrm_, raw_, pos_ = torch.zeros(Wn, L, device=dev), torch.zeros(Wn, L, device=dev), torch.zeros(Wn, device=dev)
+        A = torch.zeros(len(idx), Qr, dtype=torch.half, device=dev) if keep else None
+        for c0 in range(0, Qr, chunk):
+            qs = torch.arange(c0, min(c0 + chunk, Qr), device=dev)
+            aq_ = decide_q(idx, Xr, qs)[0]
+            wq_, sc_, rw_ = writes_q(aq_, nd_, wi_, with_raw=True)
+            shift_[:, qs] = a.f * (wq_ * RGh[comb_w[:, None], qs[None]].float()).sum(2)
+            wsum += wq_.sum(1)
+            sq += wq_.pow(2).sum(2).sum(1)
+            nrm_ += wq_.view(Wn, len(qs), L, H).norm(dim=3).sum(1)
+            raw_ += rw_.sum(1)
+            pos_.index_add_(0, wi_, (aq_ > 0).float().mean(1) * len(qs))
+            if keep:
+                A[:, qs] = (aq_ * sc_).half()
+            del wq_
+        wbar = wsum / Qr
+        var_share = 1 - wbar.pow(2).sum(1) * Qr / sq.clamp_min(1e-12)
+        return shift_, wbar, nrm_ / Qr, raw_ / Qr, var_share, pos_ / Qr, A
 
     def measure(tick):
         idx = alive.nonzero().squeeze(1)
         out_ = dict(tick=tick, arms={})
         if len(idx) == 0:
             return out_
-        dec = decide(idx)
-        wv, _ = world_write(dec[0], node[idx], wid[idx])
-        shift = a.f * wv @ RG.T  # (Wn, Q)
-        m = Rm0[None] + shift
-        res = ((m > 0) & (Rm0[None] <= 0)).float()
-        dam = ((m <= 0) & (Rm0[None] > 0)).float()
-        cos = {k: (torch.nn.functional.normalize(wv.view(Wn, L, H), dim=2) * u[None]).sum(2).mean(1)
+        shift, wv, wnorm_l, raw, qvar, pos_w, _ = reserved_writes(idx)
+        Rm0w = Rm0h[comb_w]  # (Wn, Qr) each world's host
+        m = Rm0w + shift
+        res = ((m > 0) & (Rm0w <= 0)).float()
+        dam = ((m <= 0) & (Rm0w > 0)).float()
+        pw = torch.einsum("wlh,lhd->wld", wv.view(Wn, L, H), Qrow)  # what Qwen sees of each write
+        cos = {k: (torch.nn.functional.normalize(pw, dim=2)
+                   * torch.nn.functional.normalize(torch.einsum("lh,lhd->ld", u, Qrow), dim=1)[None]).sum(2).mean(1)
                for k, u in refs.items()}
+        null = 1 - pw.pow(2).sum(2).sum(1) / wv.view(Wn, L, H).pow(2).sum(2).sum(1).clamp_min(1e-12)
+        occ_ = torch.zeros(Wn * NODES, device=dev).index_add_(0, wid[idx] * NODES + node[idx],
+                                                               torch.ones(len(idx), device=dev)).view(Wn, NODES)
+        assert int(occ_.max()) <= a.node_cap, f"a neuron holds {int(occ_.max())} > node_cap {a.node_cap}"
         occ_top = torch.zeros(Wn, device=dev).index_add_(0, wid[idx], top750[node[idx]].float())
-        wnorm = wv.view(Wn, L, H).norm(dim=2).mean(1)
+        wnorm = wnorm_l.mean(1)
         n_w = torch.zeros(Wn, device=dev).index_add_(0, wid[idx], torch.ones(len(idx), device=dev))
         for i, arm in enumerate(arms):
             ws = (arm_of == i)
@@ -324,58 +687,178 @@ def main():
                 cos={k: float(v[ws].mean()) for k, v in cos.items()},
                 in_top750=float((occ_top[ws] / n_w[ws].clamp_min(1)).mean()),
                 write_norm=float(wnorm[ws].mean()),
+                raw_norm=float(raw[ws].mean()), null_share=float(null[ws].mean()),
+                question_share=float(qvar[ws].mean()),
+                positive_share=float((pos_w[ws] / n_w[ws].clamp_min(1)).mean()),
+                max_occupancy=int(occ_[ws].max()),
+                species_per_world=[len(torch.unique(spc[idx][wid[idx] == w])) for w in ws.nonzero().squeeze(1).tolist()],
                 species=float(sum(len(torch.unique(spc[idx][wid[idx] == w])) for w in ws.nonzero().squeeze(1).tolist())
                               / max(int(ws.sum()), 1)))
         return out_
 
-    def decide(idx):
-        """Per living individual: its write a, its chance to move, its pull towards the neighbours' field."""
+    def decide(idx, grad=False):
+        """Per living individual: its write a, its chance to move, its pull towards the neighbours' field (and with
+        grad, da/dc)."""
         return decide_parasites(node[idx], wid[idx], E[idx], age[idx], spc[idx], code[idx], field, nbr, cw, W0, U, V,
-                                L, H, a.threshold)
+                                L, H, a.threshold, grad)
+
+    def percept(idx, X, qs):
+        """(n, Q) each individual's percept of its own neuron on the questions qs ((Wn, Q) per world, or (Q,) for
+        all): X's z-score, 0 in the worlds that do not perceive."""
+        wi_, nd_ = wid[idx], node[idx]
+        if X is None:
+            return torch.zeros(len(idx), qs.shape[-1], device=dev)
+        q_ = qs[wi_] if qs.dim() == 2 else qs[None].expand(len(idx), -1)
+        return X.view(-1)[q_ * NODES + nd_[:, None]] * perc_w[wi_][:, None]
+
+    def decide_q(idx, X, qs, grad=False):
+        """decide with the question's percept: (n, Q) writes, the move, the pull (and with grad, (U0, vp, vx))."""
+        return decide_parasites(node[idx], wid[idx], E[idx], age[idx], spc[idx], code[idx], field, nbr, cw, W0, U, V,
+                                L, H, a.threshold, grad, xq=percept(idx, X, qs))
+
+    def writes_q(aq, nd_, wi_, with_raw=False):
+        """Per question the worlds' writes: (Wn, Q, NODES) and per individual its scale (n, Q) (and the raw norms
+        (Wn, Q, L)); each (world, question) a world of world_writes."""
+        n_, Q_ = aq.shape
+        qq = torch.arange(Q_, device=dev)[None].expand(n_, -1)
+        r_ = world_writes(aq.reshape(-1), nd_[:, None].expand(-1, Q_).reshape(-1), (wi_[:, None] * Q_ + qq).reshape(-1),
+                          Wn * Q_, L, H, a.write_scale != "cap", per_node, with_raw=with_raw)
+        sc = r_[1].view(Wn, Q_, L)[wi_[:, None], qq, (nd_ // H)[:, None]]
+        return (r_[0].view(Wn, Q_, NODES), sc) + ((r_[2].view(Wn, Q_, L),) if with_raw else ())
 
     def save_state(tick):
         """The whole state, for a later start (--resume): at every log and at the end, so a crash loses little."""
-        torch.save(dict(alive=alive.cpu(), node=node.cpu(), spc=spc.cpu(), code=code.cpu(), E=E.cpu(), age=age.cpu(),
+        torch.save(dict(alive=alive.cpu(), node=node.cpu(), spc=spc.cpu(), code=code.cpu(), code0=code0.cpu(),
+                        E=E.cpu(), age=age.cpu(),
                         field=field.cpu(), W0=W0.cpu(), U=U.cpu(), V=V.cpu(), next_species=next_species,
                         arms=[x[0] for x in arms], worlds_per_arm=a.worlds_per_arm, n_max=N,
-                        write_scale=a.write_scale, tick=tick), out / "state.pt.tmp")
+                        write_scale=a.write_scale, tick=tick, gq=gq.get_state(), gr=gr.get_state()),
+                   out / "state.pt.tmp")
         os.replace(out / "state.pt.tmp", out / "state.pt")
 
+    form_w = torch.tensor([form_of(arms[int(k)]) for k in arm_of], device=dev)
+    fstats = torch.zeros(Wn, 5, device=dev)  # L1f, per world: samples, rescues, damages (margin), damages (form), G^d
+
+    def form_sample(av, wi, nd, wv, scale):
+        """L1f (APRENDIZAJE §13): the form worlds' exact free verdicts on this tick's questions against the host
+        alone; each change credited by the divergence (its k*, the host alone's G^d, cached); per individual the
+        derivative in its write of J^x = kappa sum_q v^x_q c^d_iq / S^d_q, S^d the world's positive c^d (constant)."""
+        fw = form_w.nonzero().squeeze(1).tolist()
+        Q = len(qi)
+        vx = torch.zeros(Wn, Q, device=dev)
+        Gd = torch.zeros(Wn, Q, NODES, device=dev)
+        Dx = wv.view(Wn, L, H)[fw]
+        Fx = torch.full((len(fw),), a.f, device=dev)
+        need = {}
+        for j, q in enumerate(qi.tolist()):
+            if q not in hcache:
+                hf, hv, ht = exact_one(model, tok, plain, writer, Pf, eos, tasks[q], torch.zeros(1, L, H, device=dev),
+                                       torch.zeros(1, device=dev), a.max_new, tokens=True)
+                hcache[q] = (float(hf[0]), bool(hv[0]), ht[0])
+            h_f, h_v, h_t = hcache[q]
+            f_, v_, t_ = exact_one(model, tok, plain, writer, Pf, eos, tasks[q], Dx, Fx, a.max_new, tokens=True)
+            for i_, w in enumerate(fw):
+                d_ = float(v_[i_]) - float(h_v)
+                if d_ == 0:
+                    continue
+                vx[w, j] = d_
+                fstats[w, 1 if d_ > 0 else (3 if float(f_[i_]) > 0 else 2)] += 1
+                k = first_divergence(h_t, t_[i_], eos)
+                if k is None or k >= len(h_t) or k >= len(t_[i_]):
+                    g_stats["no_divergence"] += 1
+                    vx[w, j] = 0.
+                    continue
+                need.setdefault((j, k), {}).setdefault((t_[i_][k], h_t[k]), []).append(w)
+        fstats[fw, 0] += 1
+        if len(gcache) > a.gcache_max:
+            gcache.clear()
+        for (j, k), pm in need.items():
+            q = int(qi[j])
+            miss = [p_ for p_ in pm if (q, k) + p_ not in gcache]
+            if miss:
+                pid = plain.encode(tasks[q]["prompt"])
+                st_ = Pf if 0 < Pf < len(pid) and pid[:Pf] == plain.prefix() else 0
+                ids = pid + list(hcache[q][2][:k])
+                for c0 in range(0, len(miss), 8):
+                    _, Gm = divergence_G(model, list(range(lo, hi)), beta, ids, st_, miss[c0:c0 + 8])
+                    for p_, g_ in zip(miss[c0:c0 + 8], Gm):
+                        gcache[(q, k) + p_] = g_.reshape(-1).half().cpu()
+                g_stats["new"] += len(miss)
+            for p_, ws in pm.items():
+                g_ = gcache[(q, k) + p_].to(dev).float()
+                g_stats["used"] += len(ws)
+                for w in ws:
+                    Gd[w, j] = g_
+                    fstats[w, 4] += 1
+        cd = a.f * (av * scale[wi, layer_of[nd]])[:, None] * Gd[wi, :, nd]  # (n, Q) contributions to d
+        Sd = torch.zeros(Wn, Q, device=dev).index_add_(0, wi, cd.clamp_min(0))
+        r_ = torch.where(Sd > 0, vx / Sd.clamp_min(1e-12), torch.zeros_like(vx))
+        return a.kappa * a.f * scale[wi, layer_of[nd]] * (r_[wi] * Gd[wi, :, nd]).sum(1)
+
+    fstats_prev = fstats.clone()
     for tick in range(a.ticks):
         idx = alive.nonzero().squeeze(1)
         n = len(idx)
         if n == 0:
             log("every world is extinct")
             break
-        nb = a.batch // 2
+        nb = a.batch // 2 if a.tables_batch < 0 else a.tables_batch
         qi = torch.cat([torch.randint(0, n_tab, (nb,), generator=gq),
                         torch.randint(n_tab, len(Lm0), (a.batch - nb,), generator=gq)]).to(dev)
         is_t = qi < n_tab
-        av, pmove, pull = decide(idx)
+        # the (b) worlds (APRENDIZAJE §5): each episode one family, its questions drawn anew every tick
+        qw = qi[None].expand(Wn, -1).clone()  # (Wn, Q) each world's questions
+        if bool(block_w.any()):
+            if tick % a.episode == 0:
+                fam_prev, fam_now = fam_now, FAMS[int(torch.multinomial(fam_p, 1, generator=gb))]
+                ep_i = tick // a.episode
+                gap_now = ep_i - fam_last_tick[fam_now] if fam_now in fam_last_tick else -1
+                fam_last_tick[fam_now] = ep_i
+            fq = fam_q[fam_now]
+            qw[block_w] = fq[torch.randint(0, len(fq), (a.batch,), generator=gb).to(dev)][None]
+        is_tw = qw < n_tab  # (Wn, Q)
+        # COMPOSICION §7-§8: each write may depend on the question (the own neuron's percept; 0 for the blind), so
+        # the writes are per (world, question); for a blind world all its columns are the same
+        aq, pmove, pull, gpieces = decide_q(idx, Xl, qw, grad=True)
         wi, nd = wid[idx], node[idx]
-        wv, scale = world_write(av, nd, wi)
-        Gq = LG[qi]  # (Q, NODES)
-        shift = a.f * wv @ Gq.T  # (Wn, Q)
-        m0q = Lm0[qi]
+        wvq, scq = writes_q(aq, nd, wi)  # (Wn, Q, NODES), (n, Q)
+        av, wv, scale = aq[:, 0], wvq[:, 0], None  # the first question's: what the exact paths use (blind worlds)
+        if a.verdict == "exact" or any(forms):
+            _, scale = world_write(av, nd, wi)
+        Gw = LGh[comb_w[:, None], qw].float()  # (Wn, Q, NODES), each world's host
+        shift = a.f * (wvq * Gw).sum(2)  # (Wn, Q)
+        m0w = Lm0h[comb_w[:, None], qw]  # (Wn, Q)
         if a.verdict == "exact":
-            Dx = torch.cat([torch.zeros(1, L, H, device=dev), wv.view(Wn, L, H)])
-            Fx = torch.full((Wn + 1,), a.f, device=dev)
-            Fx[0] = 0.
-            fo, fr, tk = [], [], []
-            for q in qi.tolist():
+            # R2: only the worlds paid by their own verdict are served; the host alone once per question
+            served = [w for w in range(Wn) if arms[int(arm_of[w])][3] in ("full", "niche", "outside")]
+            Dx = wv.view(Wn, L, H)[served]
+            Fx = torch.full((len(served),), a.f, device=dev)
+            fo = torch.zeros(Wn + 1, len(qi), device=dev)
+            fr = torch.zeros(Wn + 1, len(qi), dtype=torch.bool, device=dev)
+            tk = []
+            for j, q in enumerate(qi.tolist()):
+                if q not in hcache:
+                    hf, hv, ht = exact_one(model, tok, plain, writer, Pf, eos, tasks[q], torch.zeros(1, L, H, device=dev),
+                                           torch.zeros(1, device=dev), a.max_new, tokens=True)
+                    hcache[q] = (float(hf[0]), bool(hv[0]), ht[0])
+                h_f, h_v, h_t = hcache[q]
                 f_, v_, t_ = exact_one(model, tok, plain, writer, Pf, eos, tasks[q], Dx, Fx, a.max_new, tokens=True)
-                fo.append(f_)
-                fr.append(v_)
-                tk.append(t_)
-            fo, fr = torch.stack(fo, 1).to(dev), torch.stack(fr, 1).to(dev)  # (Wn + 1, Q)
+                fo[:, j], fr[:, j] = h_f, h_v  # the unserved worlds read as the host: no change, no pay of their own
+                fo[torch.tensor(served, device=dev) + 1, j] = f_.to(dev)
+                fr[torch.tensor(served, device=dev) + 1, j] = v_.to(dev)
+                row = [h_t] * (Wn + 1)
+                for i_, w in enumerate(served):
+                    row[w + 1] = t_[i_]
+                tk.append(row)
             v = fr[1:].float() - fr[:1].float()
             form = (v < 0) & (fo[1:] > 0)  # the free answer turned wrong, the forced margin still right
+            tally[:, 4] += 1  # ticks served
             tally[:, 0] += (v > 0).float().sum(1)
             tally[:, 1] += ((v < 0) & ~form).float().sum(1)
             tally[:, 2] += form.float().sum(1)
-            tally[:, 3] += ((v < 0) & ~is_t[None]).float().sum(1)
+            tally[:, 3] += ((v < 0) & ~is_tw).float().sum(1)
             # the divergence margins' G, for the worlds paid by the divergence credit (§13.2)
-            div_w = torch.tensor([arms[k][1] == "divergence" and arms[k][3] in ("full", "niche")
+            div_w = torch.tensor([arms[k][1] == "divergence" and arms[k][3] in ("full", "niche", "outside")
                                   for k in range(len(arms))], device=dev)[arm_of]
             Gdiv = None
             if bool(div_w.any()):
@@ -409,12 +892,11 @@ def main():
                         for w in ws:
                             Gdiv[w, j] = g_
         else:
-            v = ((m0q[None] + shift) > 0).float() - (m0q[None] > 0).float()  # (Wn, Q)
+            v = ((m0w + shift) > 0).float() - (m0w > 0).float()  # (Wn, Q)
             form = torch.zeros_like(v, dtype=torch.bool)
             Gdiv = None
         # each individual's own contribution to each question's margin
-        ci = a.f * (av * scale[wi, layer_of[nd]])[:, None] * Gq[:, nd].T  # (n, Q)
-        contrib[idx] += ci.sum(1)
+        ci = a.f * aq * scq * Gw[wi, :, nd]  # (n, Q)
         lived[idx] += 1
         pay = torch.zeros(n, device=dev)
         arm_i = arm_of[wi]
@@ -422,9 +904,11 @@ def main():
         paymode = [arms[k][3] for k in range(len(arms))]
         vq = v.clone()
         niche = torch.tensor([p_ == "niche" for p_ in paymode], device=dev)
-        vq[niche[arm_of]] = vq[niche[arm_of]] * is_t[None].float()
+        vq[niche[arm_of]] = vq[niche[arm_of]] * is_tw[niche[arm_of]].float()
+        outs = torch.tensor([p_ == "outside" for p_ in paymode], device=dev)  # COMPOSICION §3: the competent only
+        vq[outs[arm_of]] = vq[outs[arm_of]] * (~is_tw[outs[arm_of]]).float()
         vi = vq[wi]  # (n, Q)
-        absa = av.abs()
+        absa = aq.abs().mean(1)
         # eligibility
         tot_abs = torch.zeros(Wn, device=dev).index_add_(0, wi, absa)
         pay_el = a.kappa * vi.sum(1) * absa / tot_abs[wi].clamp_min(1e-12)
@@ -436,13 +920,13 @@ def main():
                                                                              torch.zeros_like(ci)))
         pay_in = a.kappa * (vi * wr).sum(1)
         # influence+form: a damage of form from everyone who writes, by their share of the write energy
-        en = (av * scale[wi, layer_of[nd]]) ** 2
+        en = ((aq * scq) ** 2).mean(1)
         tot_en = torch.zeros(Wn, device=dev).index_add_(0, wi, en)
         wr_f = torch.where(form[wi], (en / tot_en[wi].clamp_min(1e-12))[:, None].expand_as(ci), wr)
         pay_if = a.kappa * (vi * wr_f).sum(1)
         # divergence: every change to whoever pushed its divergence margin up, in proportion
         if Gdiv is not None:
-            cd = (a.f * (av * scale[wi, layer_of[nd]])[:, None] * Gdiv[wi, :, nd]).clamp_min(0)  # (n, Q)
+            cd = (a.f * aq * scq * Gdiv[wi, :, nd]).clamp_min(0)  # (n, Q)
             sd = torch.zeros(Wn, a.batch, device=dev).index_add_(0, wi, cd)
             pay_dv = a.kappa * (vi * cd / sd[wi].clamp_min(1e-12)).sum(1)
         else:
@@ -452,10 +936,11 @@ def main():
         ug, inv = torch.unique(gid, return_inverse=True)
         cs = torch.zeros(len(ug), a.batch, device=dev).index_add_(0, inv, ci)
         gw = ug // S_MAX
-        m_all = m0q[None] + shift[gw]
+        m_all = m0w[gw] + shift[gw]
         m_wo = m_all - cs
         v_s = ((m_all > 0).float() - (m_wo > 0).float())  # the species' counterfactual verdicts
-        v_s = torch.where(niche[arm_of[gw]][:, None], v_s * is_t[None].float(), v_s)
+        v_s = torch.where(niche[arm_of[gw]][:, None], v_s * is_tw[gw].float(), v_s)
+        v_s = torch.where(outs[arm_of[gw]][:, None], v_s * (~is_tw[gw]).float(), v_s)
         abs_g = torch.zeros(len(ug), device=dev).index_add_(0, inv, absa)
         pay_ab = a.kappa * v_s.sum(1)[inv] * absa / abs_g[inv].clamp_min(1e-12)
         is_el = torch.tensor([c_ == "eligibility" for c_ in credit], device=dev)[arm_i]
@@ -480,6 +965,36 @@ def main():
                         continue
                     smp = src[torch.randint(0, len(src), (nt,), device=dev, generator=gr)]
                     pay[mt] = smp + (src.sum() - smp.sum()) / nt
+        earned[idx] += pay  # what its credit paid it, signed (§15.5)
+        # learning in life (APRENDIZAJE §4): the gradient of each learner's linearized pay in its own code, summed
+        # over the episode; the shares' sums S are constants, and a change no one pushed for teaches no one
+        if any(learns):
+            r_ = influence_rate(vi, sp_[wi], sn_[wi])
+            dJda = a.kappa * a.f * scq * r_ * Gw[wi, :, nd]  # (n, Q): the pay's derivative in each a_q
+            if any(forms) and (tick + 1) % a.episode == 0:  # L1f: this tick, the form worlds learn from the exact
+                dJx = form_sample(av, wi, nd, wv, scale)  # blind worlds: every a_q the same
+                dJda = torch.where(form_w[wi][:, None], (dJx / dJda.shape[1])[:, None].expand_as(dJda), dJda)
+            lm = learn_w[wi] > 0
+            U0, vp_, vx_ = gpieces
+            gq_ = dJda * (1 - aq ** 2)  # dJ/do_q
+            xq_ = percept(idx, Xl, qw)
+            gacc[idx[lm]] += (U0 * (vp_ * gq_.sum(1, keepdim=True) + vx_ * (gq_ * xq_).sum(1, keepdim=True)))[lm]
+        # retention in the (b) worlds (APRENDIZAJE §6, 3): net per tick by the episodes since its family was served
+        if bool(block_w.any()):
+            netw = (v > 0).float().sum(1) - (v < 0).float().sum(1)
+            kind = "tables" if fam_now == "tables" else "competent"
+            first = tick % a.episode == 0
+            for i, arm in enumerate(arms):
+                if tasks_of(arm) != "blocks":
+                    continue
+                r_k = (arm[0], kind, min(gap_now, 8))
+                x_ = retention.setdefault(r_k, [0., 0, 0., 0])
+                nm = float(netw[arm_of == i].mean())
+                x_[0] += nm
+                x_[1] += 1
+                if first:
+                    x_[2] += nm
+                    x_[3] += 1
         # transmission: tau of what was earned flows one step to the neighbours' occupants
         tau = torch.tensor([arm[2] for arm in arms], device=dev)[arm_i]
         give = tau * pay.clamp_min(0)
@@ -496,7 +1011,7 @@ def main():
         age[idx] += 1
         dead = idx[(E[idx] <= 0) | (torch.rand(n, device=dev, generator=gr) < a.mortality)]
         if len(dead):
-            rec_ = torch.stack([contrib[dead] / lived[dead].clamp_min(1), kids[dead]], 1)
+            rec_ = torch.stack([earned[dead] / lived[dead].clamp_min(1), kids[dead]], 1)
             ad = arm_of[wid[dead]]
             for ar in range(len(arms)):
                 if sum(len(x) for x in records[ar]) < 200000:
@@ -515,7 +1030,12 @@ def main():
                 tgt = cand.gather(1, sc.argmax(1, keepdim=True)).squeeze(1)
                 occ = torch.zeros(Wn * NODES, device=dev).index_add_(0, wid[idx] * NODES + node[idx],
                                                                      torch.ones(len(idx), device=dev))
-                room = occ[wid[mi] * NODES + tgt] < a.node_cap
+                go = tgt != node[mi]
+                mi, tgt = mi[go], tgt[go]
+                o_ = torch.randperm(len(mi), device=dev, generator=gr)  # who asks first, at random
+                mi, tgt = mi[o_], tgt[o_]
+                room = place(wid[mi] * NODES + tgt, occ, a.node_cap)  # against the occupancy as it fills
+                occ.index_add_(0, wid[mi[room]] * NODES + node[mi[room]], -torch.ones(int(room.sum()), device=dev))
                 node[mi[room]] = tgt[room]
         # births: with recombination inside the species, and mutation; room at the parent's neuron or a neighbour's
         idx = alive.nonzero().squeeze(1)
@@ -535,29 +1055,82 @@ def main():
             okb = rank < n_free[rw]
             ready, rw, rank = ready[okb], rw[okb], rank[okb]
             if len(ready):
+                # room: the parent's neuron, else its neighbours in a random order; no room, no birth (§15.3)
+                occ = torch.zeros(Wn * NODES, device=dev).index_add_(0, wid[idx] * NODES + node[idx],
+                                                                     torch.ones(len(idx), device=dev))
+                o_ = torch.randperm(len(ready), device=dev, generator=gr)
+                ready, rw, rank = ready[o_], rw[o_], rank[o_]
+                cands = torch.cat([node[ready][:, None], nbr[node[ready]].gather(
+                    1, torch.rand(len(ready), KN, device=dev, generator=gr).argsort(1))], 1)
+                nd_new = torch.full((len(ready),), -1, dtype=torch.long, device=dev)
+                for c_ in range(cands.shape[1]):
+                    pend = (nd_new < 0).nonzero().squeeze(1)
+                    if len(pend) == 0:
+                        break
+                    okp = place(rw[pend] * NODES + cands[pend, c_], occ, a.node_cap)
+                    nd_new[pend[okp]] = cands[pend[okp], c_]
+                placed = nd_new >= 0
+                ready, rw, rank, nd_new = ready[placed], rw[placed], rank[placed], nd_new[placed]
+                # the free slots of each world, taken in order by its placed births
+                rw_o = torch.argsort(rw, stable=True)
+                ready, rw, nd_new = ready[rw_o], rw[rw_o], nd_new[rw_o]
+                rank = torch.arange(len(ready), device=dev) - torch.searchsorted(rw, rw)
                 slots = free[first_free[rw] + rank]
-                # a mate: another ready parent of the same world and species, else itself
-                mate = ready[torch.randperm(len(ready), device=dev, generator=gr)]
-                same = (wid[mate] == rw) & (spc[mate] == spc[ready])
-                cc = torch.where(same[:, None], (code[ready] + code[mate]) / 2, code[ready])
+                # a local mate of the same world and species, else a clone (§15.5)
+                is_ready = torch.zeros(T, dtype=torch.bool, device=dev)
+                is_ready[idx[E[idx] > a.threshold]] = True
+                mate, _ = local_mates(ready, node, wid, spc, is_ready, nbr, NODES, a.node_cap, gr)
+                # Baldwin's children inherit the codes their parents were born with; Darwin's and Lamarck's the
+                # parents' codes as they are (for Darwin the same: it never learns)
+                bald = (learn_w[wid[ready]] == 1)[:, None]
+                cc = torch.where(bald, (code0[ready] + code0[mate]) / 2, (code[ready] + code[mate]) / 2)
                 cc = (cc + a.sigma * torch.randn(cc.shape, device=dev, generator=gr)).clamp(-1, 1)
                 sp_new = spc[ready].clone()
                 newsp = torch.rand(len(ready), device=dev, generator=gr) < a.p_species
                 k_new = int(newsp.sum())
-                if k_new and next_species + k_new < S_MAX:
-                    sp_new[newsp] = torch.arange(next_species, next_species + k_new, device=dev)
-                    cc[newsp] = torch.rand(k_new, K, device=dev, generator=gr) * 2 - 1
-                    next_species += k_new
-                nd_new = node[ready]
-                hop = nbr[nd_new, torch.randint(0, KN, (len(ready),), device=dev, generator=gr)]
-                occ = torch.zeros(Wn * NODES, device=dev).index_add_(0, wid[idx] * NODES + node[idx],
-                                                                     torch.ones(len(idx), device=dev))
-                nd_new = torch.where(occ[rw * NODES + nd_new] < a.node_cap, nd_new, hop)
+                if k_new:  # new species take ids no living individual carries, with new maps
+                    ids_ = free_species(spc[alive], k_new, S_MAX)
+                    pick_ = newsp.nonzero().squeeze(1)[:len(ids_)]
+                    sp_new[pick_] = ids_
+                    cc[pick_] = torch.rand(len(pick_), K, device=dev, generator=gr) * 2 - 1
+                    W0[ids_] = torch.randn(len(ids_), P_OUT, p_in, device=dev, generator=gr) / math.sqrt(p_in)
+                    U[ids_] = torch.randn(len(ids_), K, P_OUT, device=dev, generator=gr) / math.sqrt(K)
+                    V[ids_] = torch.randn(len(ids_), K, p_in, device=dev, generator=gr) / math.sqrt(p_in)
+                    next_species = max(next_species, int(ids_.max()) + 1) if len(ids_) else next_species
+                    new_species += len(ids_)
                 E[ready] /= 2
                 kids[ready] += 1
                 alive[slots], node[slots], spc[slots], code[slots] = True, nd_new, sp_new, cc
-                E[slots], age[slots], kids[slots], contrib[slots], lived[slots] = E[ready], 0., 0., 0., 0.
+                E[slots], age[slots], kids[slots], earned[slots], lived[slots] = E[ready], 0., 0., 0., 0.
+                code0[slots], gacc[slots], prev_dc[slots], ep_full[slots] = cc, 0., 0., False
                 births.index_add_(0, arm_of[rw], torch.ones(len(ready), device=dev))
+        # the episode's end (APRENDIZAJE §4): whoever lived all of it moves its code along its gradient
+        if any(learns) and (tick + 1) % a.episode == 0:
+            upd = (alive & ep_full & (learn_w[wid] > 0)).nonzero().squeeze(1)
+            if len(upd):
+                dc = a.eta * gacc[upd]
+                nrm = dc.norm(dim=1, keepdim=True)
+                dc = dc * (a.step_clip / nrm.clamp_min(1e-12)).clamp(max=1.)
+                code[upd] = (code[upd] + dc).clamp(-1, 1)
+                nz = nrm.squeeze(1) > 0
+                pv = prev_dc[upd]
+                coh = torch.nn.functional.cosine_similarity(pv, dc, dim=1)
+                has_prev = (pv.norm(dim=1) > 0) & nz
+                ar_ = arm_of[wid[upd]]
+                for i, arm in enumerate(arms):
+                    if not learns[i]:
+                        continue
+                    m_ = ar_ == i
+                    lstats[i]["updates"] += int((m_ & nz).sum())
+                    lstats[i]["dc_norm"].append(dc[m_ & nz].norm(dim=1).cpu())
+                    lstats[i]["dc_raw"].append(nrm.squeeze(1)[m_ & nz].cpu())  # before the clip
+                    key = "coh_mixed" if tasks_of(arm) == "mixed" else (
+                        "coh_same" if fam_now == fam_prev else "coh_diff")
+                    lstats[i][key].append(coh[m_ & has_prev].cpu())
+                prev_dc.zero_()
+                prev_dc[upd] = dc
+            gacc.zero_()
+            ep_full.copy_(alive)
         if tick % a.log_every == a.log_every - 1 or tick == a.ticks - 1:
             h = measure(tick + 1)
             history.append(h)
@@ -567,36 +1140,82 @@ def main():
                 log(f"     {name}: n {x['alive']:.0f}, sp {x['species']:.0f}; tables {x['tables'][0]:.1f}/"
                     f"{x['tables'][1]:.1f}, outside {x['outside'][0]:.1f}/{x['outside'][1]:.1f}; cos "
                     + " ".join(f"{k} {v:+.3f}" for k, v in x["cos"].items())
-                    + f"; in top750 {x['in_top750']:.2f}; |w| {x['write_norm']:.2f}")
-            if a.verdict == "exact":
+                    + f"; null {x['null_share']:.2f}; varies with q {x['question_share']:.3f}; in top750 {x['in_top750']:.2f}; |w| {x['write_norm']:.2f} "
+                    f"(raw {x['raw_norm']:.2f}); a>0 {x['positive_share']:.2f}; max occ {x['max_occupancy']}; "
+                    f"species {x['species_per_world']}")
+            log(f"     new species so far {new_species}")
+            if any(forms):
+                fwin = fstats - fstats_prev
                 for i, arm in enumerate(arms):
-                    t_ = tally[arm_of == i].mean(0) / (tick + 1)
-                    h["arms"][arm[0]]["exact_per_tick"] = t_[:4].tolist()
-                    log(f"     exact, {arm[0]}: per tick rescued {t_[0]:.2f}, damaged (margin) {t_[1]:.2f}, "
-                        f"(form) {t_[2]:.2f}; outside damaged {t_[3]:.2f}")
+                    if not forms[i]:
+                        continue
+                    t_ = fwin[arm_of == i].sum(0)
+                    per = (t_[1:] / t_[0].clamp_min(1)).tolist()
+                    h["arms"][arm[0]]["form_sample"] = dict(samples=float(t_[0]), per_sample=per)
+                    log(f"     exact sample, {arm[0]}: {t_[0]:.0f} world-episodes; per world-episode rescued "
+                        f"{per[0]:.2f}, damaged (margin) {per[1]:.2f}, (form) {per[2]:.2f}; G^d used {per[3]:.2f}")
+                log(f"     divergence G: {g_stats['new']} computed, {g_stats['used']} used, "
+                    f"{g_stats['no_divergence']} changes without a divergence; cache {len(gcache)}")
+                fstats_prev = fstats.clone()
+            for i, arm in enumerate(arms):
+                if not learns[i]:
+                    continue
+                ls = learning_summary(lstats[i], code, code0, alive & (arm_of[wid] == i))
+                h["arms"][arm[0]]["learning"] = ls
+                log(f"     learning, {arm[0]}: updates {ls['updates']}, |dc| median {ls['dc_median']:.3f} (before the clip "
+                    f"{ls['dc_raw_median']:.3f}, clipped {ls['clipped']:.2f}), "
+                    f"coherence mixed {ls['coh_mixed']:+.2f} same {ls['coh_same']:+.2f} other {ls['coh_diff']:+.2f}; "
+                    f"|c - c0| living median {ls['drift_median']:.3f}")
+                for k_ in ("dc_norm", "dc_raw", "coh_same", "coh_diff", "coh_mixed"):
+                    lstats[i][k_] = []
+                lstats[i]["updates"] = 0
+            if a.verdict == "exact":
+                win = tally - tally_prev
+                for i, arm in enumerate(arms):
+                    if arm[3] not in ("full", "niche", "outside"):
+                        continue
+                    t_ = win[arm_of == i].mean(0) / max(tick + 1 - tick_prev, 1)
+                    h["arms"][arm[0]]["exact_per_tick_window"] = t_[:4].tolist()
+                    log(f"     exact, {arm[0]}, ticks {tick_prev + 1}-{tick + 1}: per tick rescued {t_[0]:.2f}, "
+                        f"damaged (margin) {t_[1]:.2f}, (form) {t_[2]:.2f}; outside damaged {t_[3]:.2f}")
+                tally_prev, tick_prev = tally.clone(), tick + 1
                 if g_stats["used"]:
                     log(f"     divergence G: {g_stats['new']} computed, {g_stats['used']} used, "
                         f"{g_stats['no_divergence']} changes without a divergence; cache {len(gcache)}")
     # the end: persistence against contribution, and the final writes for the exact judge
     summary = {}
+    idx = alive.nonzero().squeeze(1)  # the living at the end count too (§15.1, 6)
+    rec_ = torch.stack([earned[idx] / lived[idx].clamp_min(1), kids[idx]], 1)
+    for ar in range(len(arms)):
+        records[ar].append(rec_[arm_of[wid[idx]] == ar].cpu())
     for i, arm in enumerate(arms):
         rec = torch.cat(records[i]) if records[i] else torch.zeros(0, 2)
         rec = rec[torch.randperm(len(rec), generator=torch.Generator().manual_seed(0))[:50000]]
         summary[arm[0]] = dict(final=history[-1]["arms"].get(arm[0]) if history else None,
                                births=float(births[i]),
                                rho_contribution_children=spearman(rec[:, 0].tolist(), rec[:, 1].tolist()))
-        log(f"  {arm[0]}: births {float(births[i]):.0f}, rho(contribution per tick, children) "
+        log(f"  {arm[0]}: births {float(births[i]):.0f}, rho(credit earned per tick, children) "
             f"{summary[arm[0]]['rho_contribution_children']:+.3f}")
     idx = alive.nonzero().squeeze(1)
     if len(idx):
-        wv, _ = world_write(decide(idx)[0], node[idx], wid[idx])
+        # the mean write over the reserved questions (for a blind world, its write); and with perceiving arms, each
+        # individual's write on its neuron per reserved question, for the judge (COMPOSICION §8)
+        _, wv, _, _, _, _, A = reserved_writes(idx, keep=any(sees))
+        extra = dict(qwrites=dict(node=node[idx].cpu(), wid=wid[idx].cpu(), A=A.cpu())) if any(sees) else {}
         torch.save(dict(writes=wv.view(Wn, L, H).half().cpu(), arms=[x[0] for x in arms],
-                        arm_of=arm_of.cpu(), f=a.f, layers=b1["layers"]), out / "writes.pt")
+                        arm_of=arm_of.cpu(), f=a.f, layers=b1["layers"],
+                        host_of=[None if host_of(arms[int(arm_of[w])])[0] != "A" else w % a.worlds_per_arm
+                                 for w in range(Wn)], host_meta=host_meta, **extra), out / "writes.pt")
     save_state(a.ticks)
-    if a.verdict == "exact":
+    if need_exact:
         writer.close()
         torch.save(dict(tally=tally.cpu(), arm_of=arm_of.cpu()), out / "tally.pt")
-    json.dump(dict(args=vars(a), arms=[x[0] for x in arms], history=history, summary=summary),
+    ret = [dict(arm=k[0], kind=k[1], gap=k[2], net_per_tick=x[0] / max(x[1], 1), ticks=x[1],
+                net_first_tick=x[2] / max(x[3], 1), episodes=x[3]) for k, x in sorted(retention.items())]
+    for r_ in ret:
+        log(f"  retention, {r_['arm']}, {r_['kind']}, gap {r_['gap']}: net per tick {r_['net_per_tick']:+.2f} "
+            f"(first tick {r_['net_first_tick']:+.2f}, {r_['episodes']} episodes)")
+    json.dump(dict(args=vars(a), arms=[x[0] for x in arms], history=history, summary=summary, retention=ret),
               open(out / "ps1.json", "w"), indent=1)
     log(f"written {out / 'ps1.json'}; {time.time() - t_start:.0f}s")
 
