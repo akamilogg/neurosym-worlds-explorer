@@ -35,7 +35,9 @@ from colony_world.host_link import Conduits  # noqa: E402
 from colony_world.tools.b1_stats import sign_test  # noqa: E402
 from colony_world.tools.host_b1 import Writer, generate  # noqa: E402
 from colony_world.tools.host_b2a_surrogate import margin_ids  # noqa: E402
+from colony_world.tools.parasite_free_margin import population_writes, z_percept  # noqa: E402
 from colony_world.tools.parasite_p0 import pools  # noqa: E402
+from colony_world.tools.parasite_ps1 import graph, z_pca  # noqa: E402
 from parasite_world.host import Host, cache_length  # noqa: E402
 from parasite_world.tasks import verdict  # noqa: E402
 
@@ -194,26 +196,44 @@ def main():
     off = 1 + len(hosts_j)  # row 0 Qwen alone, rows 1..off-1 A_j alone, then the worlds
     R = off + Wn
     DA = None
-    if hosts_j:  # A frozen: its write per reserved question, world by world (as parasite_free_margin.py)
-        from colony_world.tools.parasite_free_margin import population_writes, z_percept
-        from colony_world.tools.parasite_ps1 import graph
+    f_host = float(W["f"])
+    if hosts_j:  # A frozen (single or semicolon-separated stack): its write per reserved question, world by world
         meta = W["host_meta"][hosts_j[0]]
-        st_a = torch.load(Path(meta["base_run"]) / "state.pt", weights_only=False)
-        ra_a = json.load(open(Path(meta["base_run"]) / "ps1.json"))["args"]
+        run_list = [x.strip() for x in meta["base_run"].split(";") if x.strip()]
+        arm_list = [x.strip() for x in meta["base_arm"].split(";") if x.strip()]
+        assert len(run_list) == len(arm_list)
         emb = torch.load(a.percept, weights_only=False)
         _, mu, sd = z_percept(emb, "life", len(P["life tables"]) + len(P["life outside"]))
         Xr, _, _ = z_percept(emb, "reserved", len(reserved), mu, sd)
+        Zr = z_pca(emb, "reserved", len(layers), len(reserved)) if "bases" in emb else None
         nbr, cw = graph(lo, len(layers), H, dev)
-        DA = torch.stack([population_writes(st_a, meta["base_arm"], j, Xr, ra_a, nbr, cw, len(layers), H, dev).half()
-                          for j in hosts_j])  # (nJ, Q, L, H)
-        assert float(ra_a["f"]) == float(W["f"])
-        del st_a, emb
+        specs_a = [(torch.load(Path(rp) / "state.pt", weights_only=False),
+                    json.load(open(Path(rp) / "ps1.json"))["args"], ra_)
+                   for rp, ra_ in zip(run_list, arm_list)]
+        f_host = float(specs_a[0][1]["f"])
+        assert all(float(ra_a["f"]) == f_host for _, ra_a, _ in specs_a)
+        da_rows = []
+        for j in hosts_j:
+            acc = None
+            for st_a, ra_a, arm_a in specs_a:
+                w_a = population_writes(st_a, arm_a, j, Xr, ra_a, nbr, cw, len(layers), H, dev, Z=Zr)
+                acc = w_a if acc is None else (acc + w_a)
+            da_rows.append(acc.half())
+        DA = torch.stack(da_rows)  # (nJ, Q, L, H)
+        del specs_a, emb
     jpos = torch.tensor([hosts_j.index(j) if j is not None else -1 for j in host_of], device=dev)
     stacked = (jpos >= 0).nonzero().squeeze(1)
     D = torch.zeros(R, len(layers), H, device=dev)
     D[off:] = w
+    f_of = W["f_of"].float().to(dev) if "f_of" in W else torch.full((Wn,), float(W["f"]), device=dev)
     F = torch.full((R,), float(W["f"]), device=dev)
     F[0] = 0.
+    if hosts_j:
+        F[1:off] = f_host
+    F[off:] = f_of
+    if hosts_j and len(stacked):
+        assert torch.allclose(f_of[stacked], torch.full_like(f_of[stacked], f_host)), \
+            "stacked worlds must share f with their frozen host A"
     writer = Writer(model, layers, beta)
     forced = torch.zeros(len(reserved), R)
     free = torch.zeros(len(reserved), R, dtype=torch.bool)
@@ -232,7 +252,7 @@ def main():
             if qw is not None:
                 wq = torch.zeros(Wn * LH, device=dev).index_add_(0, q_wid * LH + q_node, q_A[:, qi].float())
                 D[off:] = wq.view(Wn, len(layers), H)
-                sur_q[qi] = float(W["f"]) * (wq.view(Wn, LH) @ G[qi].reshape(-1).to(dev)).cpu()
+                sur_q[qi] = (f_of * (wq.view(Wn, LH) @ G[qi].reshape(-1).to(dev))).cpu()
             if DA is not None:
                 D[1:off] = DA[:, qi].float()
                 if qw is None:
@@ -244,7 +264,7 @@ def main():
                 log(f"  {qi + 1} questions; {time.time() - t_start:.0f}s")
     writer.close()
     m0s = torch.cat([data["reserved tables"]["m0"], data["reserved outside"]["m0"]])
-    sur = m0s[:, None] + (sur_q if qw is not None else float(W["f"]) * torch.einsum("wlh,qlh->qw", w.cpu(), G))
+    sur = m0s[:, None] + (sur_q if qw is not None else f_of.cpu()[None] * torch.einsum("wlh,qlh->qw", w.cpu(), G))
     def nets(cols, refs):
         """Each column's forced and free net per question against its reference column."""
         fc, vc, m0, v0 = forced[:, cols], free[:, cols], forced[:, refs], free[:, refs]

@@ -9,12 +9,15 @@ import torch
 from colony_world.es import midranks
 from colony_world.tools.host_b1 import Writer
 from colony_world.tools.parasite_divergence import divergence_G, first_divergence, written_logits
+from colony_world.tools.parasite_free_margin import (free_steps, free_steps_batch, margin_G, margin_G_batch,
+                                                     trace_part_batched)
 from colony_world.tools.parasite_judge import paired_questions, world_stats
-from colony_world.tools.parasite_ps1 import (K, aggregation, decide_parasites, merit_exchange, free_species, influence_rate, initial_world,
-                                             local_mates,
-                                             midranks_fast, place, spearman, world_writes)
+from colony_world.tools.parasite_ps1 import (K, aggregation, decide_parasites, free_species, influence_rate,
+                                             initial_world, local_mates, merit_exchange, merit_net_exchange,
+                                             midranks_fast, neighbours_occ_exchange, place, spearman, world_writes)
 from colony_world.tools.parasite_fuse import fuse_world
-from tests.test_parasite_world import tiny
+from colony_world.tools.parasite_stack_diag import stack_geometry
+from tests.test_parasite_world import Tok, tiny
 
 
 class Capacity(unittest.TestCase):
@@ -345,6 +348,183 @@ class Judge(unittest.TestCase):
         r = paired_questions(a, b)
         self.assertEqual((r["better"], r["worse"]), (1, 1))
         self.assertAlmostEqual(r["diff"], .5)
+
+
+class FastFreeMargin(unittest.TestCase):
+    """Batched free_steps_batch and margin_G_batch must match serial free_steps and margin_G on mixed lengths."""
+
+    def test_free_steps_batch_matches_serial(self):
+        model = tiny()
+        layers, beta, eos = [0, 1], 0.5, {1}
+        H = model.config.intermediate_size
+        ids_list = [[3, 7, 11, 5, 9], [4, 8, 2, 14, 6, 10, 12, 3, 5], [6, 13, 8, 9, 4, 7],
+                    [2, 15, 7, 3, 11, 5, 9, 6, 8, 12, 4]]
+        starts = [2, 3, 0, 2]
+        g = torch.Generator().manual_seed(11)
+        D = torch.randn(len(ids_list), len(layers), H, generator=g)
+        D = D / D.norm(dim=2, keepdim=True)
+        writer = Writer(model, layers, beta)
+        try:
+            for D_use, f in ((None, 0.0), (D, 0.8)):
+                batched = free_steps_batch(model, writer, ids_list, D_use, f, starts, max_new=5, eos=eos, pad_id=0)
+                for b, ids in enumerate(ids_list):
+                    Db = None if D_use is None else D_use[b]
+                    serial = free_steps(model, writer, ids, Db, f, starts[b], max_new=5, eos=eos)
+                    self.assertEqual(len(batched[b]), len(serial))
+                    for (t1, r1, g1), (t2, r2, g2) in zip(batched[b], serial):
+                        self.assertEqual((t1, r1), (t2, r2))
+                        self.assertAlmostEqual(g1, g2, places=4)
+        finally:
+            writer.close()
+
+    def test_margin_G_batch_matches_serial(self):
+        model = tiny()
+        layers, beta = [0, 1], 0.5
+        H = model.config.intermediate_size
+        ids_list = [[3, 7, 11, 5, 9, 2], [4, 8, 2, 14, 6, 10, 12, 3, 5, 7],
+                    [6, 13, 8, 9, 4, 7, 11], [2, 15, 7, 3, 11, 5, 9, 6, 8, 12, 4, 13]]
+        starts = [2, 3, 0, 2]
+        a_toks = [5, 9, 12, 3]
+        b_toks = [7, None, 4, None]
+        g = torch.Generator().manual_seed(12)
+        D = torch.randn(len(ids_list), len(layers), H, generator=g)
+        D = D / D.norm(dim=2, keepdim=True)
+        for D_use, f in ((None, 0.0), (D, 0.7)):
+            ms_b, Gs_b = margin_G_batch(model, layers, beta, ids_list, starts, a_toks, b_toks, D_use, f, pad_id=0)
+            for b, ids in enumerate(ids_list):
+                Db = None if D_use is None else D_use[b]
+                m_s, G_s = margin_G(model, layers, beta, ids, starts[b], a_toks[b], b_toks[b], Db, f)
+                self.assertAlmostEqual(ms_b[b], m_s, places=4)
+                self.assertTrue(torch.allclose(Gs_b[b], G_s, atol=1e-4), (b, float((Gs_b[b] - G_s).abs().max())))
+
+    def test_trace_part_batched_no_forced_and_reuse(self):
+        model = tiny()
+        tok = Tok()
+        tok.eos_token_id = 1
+        tok.pad_token_id = 0
+        layers, beta = [0, 1], 0.5
+        H = model.config.intermediate_size
+
+        class PlainStub:
+            def prefix(self):
+                return [2, 3]
+            def encode(self, p):
+                return [2, 3] + tok.apply_chat_template([{"content": p}])
+
+        plain = PlainStub()
+        tasks = [
+            dict(id="q0", prompt="alpha prompt one", answer="12"),
+            dict(id="q1", prompt="beta longer prompt two here", answer="34"),
+            dict(id="q2", prompt="gamma short", answer="5"),
+            dict(id="q3", prompt="delta medium prompt four", answer="67"),
+        ]
+        writer = Writer(model, layers, beta)
+        try:
+            r0 = trace_part_batched(model, tok, plain, writer, 2, {1}, 1, layers, beta, tasks, None, 0.0, max_new=4,
+                                    batch_size=2, compute_forced=False)
+            self.assertNotIn("G_forced", r0)
+            self.assertEqual(r0["reused"], 0)
+            self.assertEqual(tuple(r0["G_free"].shape), (4, 2, H))
+            # Exact reuse on identical host -> 100% reused, identical G_free
+            r1 = trace_part_batched(model, tok, plain, writer, 2, {1}, 1, layers, beta, tasks, None, 0.0, max_new=4,
+                                    batch_size=2, compute_forced=False, prev_part=r0, reuse_tol=0.0)
+            self.assertEqual(r1["reused"], 4)
+            self.assertTrue(torch.equal(r0["G_free"], r1["G_free"]))
+        finally:
+            writer.close()
+
+
+class FixedExchangeAndGate(unittest.TestCase):
+    """Conserving neighbours-occ, signed net merit without local monopoly, and decoupled pca-gate."""
+
+    def test_neighbours_occ_conserves_energy_on_sparse_graph(self):
+        # 20 nodes on a ring, only 4 nodes occupied (80% empty): nothing may evaporate
+        NODES = 20
+        idx = torch.arange(NODES)
+        nbr = torch.stack([(idx - 1) % NODES, (idx + 1) % NODES], 1)
+        cw = torch.full((NODES, 2), 0.5)
+        wi = torch.zeros(5, dtype=torch.long)
+        nd = torch.tensor([0, 1, 1, 10, 12])  # 0<->1 adjacent; 10 and 12 isolated from occupied neighbours
+        give = torch.tensor([2.0, 1.0, 3.0, 4.0, 5.0])
+        got, back, arr = neighbours_occ_exchange(give, wi, nd, nbr, cw, 1, NODES)
+        self.assertAlmostEqual(float(got.sum() + back.sum()), float(give.sum()), places=5)
+        # Isolated nodes 10 and 12 have no occupied neighbours -> 100% returned
+        self.assertAlmostEqual(float(back[3]), 4.0, places=5)
+        self.assertAlmostEqual(float(back[4]), 5.0, places=5)
+        # Node 0 gives 2.0 to occupied neighbour 1 (split equally between its two occupants -> 1.0 each)
+        self.assertAlmostEqual(float(got[1]), 1.0, places=5)
+        self.assertAlmostEqual(float(got[2]), 1.0, places=5)
+        # Node 1's two occupants give 4.0 total to node 0
+        self.assertAlmostEqual(float(got[0]), 4.0, places=5)
+        self.assertAlmostEqual(float(arr.sum()), float(got.sum()), places=5)
+
+    def test_merit_net_fixes_destructive_subsidy_and_local_monopoly(self):
+        # Line 0-1-2: node 0 is strong contributor (m=2.0), node 1 has tiny merit (0.01), node 2 is net-negative (-3.0)
+        nbr = torch.tensor([[1, 0], [0, 2], [1, 2]])
+        cw = torch.tensor([[1.0, 0.0], [0.5, 0.5], [1.0, 0.0]])
+        wi = torch.zeros(3, dtype=torch.long)
+        nd = torch.tensor([0, 1, 2])
+        merit_net = torch.tensor([2.0, 0.01, -3.0])
+        give = torch.tensor([1.0, 0.5, 0.2])
+        got_l, back_l, arr_l = merit_net_exchange(give, wi, nd, merit_net, nbr, cw, 1, 3, local=True)
+        self.assertAlmostEqual(float(got_l.sum() + back_l.sum()), float(give.sum()), places=5)
+        # Net-negative individual 2 gets 0 subsidy
+        self.assertEqual(float(got_l[2]), 0.0)
+        # Individual 0 (m=2.0) keeps 2.0 / (2.0 + 0.01) of its give instead of losing 100% to mediocre neighbour 1
+        self.assertAlmostEqual(float(back_l[0]), 1.0 * (2.0 / 2.01), places=4)
+        self.assertAlmostEqual(float(got_l[1]), 1.0 * (0.01 / 2.01) + 0.2 * 1.0, places=4)
+        # Global mode: net-negative individual 2 gets 0, total conserved
+        got_g, back_g, _ = merit_net_exchange(give, wi, nd, merit_net, nbr, cw, 1, 3, local=False)
+        self.assertAlmostEqual(float(got_g.sum() + back_g.sum()), float(give.sum()), places=5)
+        self.assertEqual(float(got_g[2]), 0.0)
+
+    def test_pca_gate_gradient_and_unsuppressed_under_alpha_saturation(self):
+        g = torch.Generator().manual_seed(17)
+        S, n, L, H, Q, Kg = 3, 6, 2, 4, 5, 8
+        P_in = 6 + Kg
+        W0 = torch.randn(S, 4, P_in, generator=g, dtype=torch.float64)
+        W0[:, 0, 0] = 4.0  # force heavy alpha saturation (tanh(4) ~ 0.9993)
+        U = torch.randn(S, K, 4, generator=g, dtype=torch.float64) / 8
+        V = torch.randn(S, K, P_in, generator=g, dtype=torch.float64) / 3
+        nd = torch.tensor([0, 1, 5, 7, 2, 3])
+        w_of = torch.zeros(n, dtype=torch.long)
+        E_, age_ = torch.rand(n, generator=g, dtype=torch.float64) * 6, torch.rand(n, generator=g, dtype=torch.float64) * 40
+        sp = torch.tensor([0, 1, 2, 0, 1, 2])
+        cd = torch.rand(n, K, generator=g, dtype=torch.float64) * 2 - 1
+        field = torch.randn(1, L * H, generator=g, dtype=torch.float64)
+        nbr = torch.tensor([[1, 2], [0, 3], [3, 0], [2, 1], [5, 6], [4, 7], [7, 4], [6, 5]])
+        cw = torch.full((L * H, 2), 0.5, dtype=torch.float64)
+        zq = torch.randn(n, Q, Kg, generator=g, dtype=torch.float64)
+        args = (nd, w_of, E_, age_, sp)
+        rest = (field, nbr, cw, W0, U, V, L, H, 6.0)
+        aq, _, _, pieces = decide_parasites(*args, cd, *rest, grad=True, zq=zq)
+        self.assertEqual(pieces[0], "pca-gate")
+        _, amp, gate, U0, U3, vp, Vz = pieces
+        # Even with alpha heavily saturated, writes vary strongly across questions via the decoupled gate
+        self.assertGreater(float(aq.std(dim=1).mean()), 0.05)
+        dJda = torch.randn(n, Q, generator=g, dtype=torch.float64)
+        d_alpha = (dJda * (1 - amp[:, None] ** 2) * gate).sum(1, keepdim=True)
+        d_gate = dJda * amp[:, None] * gate * (1 - gate)
+        gz = torch.einsum("nq,nqd->nd", d_gate, zq)
+        grad_c = U0 * vp * d_alpha + U3 * (vp * d_gate.sum(1, keepdim=True) + torch.einsum("nkd,nd->nk", Vz, gz))
+        eps = 1e-6
+        for k in (0, 11, 47):
+            cp, cm = cd.clone(), cd.clone()
+            cp[:, k] += eps
+            cm[:, k] -= eps
+            Jp = (dJda * decide_parasites(*args, cp, *rest, zq=zq)[0]).sum(1)
+            Jm = (dJda * decide_parasites(*args, cm, *rest, zq=zq)[0]).sum(1)
+            num = (Jp - Jm) / (2 * eps)
+            self.assertTrue(torch.allclose(num, grad_c[:, k], atol=1e-7), (k, num, grad_c[:, k]))
+
+    def test_stack_geometry(self):
+        da = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        db = torch.tensor([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]])
+        geo = stack_geometry(da, db)
+        self.assertAlmostEqual(geo["norm_A"], 1.0, places=5)
+        self.assertAlmostEqual(geo["norm_B"], 1.0, places=5)
+        self.assertAlmostEqual(geo["norm_AB"], math.sqrt(2) / 2, places=5)
+        self.assertAlmostEqual(geo["cos_AB"], -0.5, places=5)
 
 
 if __name__ == "__main__":

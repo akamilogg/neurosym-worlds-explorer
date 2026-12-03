@@ -65,10 +65,21 @@ class Writer:
                 if self.D is None or inputs[0].shape[0] != self.D.shape[0]:
                     return None
                 y = inputs[0].clone()
-                seg = y[:, self.start:] if y.shape[1] > 1 else y
-                h = seg.float()
-                seg += ((self.F[:, None, None] * self.beta * h.norm(dim=2, keepdim=True)) *
-                        self.D[:, i][:, None, :]).to(y.dtype)
+                if y.shape[1] == 1:
+                    h = y.float()
+                    y += ((self.F[:, None, None] * self.beta * h.norm(dim=2, keepdim=True)) *
+                          self.D[:, i][:, None, :]).to(y.dtype)
+                elif isinstance(self.start, torch.Tensor):
+                    h = y.float()
+                    pos = torch.arange(y.shape[1], device=y.device)[None, :]
+                    mask = (pos >= self.start.to(y.device)[:, None]).unsqueeze(2).float()
+                    y += (mask * (self.F[:, None, None] * self.beta * h.norm(dim=2, keepdim=True)) *
+                          self.D[:, i][:, None, :]).to(y.dtype)
+                else:
+                    seg = y[:, self.start:]
+                    h = seg.float()
+                    seg += ((self.F[:, None, None] * self.beta * h.norm(dim=2, keepdim=True)) *
+                            self.D[:, i][:, None, :]).to(y.dtype)
                 return (y,)
             self.handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
 

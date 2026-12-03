@@ -45,7 +45,10 @@ os.environ.setdefault("CC", os.path.join(root, "runs", ".triton", "triton", "run
 os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "runs", ".triton-cache"))
 from colony_world.host_link import Conduits, conduit_edges  # noqa: E402
 from colony_world.run import Ticker  # noqa: E402
-from colony_world.surrogate_kernel import CompactSurrogate  # noqa: E402
+try:
+    from colony_world.surrogate_kernel import CompactSurrogate  # noqa: E402
+except ImportError:
+    CompactSurrogate = None
 from colony_world.tools.host_p0b import colony, keep_only  # noqa: E402
 from colony_world.tools.host_surrogate import trace  # noqa: E402
 from colony_world.tools.network_reference import world46  # noqa: E402
