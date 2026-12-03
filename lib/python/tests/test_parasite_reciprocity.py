@@ -10,7 +10,7 @@ from colony_world.es import midranks
 from colony_world.tools.host_b1 import Writer
 from colony_world.tools.parasite_divergence import divergence_G, first_divergence, written_logits
 from colony_world.tools.parasite_judge import paired_questions, world_stats
-from colony_world.tools.parasite_ps1 import (K, decide_parasites, free_species, influence_rate, initial_world,
+from colony_world.tools.parasite_ps1 import (K, aggregation, decide_parasites, free_species, influence_rate, initial_world,
                                              local_mates,
                                              midranks_fast, place, spearman, world_writes)
 from colony_world.tools.parasite_fuse import fuse_world
@@ -215,6 +215,32 @@ class Learning(unittest.TestCase):
         side = ((v > 0) & (c > 0)) | ((v < 0) & (c < 0))  # where the pay is differentiable and nonzero
         self.assertTrue(torch.allclose(num[side], ana[side], atol=1e-3))
         self.assertTrue(bool((ana[v < 0] > 0).all()), "a damage must teach to push the margin up")
+
+    def test_aggregation(self):
+        """COMPOSICION §14.2 on a ring of 400 neurons (each with its two neighbours): 40 parasites in one run of 20
+        neurons (two per neuron, two species) aggregate - index far above 1, one component -
+        while 40 spread one every 10 neurons do not touch; species on one neuron and its neighbours are assorted when
+        each run is one species."""
+        NODES = 400
+        idx = torch.arange(NODES)
+        nbr = torch.stack([(idx - 1) % NODES, (idx + 1) % NODES], 1)
+        g = torch.Generator().manual_seed(0)
+        nd = torch.arange(20).repeat(2)
+        sp = torch.zeros(40, dtype=torch.long)
+        sp[:20] = 1  # two species on every neuron
+        ag = aggregation(nd, sp, nbr, NODES, 4, g)
+        self.assertEqual(ag["M"], 20)
+        self.assertEqual(ag["components"], 1)
+        self.assertAlmostEqual(ag["largest"], 1.)
+        self.assertGreater(ag["index"], 15.)  # a run: 0.95 of the neighbours occupied, against 19 / 399 at random
+        self.assertLess(ag["index_null"], 5.)
+        self.assertAlmostEqual(ag["assort_expected"], .5)
+        spread = aggregation(torch.arange(0, 400, 10), torch.zeros(40, dtype=torch.long), nbr, NODES, 4, g)
+        self.assertEqual(spread["components"], 40)
+        self.assertEqual(spread["index"], 0.)
+        self.assertEqual(spread["assort"], 0.)  # no pairs at all
+        one = aggregation(torch.arange(20), torch.zeros(20, dtype=torch.long), nbr, NODES, 4, g)
+        self.assertAlmostEqual(one["assort"], 1.)
 
     def test_initial_maps_per_world(self):
         dev = torch.device("cpu")

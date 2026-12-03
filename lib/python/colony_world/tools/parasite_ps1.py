@@ -161,6 +161,11 @@ ARMS_S1 = [  # COMPOSICION §13: B (from scratch, perceiving, Lamarck) on a froz
     ("alone, free", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "qwen", "free"),
     ("stacked, free, darwin", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),  # §13.10
 ]
+ARMS_S2 = [  # COMPOSICION §14: colonies and the exchange of energy - the stacked Darwin arm with tau 0, 0.2, 0.5
+    ("darwin, tau 0", "influence", 0., "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.2", "influence", .2, "full", None, "none", "mixed", "", "own", "A", "free"),
+    ("darwin, tau 0.5", "influence", .5, "full", None, "none", "mixed", "", "own", "A", "free"),
+]
 
 
 def host_of(arm):
@@ -333,6 +338,62 @@ def graph(lo, L, H, dev):
     return nbr, cw / cw.sum(1, keepdim=True).clamp_min(1e-12)
 
 
+def aggregation(nd, sp, nbr, NODES, cap, gen):
+    """COMPOSICION §14.2, one world: its living's neurons nd and species sp (1-D, on any device), the graph's
+    neighbours nbr (NODES, K; a node's own index where it has none), the capacity cap. Returns the neighbourhood index
+    (the mean share of an occupied neuron's neighbours that are occupied, over its expectation at random, (M - 1) /
+    (NODES - 1)), the occupied subgraph's components (number, the largest's share, mean size) and the same for M
+    neurons at random (gen, a CPU generator), the species assortment (pairs on the same neuron or on neighbours: the
+    share of the same species, and its expectation sum p_s^2), and the occupied set (for the persistence)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    nd, sp, nbr = nd.cpu(), sp.cpu(), nbr.cpu()
+    occ_nodes = torch.unique(nd)
+    M = len(occ_nodes)
+
+    def structure(nodes):
+        occ = torch.zeros(NODES, dtype=torch.bool)
+        occ[nodes] = True
+        nb = nbr[nodes]
+        valid = nb != nodes[:, None]
+        frac = ((occ[nb] & valid).sum(1).float() / valid.sum(1).clamp_min(1).float()).mean()
+        pos = torch.full((NODES,), -1, dtype=torch.long)
+        pos[nodes] = torch.arange(len(nodes))
+        e = (occ[nb] & valid).nonzero()
+        r, c = e[:, 0].numpy(), pos[nb[e[:, 0], e[:, 1]]].numpy()
+        g = coo_matrix((torch.ones(len(r)).numpy(), (r, c)), shape=(len(nodes), len(nodes)))
+        n_c, lab = connected_components(g, directed=True, connection="weak")
+        sizes = torch.bincount(torch.tensor(lab))
+        return float(frac), int(n_c), float(sizes.max()) / max(len(nodes), 1), float(sizes.float().mean())
+    if M < 2:
+        return None
+    frac, n_c, big, mean_c = structure(occ_nodes)
+    rnd = torch.randperm(NODES, generator=gen)[:M]
+    frac0, n_c0, big0, mean_c0 = structure(rnd)
+    expect = (M - 1) / (NODES - 1)
+    # species on each neuron (at most cap), then the pairs on one neuron and on neighbouring ones
+    order = torch.argsort(nd, stable=True)
+    ks, ss = nd[order], sp[order]
+    rank = torch.arange(len(ks)) - torch.searchsorted(ks, ks)
+    keep = rank < cap
+    table = torch.full((NODES, cap), -1, dtype=torch.long)
+    table[ks[keep], rank[keep]] = ss[keep]
+    t_occ = table[occ_nodes]  # (M, cap)
+    same_n = ((t_occ[:, :, None] == t_occ[:, None, :]) & (t_occ[:, :, None] >= 0)).sum() - (t_occ >= 0).sum()
+    all_n = ((t_occ[:, :, None] >= 0) & (t_occ[:, None, :] >= 0)).sum() - (t_occ >= 0).sum()
+    nb = nbr[occ_nodes]
+    t_nb = table[nb]  # (M, K, cap)
+    valid = (nb != occ_nodes[:, None])[:, :, None, None]
+    a_, b_ = t_occ[:, None, :, None], t_nb[:, :, None, :]
+    pair = valid & (a_ >= 0) & (b_ >= 0)
+    same = int(same_n) + int((pair & (a_ == b_)).sum())
+    tot = int(all_n) + int(pair.sum())
+    p_s = torch.bincount(sp) / len(sp)
+    return dict(M=M, index=frac / expect, index_null=frac0 / expect, components=n_c, components_null=n_c0,
+                largest=big, largest_null=big0, mean_component=mean_c, mean_component_null=mean_c0,
+                assort=same / max(tot, 1), assort_expected=float((p_s ** 2).sum()), occupied=occ_nodes)
+
+
 def spearman(x, y):
     if len(x) < 3:
         return float("nan")
@@ -371,7 +432,7 @@ def main():
     ap.add_argument("--verdict", default="surrogate", choices=("surrogate", "exact"))
     ap.add_argument("--resume", default="", help="a saved state.pt to start from (each arm from its source arm)")
     ap.add_argument("--max-new", type=int, default=8)
-    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "s1"),
+    ap.add_argument("--arm-set", default="", choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "s1", "s2"),
                     help="ps: ARMS, x: ARMS_X, d: ARMS_D, r3: ARMS_R3 (default: x with --verdict exact, else ps)")
     ap.add_argument("--same-arm", action="store_true",
                     help="with --resume, each arm starts from the arm of its own name (a continuation)")
@@ -455,7 +516,7 @@ def main():
     layer_of = torch.arange(NODES, device=dev) // H
     # arms and worlds
     pool = {"ps": ARMS, "x": ARMS_X, "d": ARMS_D, "r3": ARMS_R3, "l1": ARMS_L1, "l1f": ARMS_L1F, "f1": ARMS_F1, "f2": ARMS_F2,
-            "p1": ARMS_P1, "p2": ARMS_P2, "s1": ARMS_S1}[
+            "p1": ARMS_P1, "p2": ARMS_P2, "s1": ARMS_S1, "s2": ARMS_S2}[
         a.arm_set or ("x" if a.verdict == "exact" else "ps")]
     assert a.verdict == "exact" or not any(x[1] == "divergence" for x in pool), "divergence needs --verdict exact"
     sel = [int(x) for x in a.arms.split(",")] if a.arms else list(range(len(pool)))
@@ -622,6 +683,9 @@ def main():
         gq.manual_seed(a.seed + 1 + 1000003 * int(st.get("tick", 0)))
         gr.manual_seed(a.seed + 2 + 1000003 * int(st.get("tick", 0)))
     tally_prev, tick_prev = tally.clone(), 0
+    income = torch.zeros(Wn, 3, device=dev)  # §14.2, 5: per world since the last log: basal, pay (positive), got
+    prev_occ = {}  # per world, the occupied neurons at the last log (the persistence)
+    g_agg = torch.Generator().manual_seed(a.seed + 5)
     per_node = a.node_cap if a.write_scale == "sqrtn-cap" else 1
     t0 = time.time()
 
@@ -695,6 +759,38 @@ def main():
                 species_per_world=[len(torch.unique(spc[idx][wid[idx] == w])) for w in ws.nonzero().squeeze(1).tolist()],
                 species=float(sum(len(torch.unique(spc[idx][wid[idx] == w])) for w in ws.nonzero().squeeze(1).tolist())
                               / max(int(ws.sum()), 1)))
+        # §14.2: aggregation, persistence, the economy and the link of density with pay, per world
+        occ_n = torch.zeros(Wn * NODES, device=dev).index_add_(0, wid[idx] * NODES + node[idx],
+                                                                torch.ones(len(idx), device=dev)).view(Wn, NODES)
+        dens = occ_n[wid[idx], node[idx]] + (occ_n[wid[idx][:, None], nbr[node[idx]]]
+                                             * (nbr[node[idx]] != node[idx][:, None])).sum(1)
+        rate = earned[idx] / lived[idx].clamp_min(1)
+        per_w = []
+        for w in range(Wn):
+            m_ = wid[idx] == w
+            ag = aggregation(node[idx][m_], spc[idx][m_], nbr, NODES, a.node_cap, g_agg)
+            if ag is None:
+                per_w.append(None)
+                continue
+            oc = ag.pop("occupied")
+            if w in prev_occ:
+                inter = len(set(oc.tolist()) & prev_occ[w])
+                ag["persistence"] = inter / max(len(set(oc.tolist()) | prev_occ[w]), 1)
+            prev_occ[w] = set(oc.tolist())
+            inc = income[w]
+            ag["transmitted_share"] = float(inc[2] / inc.sum().clamp_min(1e-12))
+            sub = (m_ & (lived[idx] > 0)).nonzero().squeeze(1)
+            sub = sub[torch.randperm(len(sub), device=dev, generator=gr)[:5000]]
+            ag["rho_density_pay"] = spearman(dens[sub].tolist(), rate[sub].tolist())
+            per_w.append(ag)
+        income.zero_()
+        for i, arm in enumerate(arms):
+            ags = [per_w[w] for w in (arm_of == i).nonzero().squeeze(1).tolist() if per_w[w] is not None]
+            if not ags:
+                continue
+            keys = [k for k in ags[0] if all(k in g_ for g_ in ags)]
+            out_["arms"][arm[0]]["aggregation"] = {k: float(sum(g_[k] for g_ in ags) / len(ags)) for k in keys}
+            out_["arms"][arm[0]]["aggregation_per_world"] = ags
         return out_
 
     def decide(idx, grad=False):
@@ -1009,6 +1105,8 @@ def main():
         # energy
         n_w = torch.zeros(Wn, device=dev).index_add_(0, wi, torch.ones(n, device=dev))
         E[idx] += a.basal / n_w[wi] + pay + got - a.metabolism
+        income[:, 0] += a.basal * (n_w > 0).float()
+        income.index_add_(0, wi, torch.stack([torch.zeros_like(pay), pay.clamp_min(0), got], 1))
         age[idx] += 1
         dead = idx[(E[idx] <= 0) | (torch.rand(n, device=dev, generator=gr) < a.mortality)]
         if len(dead):
@@ -1145,6 +1243,14 @@ def main():
                     f"(raw {x['raw_norm']:.2f}); a>0 {x['positive_share']:.2f}; max occ {x['max_occupancy']}; "
                     f"species {x['species_per_world']}")
             log(f"     new species so far {new_species}")
+            for name, x in h["arms"].items():
+                ag = x.get("aggregation")
+                if ag:
+                    log(f"     aggregation, {name}: index {ag['index']:.2f} (random {ag['index_null']:.2f}); components "
+                        f"{ag['components']:.0f} (random {ag['components_null']:.0f}), largest {ag['largest']:.3f} "
+                        f"(random {ag['largest_null']:.3f}); assortment {ag['assort']:.3f} (expected "
+                        f"{ag['assort_expected']:.3f}); persistence {ag.get('persistence', float('nan')):.2f}; "
+                        f"transmitted {ag['transmitted_share']:.3f}; rho(density, pay) {ag['rho_density_pay']:+.3f}")
             if any(forms):
                 fwin = fstats - fstats_prev
                 for i, arm in enumerate(arms):

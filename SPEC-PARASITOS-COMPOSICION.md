@@ -627,3 +627,100 @@ Emparejado mundo a mundo, 24 mundos, en libre:
 - La transmisión de energía (τ = 0 en todos estos brazos).
 - La estructura o agregación de las poblaciones.
 - Otra A: todo está sobre las mismas 8 A de la semilla 0.
+
+## 14. Colonias e intercambio de energía en la apilada (03/12/2026)
+
+**La pregunta (usuario).** ¿Aportan algo a la ayuda las agrupaciones (colonias) y el intercambio de energía entre
+vecinos? Hasta ahora todo se hizo con τ = 0: sin transmisión. El campo que perciben es, por tanto, siempre 0, y el
+tirón hacia el campo no actúa. Las únicas agrupaciones posibles son las de los nacimientos, que caen en la neurona del
+padre o en una vecina.
+
+### 14.1 La física que entra en juego con τ > 0
+Ya existe (PS1 §7.3):
+- una fracción τ de lo que cobra cada parásito (sólo de lo positivo) se deposita en su neurona;
+- fluye un paso por las aristas, según la conductancia, a los ocupantes de las vecinas;
+- el campo se acumula y decae a la mitad en cada tick;
+- cada parásito percibe el campo en su neurona y en sus vecinas, y su decisión de moverse incluye un tirón hacia el
+  campo.
+
+Así, con τ > 0 la energía se comparte con los vecinos y puede atraer a otros: es el mecanismo de formación de colonias
+del mundo.
+
+### 14.2 Medidas de agregación (en cada log, por mundo, sobre el grafo de neuronas del sustrato)
+1. **Vecindad ocupada.** Para cada neurona ocupada, la fracción de sus vecinas en el grafo (k = 8) que también lo
+   están, dividida por la esperada si las M neuronas ocupadas estuvieran al azar, (M − 1)/(NODES − 1). Más de 1
+   significa agregación.
+2. **Componentes.** Componentes conexas del subgrafo de neuronas ocupadas: cuántas, la parte del mayor y el tamaño
+   medio. Se comparan con un nulo de M neuronas al azar, sorteado en cada log.
+3. **Asortatividad de especie.** Entre pares de individuos en la misma neurona o en neuronas vecinas, la fracción de
+   la misma especie, frente a Σ p_s² (la esperada con las frecuencias de especie del mundo).
+4. **Persistencia.** Jaccard entre los conjuntos de neuronas ocupadas de dos logs consecutivos (cada 200 ticks).
+5. **Economía.** La parte de los ingresos de cada mundo que llega por transmisión, frente al pago y la renta basal.
+6. **Función.** Correlación de Spearman, entre los vivos, de la densidad local (ocupantes en su neurona y en sus
+   vecinas) con lo que cobra por tick.
+
+### 14.3 Brazos y ejecución
+"Apilada, libre, darwin" (13.10) con τ = 0, τ = 0,2 y τ = 0,5. Mismos huéspedes'_j, 48 preguntas por tick, κ = 75,
+4000 ticks, 8 mundos por brazo. Semillas de B 0, 1 y 2, cada una con juez exacto.
+
+**Se informa:**
+- la ayuda (neto libre, emparejado contra τ = 0);
+- las medidas de agregación por brazo a lo largo del tiempo;
+- por mundo, la relación entre agregación y ayuda.
+
+Darwin y no Lamarck: que el resultado sea del ecosistema sin gradiente en el simbionte (13.10).
+
+### 14.4 Qué cuenta como resultado
+Las colonias y el intercambio aportan si se cumplen dos cosas:
+1. τ > 0 produce más agregación que τ = 0 (índice de vecindad y componente mayor por encima del nulo y de τ = 0);
+2. la ayuda emparejada mejora.
+
+Si hay agregación sin mejora en la ayuda, las colonias se forman pero no sirven al huésped. Si no hay agregación, la
+física actual no las forma con este pago.
+
+### 14.5 Resultado, semillas 0–2 (03/12/2026)
+
+`runs/parasite-stack/s2-s{0,1,2}` y sus jueces. Neto libre frente a Qwen solo, media de 24 mundos (tablas 1.ª / 2.ª
+/ C / total):
+
+| brazo | tablas 1.ª | tablas 2.ª | C | total | emparejado frente a τ = 0 (total) |
+|---|---|---|---|---|---|
+| darwin, τ = 0 | +44,7 | +2,9 | +9,5 | +57,0 | — |
+| darwin, τ = 0,2 | +42,6 | +1,6 | +0,2 | +44,5 | −12,5 ± 6,2 (p = 0,055) |
+| darwin, τ = 0,5 | +36,9 | −2,4 | −12,8 | +21,8 | **−35,3 ± 6,2** (p = 8e-6) |
+
+Agregación al final, media de las 3 semillas:
+
+| | τ = 0 | τ = 0,2 | τ = 0,5 | azar |
+|---|---|---|---|---|
+| índice de vecindad | 5,5 | 5,8 | 6,1 | 1,0 |
+| componentes | 171 | 171 | 211 | ~1120 |
+| componente mayor | 0,90 | 0,89 | 0,86 | 0,05 |
+| asortatividad (esperada) | 0,88 (0,76) | 0,77 (0,68) | 0,52 (0,40) | — |
+| persistencia (Jaccard cada 200 ticks) | 0,12 | 0,12 | 0,11 | — |
+| ingresos por transmisión | 0 | 0,7 % | 1,2 % | — |
+| ρ(densidad local, pago) | +0,31 | +0,21 | +0,06 | — |
+
+Las neuronas ocupadas son unas 1.750–1.820 por mundo.
+
+**Lectura**
+1. **Las colonias existen sin intercambio de energía.** Con τ = 0, las neuronas ocupadas forman casi una sola
+   componente conexa (90 % frente al 5 % al azar). Cada neurona ocupada tiene 5,5 veces más vecinas ocupadas que al
+   azar, con asortatividad de especie por encima de la esperada. Su origen: los hijos nacen en la neurona del padre o
+   en una vecina. Además, los que viven en zonas densas cobran más (ρ = +0,31).
+2. **Las colonias no son estables en el sitio.** Sólo el 12 % de las neuronas ocupadas sigue ocupado 200 ticks
+   después. La estructura (una gran componente) persiste, pero se desplaza.
+3. **El intercambio de energía, tal como está, perjudica la ayuda**: −12 con τ = 0,2 y −35 con τ = 0,5, en las tres
+   partes. Agrega un poco más (índice 6,1), pero mueve muy poca energía (1,2 % de los ingresos) y rompe el vínculo
+   entre densidad y pago (ρ baja de +0,31 a +0,06).
+4. **Por mundo, más agregación va con algo más de ayuda** (Spearman +0,24, p = 0,045, 72 mundos), pero está mezclado
+   con τ.
+
+**Por qué el intercambio puede perjudicar.** Dos mecanismos, y aún no se sabe cuál pesa:
+- **Económico.** Una parte de lo que cobra quien ayuda pasa a sus vecinos, ayuden o no. Eso debilita la selección
+  sobre la contribución (ρ densidad–pago cae).
+- **Perceptivo.** El campo de energía entra como percepto en el mapa que decide la escritura (tanh del campo propio y
+  del de los vecinos). Con τ > 0 el campo deja de ser 0 y mete en la escritura un ruido que no depende de la pregunta.
+
+Se distinguen con un brazo τ > 0 en el que el campo no entre en la decisión de escribir: sólo en el movimiento y el
+tirón.
