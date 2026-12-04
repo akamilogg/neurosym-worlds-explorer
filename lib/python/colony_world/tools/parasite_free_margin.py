@@ -15,7 +15,7 @@ A's writes: from a PS1 state (--base-run, --base-arm), world j's population deci
 (--percept), checked against the run's saved writes on the reserved questions. Supports semicolon-separated stacked
 runs (--base-run runA;runB --base-arm "armA;armB") and batched bf16/fp32 tracing (--batch-size, --dtype, --reuse-from).
 
-Usage: parasite_free_margin.py <out_dir> [--sets life] [--no-forced] [--batch-size 16] [--dtype auto]
+Usage: parasite_free_margin.py <out_dir> [--sets life] [--no-forced] [--batch-size 8] [--dtype fp32]
        [--base-run runs/parasite-p-s0/p1-fix --base-arm "lamarck, tables, perceives" --worlds 0]
 """
 import argparse
@@ -403,7 +403,8 @@ def trace_part_batched(model, tok, plain, writer, Pf, eos, im_end, layers, beta,
                m_free=torch.tensor(m_free_l),
                G_free=torch.stack(G_free_l),
                reused=reused,
-               ids=[t["id"] for t in tasks])
+               ids=[t["id"] for t in tasks],
+               ctx=ctx_l, start=starts)  # the critical step's context and the write's start (SPEC-NOCHES-SUCESIVAS)
 
     # 4. Optional batched forced-margin backwards
     if compute_forced:
@@ -460,9 +461,11 @@ def main():
                     help="arm name(s), semicolon-separated if --base-run is a stack")
     ap.add_argument("--worlds", default="0-7")
     ap.add_argument("--max-new", type=int, default=8)
-    ap.add_argument("--batch-size", type=int, default=16, help="questions per batch (1 = original serial path)")
-    ap.add_argument("--dtype", default="auto", choices=("auto", "bf16", "fp16", "fp32"),
-                    help="model dtype (auto = bf16 on CUDA if supported, else fp32)")
+    ap.add_argument("--batch-size", type=int, default=4,
+                    help="questions per batch (1 = original serial path; 8 overflows the 12 GB card on the reserved questions, COMPOSICION §16.5)")
+    ap.add_argument("--dtype", default="fp32", choices=("auto", "bf16", "fp16", "fp32"),
+                    help="model dtype; fp32 matches the serial trace (G to 1e-4) and the exact judge; bf16 flips 7 of "
+                         "400 free verdicts and errs 13%% on G (COMPOSICION §16.1), so it is not the default")
     ap.add_argument("--no-forced", action="store_true", help="skip the forced margin backward (~2x faster)")
     ap.add_argument("--reuse-from", default="",
                     help="optional previous host dir/file (e.g. qwen/qwen.pt) to reuse unchanged questions' G_free")

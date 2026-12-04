@@ -97,6 +97,34 @@ COMPETENT = {
     "update2last": lambda rng: update2(rng, "last"),
     "update2first": lambda rng: update2(rng, "first"),
 }
+
+
+def add3(rng):
+    a, b, c = (rng.randint(10, 99) for _ in range(3))
+    return f"What is {a} + {b} + {c}? Answer with the number only.", str(a + b + c)
+
+
+def sub2(rng):
+    """a - b with two-digit numbers, in either order: half the results are negative."""
+    a, b = rng.sample(range(10, 100), 2)
+    return f"What is {a} - {b}? Answer with the number only.", str(a - b)
+
+
+def mul1(rng):
+    a, b = rng.randint(12, 99), rng.randint(3, 9)
+    return f"What is {a} * {b}? Answer with the number only.", str(a * b)
+
+
+def mid3(rng):
+    """The middle one of three numbers (neither the largest nor the smallest)."""
+    xs = rng.sample(range(10, 100), 3)
+    return (f"Which number is in the middle, neither the largest nor the smallest: {xs[0]}, {xs[1]} or {xs[2]}? "
+            "Answer with the number only.", str(sorted(xs)[1]))
+
+
+# families with headroom for the successive nights (SPEC-NOCHES-SUCESIVAS §2, N0): candidates for a far family, apart
+# from FAMILIES and COMPETENT so that no tool draws them by default
+HEADROOM = {"add3": add3, "sub2": sub2, "mul1": mul1, "mid3": mid3}
 # scenes asked both ways (SPEC-COLONIA-HUESPED §23): task 2j and 2j + 1 of a family share scene j - its tables, their
 # order and the key asked - and ask for the current table and for the archived one
 PAIRED = {"archivedp4": 4, "archivedp8": 8}
@@ -118,7 +146,8 @@ def archived_pair(rng, size, asks):
 
 
 def make(partition, family, index):
-    if partition not in PARTITIONS or (family not in FAMILIES and family not in PAIRED and family not in COMPETENT):
+    if partition not in PARTITIONS or (family not in FAMILIES and family not in PAIRED and family not in COMPETENT
+                                         and family not in HEADROOM):
         raise ValueError(f"Unknown partition {partition} or family {family}")
     if family in PAIRED:  # a scene asked both ways: the seed is the scene's
         seed = int(hashlib.sha256(f"{partition}|{family}|scene {index // 2}".encode()).hexdigest()[:16], 16)
@@ -127,7 +156,7 @@ def make(partition, family, index):
                     answer=made[1], archived=made[2], asks=made[3], scene=f"{partition}/{family}/{index // 2}")
         return task
     seed = int(hashlib.sha256(f"{partition}|{family}|{index}".encode()).hexdigest()[:16], 16)
-    made = (FAMILIES.get(family) or COMPETENT[family])(random.Random(seed))
+    made = (FAMILIES.get(family) or COMPETENT.get(family) or HEADROOM[family])(random.Random(seed))
     task = dict(id=f"{partition}/{family}/{index}", partition=partition, family=family,
                 prompt=made[0], answer=made[1])
     if len(made) > 2:

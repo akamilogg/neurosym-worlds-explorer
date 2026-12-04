@@ -1009,3 +1009,253 @@ siguientes frentes (los tres primeros ya implementados en `70cdbf3`):
 5. **Banco sin techo estático y reevaluación de aprendizaje en vida (spec nueva):**
    [SPEC-BANCO-MEMORIA-SIMBIONTE](SPEC-BANCO-MEMORIA-SIMBIONTE.md) (memoria de 1–2 bits + `L1 (b)` y `L1f` con signo
    corregido).
+
+## 16. Iterar rápido (03/12/2026)
+
+**Por qué.** El usuario prioriza la velocidad de iteración sobre la rigurosidad de cada paso: explorar barato y
+confirmar caro sólo lo que lo merezca. Antes de esto, un experimento de tres semillas costaba unos 25 minutos: el
+sustituto, unos 4,5 minutos por semilla, más el juez exacto, unos 4. Un huésped nuevo costaba 56 minutos de
+trazado. El punto de partida es una revisión externa con su implementación (70cdbf3, Cursor). Lo de abajo es lo que
+se comprobó y se cambió.
+
+### 16.1 Trazado del margen libre (`parasite_free_margin.py`)
+Medido en el huésped A del mundo 0, sobre las 400 preguntas de `life`:
+
+| variante | tiempo | frente al trazado original |
+|---|---|---|
+| original: de una en una, con pasada forzada | 158 s | — |
+| de una en una, sin pasada forzada | 103 s | igual |
+| lotes de 8, fp32, con pasada forzada | 69 s | igual |
+| **lotes de 8, fp32, sin pasada forzada** | **40 s** | igual: 400/400 aciertos y pasos, G con error relativo de 1e-4 |
+| lotes de 8, bf16 | 26 s | **distinto**: 7 veredictos libres cambian, error de G mediano del 13 % |
+| lotes de 16 | — | sin memoria (GPU de 12 GB) |
+
+Con Qwen limpio, fp32 en lotes de 8 también coincide exactamente.
+
+**Opciones por defecto:** fp32 y lotes de 8; bf16 queda como opción. Un huésped completo (`life` + `reserved`)
+cuesta unos 2 minutos, así que 8 huéspedes son unos 15 minutos, frente a 56.
+
+### 16.2 Escrituras dispersas en el tick (`parasite_ps1.py`)
+El tick construía las escrituras de cada mundo como matrices densas de mundos × preguntas × neuronas (53.504), y lo
+mismo la G del huésped, aunque sólo está ocupado un 3 % de las neuronas.
+
+Ahora:
+- la escala de cada individuo por pregunta sale de las sumas por neurona ocupada (`scales_q`);
+- el desplazamiento del margen es la suma por mundo de las contribuciones individuales, con G leída en la neurona
+  de cada uno;
+- las medidas sobre `reserved` se calculan igual.
+
+El camino denso sólo se usa con el veredicto exacto o las muestras de forma (L1f).
+
+**Equivalencia.** Con `PS1_CHECK_SPARSE=1` cada tick compara las dos versiones. Las líneas de medida de 20 ticks son
+idénticas a las de la versión anterior (`parasite_ps1_dense_ref.py`).
+
+**Velocidad.** Con 120 mundos se pasa de 0,47 a 0,078 s por tick. La GPU está al 12 % de uso: el límite ahora es
+lanzar muchas operaciones pequeñas.
+
+### 16.3 Sin juez exacto al iterar
+La medida del sustituto que el log ya da sobre `reserved` (rescates − daños frente a host', con la G libre del
+huésped) predice el neto del juez exacto (frente a host') en los 45 brazos-semilla de S2–S5:
+- Pearson 0,993, pendiente 1,10;
+- la misma ordenación de brazos en 11 de 12 ejecuciones (en la otra, ρ = 0,9).
+
+A 2.000 ticks: Pearson 0,94 y ordenación media ρ = 0,96.
+
+**Protocolo.** Explorar con el bucle rápido y confirmar con 4.000 ticks y juez exacto.
+
+El bucle rápido es una ejecución con 24 mundos por brazo sobre los 8 huéspedes (`--host-cycle 8`, que equivale a
+tres semillas de B), 2.000 ticks y sin juez (`runs/parasite-stack/chain-fast.sh`). El log guarda el neto por mundo
+(`net_per_world`) para las pruebas emparejadas.
+
+**Validación con S5** (frente a host'):
+
+| brazo | rápido (sustituto) | completo (sustituto) | completo (exacto) |
+|---|---|---|---|
+| τ = 0 | 61,2 | 66,3 | 70,0 |
+| global por mérito | 52,8 | 63,4 | 63,6 |
+| local por mérito, sin campo | 44,8 | 53,4 | 52,7 |
+| local por mérito | 40,8 | 48,3 | 47,5 |
+| vecinal, sin campo | 22,5 | 40,7 | 39,3 |
+
+La ordenación es la misma. Con menos ticks las diferencias salen algo mayores.
+
+**Coste:** unos 3–4 minutos por experimento de 4–5 brazos (el primer bucle rápido, aún denso, tardó 16), frente a
+unos 25.
+
+### 16.4 Primer uso: el presupuesto de la apilada (s1b, bucle rápido)
+**La pregunta** (revisión externa). A y B escriben cada uno con norma 1 por capa y son ortogonales (cos ≈ 0,00 en
+S1, `parasite_stack_diag.py`). La apilada escribe, por tanto, con norma √2 = 1,41, y la sola con 1. ¿Cuánto del +21
+de la apilada sobre la sola (§13.10) es sólo presupuesto?
+
+**Brazos** (`--arm-set s1b`): "apilada, libre, darwin" frente a "sola, libre, darwin" con f = 1; 1,41; 2. Son 24
+mundos por brazo y 2.000 ticks.
+
+**Referencia común.** La apilada se mide frente a host' y la sola frente a Qwen. Para ponerlas frente a Qwen se suma
+el efecto de A, que el trazado da exacto: aciertos libres en `reserved` de cada huésped A menos los de Qwen.
+- Por huésped: −22, −18, +15, −65, −21, +1, +16, −18.
+- Media −14,0, que es lo mismo que mide el juez para "A alone" en S2 s0.
+
+| brazo (frente a Qwen) | total |
+|---|---|
+| apilada | **+47,3** |
+| sola, f = 1 | +20,9 |
+| sola, f = 1,41 (misma norma que la apilada) | +30,9 |
+| sola, f = 2 | +37,3 |
+
+| comparación emparejada | total |
+|---|---|
+| apilada − sola f = 1 | +26,4 ± 4,6 (21+/2−, p = 7e-6) |
+| apilada − sola f = 1,41 | **+16,4 ± 4,9** (19+/5−, p = 0,003) |
+| apilada − sola f = 2 | +10,0 ± 3,9 (20+/4−, p = 0,02) |
+
+**Lectura**
+1. **El presupuesto explica algo más de un tercio.** A igual norma, la ventaja baja de +26 a +16, pero sigue siendo
+   significativa. Ni con el doble de norma la sola alcanza a la apilada (+10).
+2. **Lo que el presupuesto no da es lo de fuera.** Con más f, la sola gana en tablas (+20 → +51) y pierde fuera
+   (+0,4 → −13). La apilada consigue las dos cosas (tablas +14,8 y fuera +46,5 frente a host'): B, relinealizado
+   sobre Qwen + A, repara lo que A rompe.
+3. **Queda en pie que componer por etapas aporta**, aunque menos que lo estimado en §13.10. Es la parte de la
+   relinealización: B ve la G de Qwen + A, no la de Qwen.
+
+Es resultado del bucle rápido (sustituto a 2.000 ticks). La confirmación sería con 4.000 ticks y juez exacto.
+
+### 16.5 Límite de memoria del bucle rápido
+El pico de memoria de la GPU crece unos 30 MB por mundo sobre una base de unos 2 GB: 2,4 GB con 12–28 mundos, 3,4
+con 48 y 5,0 con 112. El tick ahora lo registra.
+
+Con 168 mundos (s6 entera) la GPU de 12 GB, que comparte el escritorio, se llenó: el driver pasó a la memoria del
+sistema, el tick subió a 0,65 s y la memoria virtual de Windows se agotó. p3 cayó con segmentation fault y s6 hubo
+que pararla.
+
+**Regla:** menos de unos 100 mundos por ejecución. `chain-fast.sh` acepta `set:brazos:nombre` para partir un
+conjunto, y usa `expandable_segments`.
+
+### 16.6 La compuerta PCA (p3 frente a p3own, bucle rápido sobre Qwen libre)
+Código de la revisión externa (70cdbf3):
+- la escritura es a_q = tanh(α) · σ(γ₀ + W_g · z_q);
+- z_q es el PCA-8 del residuo en el último token de la capa del parásito, sin supervisión.
+
+La referencia es `ARMS_P3OWN`: los mismos brazos con la percepción de la neurona propia. La comparación se empareja
+por mundo j.
+
+| brazo | propia: T / C / total | compuerta: T / C / total | compuerta − propia |
+|---|---|---|---|
+| lamarck, tablas (pago sólo T) | +46,9 / −56,8 / −10,0 | +23,7 / −9,3 / +14,4 | **+24,3 ± 4,6** (p = 2e-5) |
+| lamarck, competentes (pago sólo C) | +3,5 / +6,2 / +9,7 | +2,0 / +3,2 / +5,3 | −4,4 ± 2,1 (p = 0,04) |
+| lamarck, las dos | +49,6 / −7,7 / +41,9 | +24,0 / +2,2 / +26,2 | −15,7 ± 3,5 (p = 2e-4) |
+| darwin, las dos | +22,2 / −0,1 / +22,0 | +3,1 / +0,8 / +3,8 | −18,2 ± 3,9 (p = 1e-4) |
+
+**Lectura**
+1. **La compuerta encamina algo.** La especialista en tablas con compuerta rompe C seis veces menos (−9 frente a −57)
+   y gana en T la mitad (+24 frente a +47). Si sólo escribiera más flojo, las dos cosas bajarían en la misma
+   proporción.
+   - Su escritura varía más con la pregunta (0,056 frente a 0,006).
+   - Es la propiedad que necesita una A para componer sin que B tenga que reparar lo que rompe.
+2. **Aprende más despacio.** Con pago completo, Lamarck con compuerta queda 16 por debajo, y Darwin no la encuentra
+   en 2.000 ticks (+3,8, |w| 0,26). La compuerta parte en σ ≈ 0,5, que la mitad de la amplitud, y tiene más
+   dimensiones que buscar.
+
+### 16.7 El intercambio corregido (s6, bucle rápido, apilada, campo apagado)
+Código de la revisión externa:
+- `neighbours-occ`: reparto a las vecinas ocupadas, sin fuga;
+- `merit-net`: mérito con signo, que se hereda, y el cedente entra en el denominador local.
+
+| brazo − τ 0 (emparejado por mundo) | mezcladas | por bloques |
+|---|---|---|
+| vecinal sin fuga | **−29,3 ± 7,3** (p = 6e-4) | **−23,5 ± 6,5** (p = 0,001) |
+| mérito neto local | +1,0 ± 2,8 (p = 0,72) | −1,0 ± 4,6 (p = 0,83) |
+| mérito neto global | −2,9 ± 4,8 (p = 0,56) | — |
+
+**Lectura**
+1. **La fuga no era la causa principal del daño vecinal.** Sin fuga, el reparto a partes iguales sigue costando
+   23–29, y sobreviven el doble de especies (24 frente a 11). La lectura de §14.6 se sostiene: es un subsidio a quien
+   no contribuye.
+2. **El mérito corregido deja de dañar, pero no ayuda,** ni con tareas mezcladas ni por bloques. Es lo que predice
+   §15.10: sin sinergia, el intercambio no tiene nada que añadir a un crédito individual que ya es justo.
+3. **Los bloques no cambian esto.** Que la energía mantenga vivos a especialistas fuera de su tarea no se nota con
+   bloques de este tamaño.
+
+**Nota.** El mérito heredado contradice lo validado en §15.8 (sin herencia). Aquí sólo se mide la versión de la
+revisión; las tres correcciones no se han separado.
+
+### 16.8 Apilar sobre una A que encamina (bucle rápido)
+**Montaje.**
+- A es la especialista en tablas con compuerta de p3, mundos 0–7.
+- Se trazaron 8 huéspedes nuevos: Qwen + A con compuerta, en lotes de 4 y fp32. Con lotes de 8 el proceso subía a
+  9,5 GB y agotaba la memoria virtual en las preguntas `reserved`.
+- Encima va B, el brazo "darwin, τ 0" de S3, con 24 mundos y 2.000 ticks.
+
+Todo frente a Qwen, sobre las 700 preguntas `reserved`: 200 de tablas (Qwen acierta 96) y 500 de fuera (Qwen
+acierta 449). A sola es exacta, del trazado; B es el sustituto frente a host'.
+
+| | A sola: T / C | B sobre host': T / C | A + B frente a Qwen: T / C / total |
+|---|---|---|---|
+| A propia (p1-fix) | +30,6 / −44,6 | +14,8 / +46,5 | +45,4 / +1,9 / **+47,3** |
+| A con compuerta (p3) | +19,2 / −5,4 | +8,6 / +7,5 | +27,8 / +2,1 / **+29,9** |
+| sola, f = 1 (referencia) | — | — | +20,5 / +0,4 / +20,9 |
+| sola, f = 1,41 (referencia) | — | — | +37,5 / −6,6 / +30,9 |
+
+Apilada sobre A con compuerta − apilada sobre A propia: −17,4 ± 5,2 (5+/19−, p = 0,003).
+
+**Lectura (corrige el alcance de §13.9–§13.10)**
+1. **Fuera, B repara; no aprende nada nuevo.** Con la A propia, el +46,5 de B fuera es casi exactamente deshacer el
+   −44,6 de A. Frente a Qwen, fuera queda en +1,9 en el bucle rápido. Con el juez a 4.000 ticks quedaba en +8 a +12
+   de 500 (§13.10, S3–S5).
+2. **Con una A que no rompe, B tiene poco que hacer** (+16 frente a host'), y la apilada queda igual que la sola con
+   la misma norma (+29,9 frente a +30,9). La ventaja de componer por etapas a igual norma (§16.4, +16) era sobre
+   todo reparar.
+3. **El cuello de botella es aprender C.** Qwen ya acierta 449 de 500 fuera. Los veredictos que pueden cambiar son
+   pocos y los márgenes son grandes. Ninguna configuración ha subido C más de unos 10 sobre Qwen. Lo que sí se aprende
+   son las tablas (Qwen 96/200): +20 a +45.
+4. **La A con compuerta aprende menos tablas** (+19 frente a +31): la compuerta frena el aprendizaje (§16.6).
+
+**Consecuencia.** Lo que se ha llamado "componer" ha sido aprender T y reparar el daño colateral. Para medir
+composición de verdad hace falta una segunda familia con margen de mejora, como T: que Qwen falle en la mitad.
+
+### 16.9 Sustituto fijo: componer sin trazar (03–04/12/2026)
+**Pregunta (usuario).** Si una A que no rompe deja poco que hacer a B, ¿hace falta trazar un huésped' por mundo? ¿O
+el sustituto puede quedar fijo durante toda la evolución y entre rondas de tareas?
+
+**1. ¿Ve el sustituto libre de Qwen, fijo, el efecto de A?** (`parasite_fixed_surrogate.py`)
+- Se reconstruye la escritura de A por pregunta `reserved`.
+- Se predice su cambio de veredicto con el margen y la G libres de Qwen: v = 1[m + f·D_A·G > 0] − 1[m > 0].
+- Se compara con el cambio exacto en el huésped' trazado. Son 8 mundos de cada A.
+
+| | tablas: predicho / real | fuera: predicho / real | daños vistos | rescates vistos |
+|---|---|---|---|---|
+| A propia (p1-fix) | +34,4 / +30,6 | −37,6 / −44,6 | 75 % | 95 % |
+| A con compuerta (p3) | +18,9 / +19,2 | −4,8 / −5,4 | 82 % | 90 % |
+
+El sustituto libre fijo ve casi todo el efecto de A. El daño de la A de p1-fix era invisible sólo para el sustituto
+**forzado** con el que se entrenó (37 % de daños vistos, §13.8), no para el libre.
+
+**2. Huéspedes virtuales.** `--virtual-out` escribe archivos de huésped con la G libre de Qwen y A como desplazamiento
+congelado en el margen (m + f·D_A·G). `parasite_ps1.py --host-dir` los usa sin cambios. Los 8 se construyen en
+segundos, frente a 15 minutos de trazado.
+
+**3. Juez exacto** (24 mundos, 2.000 ticks; B = "darwin, τ 0"; el juez usa siempre la A real):
+
+| | tablas 1.ª | tablas 2.ª | fuera | total frente a Qwen |
+|---|---|---|---|---|
+| B sobre huéspedes virtuales (+ A) | +39,3 | −0,8 | +6,5 | **+45,1 ± 6,3** |
+| B sobre huéspedes trazados (+ A) | +42,0 | +2,0 | +5,2 | **+49,2 ± 5,1** |
+| sola, f = 1 | +18,0 | +0,4 | −0,5 | +17,9 |
+| sola, f = 1,41 | +40,0 | −5,9 | −6,6 | +27,5 |
+| sola, f = 2 | +54,5 | −22,4 | −22,8 | +9,4 |
+| A sola | +38,6 | −8,0 | −44,6 | −14,0 |
+
+- virtuales − trazados: **−4,1 ± 6,1** (p = 0,51): sin diferencia;
+- trazados − sola f = 1,41: +21,6 ± 5,3 (p = 5e-4);
+- virtuales − sola f = 1,41: +17,5 ± 5,3 (p = 0,003).
+
+**Lectura**
+1. **Se compone sin trazar.** Una B entrenada sobre el sustituto fijo de Qwen, con A como desplazamiento, ayuda igual
+   que una entrenada sobre el huésped' trazado. Desde ahora el sustituto queda fijo:
+   - cada población congelada es un desplazamiento más;
+   - cada ronda de tareas es una continuación sobre la misma G.
+2. **El juez confirma el control de presupuesto de §16.4,** y con más fuerza: a igual norma la apilada gana +22 en
+   exacto (+16 en el sustituto).
+3. **El límite del sustituto es la norma.** "Sola, f = 2" da +37 en el sustituto y +9 en exacto: con escrituras
+   grandes aparece daño no lineal (tablas 2.ª y fuera, −22 cada una). La región de confianza está en torno a norma
+   1–1,4 por capa. Por encima hay que comprobar con un trazado real (unos 2 minutos por huésped) o con el juez.
+4. **C sigue sin aprenderse más allá de reparar** (+5 a +7 de 500 frente a Qwen, §16.8).

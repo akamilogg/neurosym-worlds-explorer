@@ -167,6 +167,7 @@ def blind_field_write(arm):
 
 
 EXCHANGES = ("neighbours", "merit-local", "merit-global", "neighbours-occ", "merit-net-local", "merit-net-global")
+CHECK_SPARSE = os.environ.get("PS1_CHECK_SPARSE") == "1"  # COMPOSICION §16.2: the sparse writes against the dense
 MERIT_LAMBDA = .9  # COMPOSICION §15.1: half-life of about 7 ticks
 
 
@@ -317,6 +318,15 @@ ARMS_P3 = [  # Modular composition on clean Qwen (free surrogate, 0 re-tracing):
     ("lamarck, competent, pca-gate", "influence", 0., "outside", None, "lamarck", "mixed", "", "pca-gate", "qwen", "free"),
     ("lamarck, both, pca-gate", "influence", 0., "full", None, "lamarck", "mixed", "", "pca-gate", "qwen", "free"),
     ("darwin, both, pca-gate", "influence", 0., "full", None, "none", "mixed", "", "pca-gate", "qwen", "free"),
+]
+ARMS_NIGHT = [  # SPEC-NOCHES-SUCESIVAS: a night's population, as §16.9's B (darwin, tau 0, own percept), on --night
+    ("night", "influence", 0., "full", None, "none", "mixed", "", "own"),
+]
+ARMS_P3OWN = [  # COMPOSICION §16.6: P3's arms with the own neuron's percept instead of the gate (its reference)
+    ("lamarck, tables, own", "influence", 0., "niche", None, "lamarck", "mixed", "", "own", "qwen", "free"),
+    ("lamarck, competent, own", "influence", 0., "outside", None, "lamarck", "mixed", "", "own", "qwen", "free"),
+    ("lamarck, both, own", "influence", 0., "full", None, "lamarck", "mixed", "", "own", "qwen", "free"),
+    ("darwin, both, own", "influence", 0., "full", None, "none", "mixed", "", "own", "qwen", "free"),
 ]
 ARMS_P4 = [  # F2 fusion of pca-gate populations on clean Qwen free surrogate (0 re-tracing)
     ("fused, pca-gate", "influence", 0., "full", "fused", "lamarck", "mixed", "", "pca-gate", "qwen", "free"),
@@ -636,9 +646,12 @@ def main():
     ap.add_argument("--resume", default="", help="a saved state.pt to start from (each arm from its source arm)")
     ap.add_argument("--max-new", type=int, default=8)
     ap.add_argument("--arm-set", default="",
-                    choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "p3", "p4",
-                             "s1", "s1b", "s2", "s3", "s4", "s5", "s6"),
+                    choices=("", "ps", "x", "d", "r3", "l1", "l1f", "f1", "f2", "p1", "p2", "p3", "p3own", "p4",
+                             "s1", "s1b", "s2", "s3", "s4", "s5", "s6", "night"),
                     help="ps: ARMS, x: ARMS_X, d: ARMS_D, r3: ARMS_R3 (default: x with --verdict exact, else ps)")
+    ap.add_argument("--night", default="",
+                    help="SPEC-NOCHES-SUCESIVAS: a day's night.pt (parasite_nights.py day): Qwen's free G for the questions "
+                         "the day lived and the reserved ones, each world's real margin from the day, the percepts")
     ap.add_argument("--same-arm", action="store_true",
                     help="with --resume, each arm starts from the arm of its own name (a continuation)")
     ap.add_argument("--gcache-max", type=int, default=6000, help="divergence G kept (about 100 KB each)")
@@ -653,6 +666,9 @@ def main():
                     help="COMPOSICION §13: parasite_free_margin.py's hosts (qwen/qwen.pt, hostA/world<j>.pt)")
     ap.add_argument("--host-world", type=int, default=-1,
                     help="if >= 0, all stacked worlds run on this single canonical world<j>.pt (8x faster iteration)")
+    ap.add_argument("--host-cycle", type=int, default=0,
+                    help="if > 0, world j of an arm runs on host j %% N: more worlds per arm than traced hosts "
+                         "(e.g. 24 worlds on 8 hosts, as three seeds of B in one run)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
@@ -668,7 +684,8 @@ def main():
     b1 = json.load(open(os.path.join(a.b1, "b1.json")))["args"]
     lo, hi = (int(x) for x in b1["layers"].split(":"))
     L = hi - lo
-    data = torch.load(a.cache, weights_only=False)
+    night = torch.load(a.night, weights_only=False) if a.night else None
+    data = night["data"] if night is not None else torch.load(a.cache, weights_only=False)
     H = data["life tables"]["G"].shape[2]
     LG = torch.cat([data["life tables"]["G"], data["life outside"]["G"]]).float().to(dev).view(-1, L * H)
     Lm0 = torch.cat([data["life tables"]["m0"], data["life outside"]["m0"]]).to(dev)
@@ -723,8 +740,9 @@ def main():
     layer_of = torch.arange(NODES, device=dev) // H
     # arms and worlds
     pool = {"ps": ARMS, "x": ARMS_X, "d": ARMS_D, "r3": ARMS_R3, "l1": ARMS_L1, "l1f": ARMS_L1F, "f1": ARMS_F1, "f2": ARMS_F2,
-            "p1": ARMS_P1, "p2": ARMS_P2, "p3": ARMS_P3, "p4": ARMS_P4,
-            "s1": ARMS_S1, "s1b": ARMS_S1B, "s2": ARMS_S2, "s3": ARMS_S3, "s4": ARMS_S4, "s5": ARMS_S5, "s6": ARMS_S6}[
+            "p1": ARMS_P1, "p2": ARMS_P2, "p3": ARMS_P3, "p3own": ARMS_P3OWN, "p4": ARMS_P4,
+            "s1": ARMS_S1, "s1b": ARMS_S1B, "s2": ARMS_S2, "s3": ARMS_S3, "s4": ARMS_S4, "s5": ARMS_S5, "s6": ARMS_S6,
+            "night": ARMS_NIGHT}[
         a.arm_set or ("x" if a.verdict == "exact" else "ps")]
     assert a.verdict == "exact" or not any(x[1] == "divergence" for x in pool), "divergence needs --verdict exact"
     sel = [int(x) for x in a.arms.split(",")] if a.arms else list(range(len(pool)))
@@ -761,7 +779,8 @@ def main():
         kind, mg = host_of(arms[int(arm_of[w])])
         if kind == "cache":
             continue
-        j = None if kind == "qwen" else (a.host_world if a.host_world >= 0 else w % a.worlds_per_arm)
+        j = None if kind == "qwen" else (a.host_world if a.host_world >= 0 else
+                                         (w % a.worlds_per_arm) % (a.host_cycle or a.worlds_per_arm))
         host_j_of[w] = j
         key = (kind, mg, j)
         if key not in combos:
@@ -795,6 +814,19 @@ def main():
                 f"{int((Lm0h[-1] > 0).sum())}")
         comb_w[w] = combos[key]
     LGh, Lm0h, RGh, Rm0h = torch.stack(LGh), torch.stack(Lm0h), torch.stack(RGh), torch.stack(Rm0h)
+    lcomb_w = comb_w  # the row of each world's G on the lived questions (the night, relinearized: its own, from the day)
+    mcomb_w = comb_w  # the row of each world's margin (the night: its own, from the day), G stays Qwen's (comb_w)
+    if night is not None:  # SPEC-NOCHES-SUCESIVAS: G is Qwen's for every world; the margin is each world's real one
+        assert all(host_of(x)[0] == "cache" for x in arms), "a night's worlds live on its file, not on host files"
+        assert night["life_m"].shape == (Wn, len(Lm0)), f"the night is for {tuple(night['life_m'].shape)} worlds"
+        Lm0h, Rm0h = night["life_m"].float().to(dev), night["reserved_m"].float().to(dev)
+        mcomb_w = torch.arange(Wn, device=dev)
+        if night.get("life_G") is not None:  # the day relinearized: each world's G at its real host
+            LGh = night["life_G"].to(dev).view(Wn, len(Lm0), -1)
+            lcomb_w = torch.arange(Wn, device=dev)
+            log(f"  relinearized: each world's own G on the lived questions, {tuple(LGh.shape)}")
+        log(f"  the night {a.night}: {len(Lm0)} questions lived ({n_tab} of the day's group), {len(Rm0)} reserved; "
+            f"right on the day {float((Lm0h > 0).float().sum(1).mean()):.1f} per world, Qwen {int((Lm0 > 0).sum())}")
     del LG, RG
     # a shuffled world pays its paired world's vector: the arm fully paid with the same credit and tau
     sh = next((x for x in arms if x[3] == "shuffled"), None)
@@ -807,7 +839,11 @@ def main():
     # the species' generated maps: W0 (S, O, P), U (S, K, O), V (S, K, P); new species draw new rows
     S_MAX = S_MAX_DEFAULT
     Xl = Xr = Zl = Zr = None
-    if any(sees):  # question percepts from embeddings.pt (own neuron z-score or per-layer unsupervised PCA-k)
+    if any(sees) and night is not None:  # the day's percepts, normalized as every earlier population's
+        assert uses_own, "a night's percept is the own neuron's"
+        Xl, Xr = night["Xl"].float().to(dev), night["Xr"].float().to(dev)
+        log(f"  the percept (own, the night's): {tuple(Xl.shape)} lived, {tuple(Xr.shape)} reserved")
+    elif any(sees):  # question percepts from embeddings.pt (own neuron z-score or per-layer unsupervised PCA-k)
         emb = torch.load(a.percept, weights_only=False)
         assert emb["layers"] == b1["layers"], "the percept's layers must be the colony's"
         assert emb["sets"]["life"]["ids"] == list(data["life tables"]["id"]) + list(data["life outside"]["id"])
@@ -860,7 +896,7 @@ def main():
     fam_life = ["tables"] * n_tab + list(data["life outside"]["family"])
     FAMS = ["tables"] + sorted(set(data["life outside"]["family"]))
     fam_q = {f: torch.tensor([i for i, x in enumerate(fam_life) if x == f], device=dev) for f in FAMS}
-    fam_p = torch.tensor([.5] + [.5 / (len(FAMS) - 1)] * (len(FAMS) - 1))
+    fam_p = torch.tensor([.5] + [.5 / (len(FAMS) - 1)] * (len(FAMS) - 1)) if len(FAMS) > 1 else torch.ones(1)
     gb = torch.Generator().manual_seed(a.seed + 3)  # the blocks' order, the same for every (b) arm
     fam_now, fam_prev, fam_last_tick = None, None, {}
     lstats = {i: dict(updates=0, dc_norm=[], dc_raw=[], coh_same=[], coh_diff=[], coh_mixed=[])
@@ -946,16 +982,18 @@ def main():
         for c0 in range(0, Qr, chunk):
             qs = torch.arange(c0, min(c0 + chunk, Qr), device=dev)
             aq_ = decide_q(idx, Xr, qs, Z=Zr)[0]
-            wq_, sc_, rw_ = writes_q(aq_, nd_, wi_, with_raw=True)
-            shift_[:, qs] = f_w[:, None] * (wq_ * RGh[comb_w[:, None], qs[None]].float()).sum(2)
-            wsum += wq_.sum(1)
-            sq += wq_.pow(2).sum(2).sum(1)
-            nrm_ += wq_.view(Wn, len(qs), L, H).norm(dim=3).sum(1)
-            raw_ += rw_.sum(1)
+            sc_, rw_, (uk, _, Sk) = scales_q(aq_, nd_, wi_)  # Sk (K, Qc): each occupied neuron's write
+            Gi = RGh[comb_w[wi_][:, None], qs[None], nd_[:, None]].float()  # (n, Qc)
+            shift_[:, qs] = torch.zeros(Wn, len(qs), device=dev).index_add_(0, wi_, f_w[wi_][:, None] * aq_ * sc_ * Gi)
+            wk_ = uk // NODES
+            wsum.view(-1).index_add_(0, uk, Sk.sum(1))
+            sq.index_add_(0, wk_, Sk.pow(2).sum(1))
+            ulw = wk_ * L + (uk % NODES) // H
+            nrm_ += torch.zeros(Wn * L, len(qs), device=dev).index_add_(0, ulw, Sk * Sk).sqrt().sum(1).view(Wn, L)
+            raw_ += rw_.sum(1).view(Wn, L)
             pos_.index_add_(0, wi_, (aq_ > 0).float().mean(1) * len(qs))
             if keep:
                 A[:, qs] = (aq_ * sc_).half()
-            del wq_
         wbar = wsum / Qr
         var_share = 1 - wbar.pow(2).sum(1) * Qr / sq.clamp_min(1e-12)
         return shift_, wbar, nrm_ / Qr, raw_ / Qr, var_share, pos_ / Qr, A
@@ -966,7 +1004,7 @@ def main():
         if len(idx) == 0:
             return out_
         shift, wv, wnorm_l, raw, qvar, pos_w, _ = reserved_writes(idx)
-        Rm0w = Rm0h[comb_w]  # (Wn, Qr) each world's host
+        Rm0w = Rm0h[mcomb_w]  # (Wn, Qr) each world's host
         m = Rm0w + shift
         res = ((m > 0) & (Rm0w <= 0)).float()
         dam = ((m <= 0) & (Rm0w > 0)).float()
@@ -986,6 +1024,7 @@ def main():
             out_["arms"][arm[0]] = dict(
                 alive=float(n_w[ws].mean()),
                 tables=[float(res[ws][:, r_tab].sum(1).mean()), float(dam[ws][:, r_tab].sum(1).mean())],
+                net_per_world=(res[ws] - dam[ws]).sum(1).tolist(),  # §16.3: paired tests without the judge
                 outside=[float(res[ws][:, ~r_tab].sum(1).mean()), float(dam[ws][:, ~r_tab].sum(1).mean())],
                 cos={k: float(v[ws].mean()) for k, v in cos.items()},
                 in_top750=float((occ_top[ws] / n_w[ws].clamp_min(1)).mean()),
@@ -1075,6 +1114,24 @@ def main():
         return decide_parasites(node[idx], wid[idx], E[idx], age[idx], spc[idx], code[idx], field, nbr, cw, W0, U, V,
                                 L, H, a.threshold, grad, xq=percept(idx, X, qs), blind_write=bfw_w[wid[idx]])
 
+    def scales_q(aq, nd_, wi_):
+        """COMPOSICION §16.2: the scale of each individual's write per question (n, Q), and per (world, layer) the raw
+        norm before the projection (Wn * L, Q), as writes_q's, from the per-(world, neuron) sums of the occupied
+        neurons only: no dense (Wn, Q, NODES) write, so the worlds scale without filling the GPU."""
+        n_, Q_ = aq.shape
+        lw = wi_ * L + nd_ // H
+        if a.write_scale != "cap":
+            cnt = torch.zeros(Wn * L, device=dev).index_add_(0, lw, torch.ones(n_, device=dev))
+            pre = 1 / (per_node * cnt.clamp_min(1)).sqrt()
+        else:
+            pre = torch.ones(Wn * L, device=dev)
+        uk, inv = torch.unique(wi_ * NODES + nd_, return_inverse=True)
+        S = torch.zeros(len(uk), Q_, device=dev).index_add_(0, inv, aq * pre[lw][:, None])
+        ulw = (uk // NODES) * L + (uk % NODES) // H
+        nrm = torch.zeros(Wn * L, Q_, device=dev).index_add_(0, ulw, S * S).sqrt()
+        proj = torch.where(nrm > 1, 1 / nrm.clamp_min(1e-12), torch.ones_like(nrm))
+        return pre[lw][:, None] * proj[lw], nrm, (uk, inv, S * proj[ulw])
+
     def writes_q(aq, nd_, wi_, with_raw=False):
         """Per question the worlds' writes: (Wn, Q, NODES) and per individual its scale (n, Q) (and the raw norms
         (Wn, Q, L)); each (world, question) a world of world_writes."""
@@ -1162,8 +1219,8 @@ def main():
             log("every world is extinct")
             break
         nb = a.batch // 2 if a.tables_batch < 0 else a.tables_batch
-        qi = torch.cat([torch.randint(0, n_tab, (nb,), generator=gq),
-                        torch.randint(n_tab, len(Lm0), (a.batch - nb,), generator=gq)]).to(dev)
+        qi = torch.cat([torch.randint(0, n_tab, (nb,), generator=gq)] + (
+            [torch.randint(n_tab, len(Lm0), (a.batch - nb,), generator=gq)] if a.batch > nb else [])).to(dev)
         is_t = qi < n_tab
         # the (b) worlds (APRENDIZAJE §5): each episode one family, its questions drawn anew every tick
         qw = qi[None].expand(Wn, -1).clone()  # (Wn, Q) each world's questions
@@ -1179,13 +1236,23 @@ def main():
         # COMPOSICION §7-§8: each write may depend on the question (the own neuron's percept or per-layer PCA-k gate)
         aq, pmove, pull, gpieces = decide_q(idx, Xl, qw, grad=True, Z=Zl)
         wi, nd = wid[idx], node[idx]
-        wvq, scq = writes_q(aq, nd, wi)  # (Wn, Q, NODES), (n, Q)
-        av, wv, scale = aq[:, 0], wvq[:, 0], None  # the first question's: what the exact paths use (blind worlds)
-        if a.verdict == "exact" or any(forms):
+        Gi = LGh[lcomb_w[wi][:, None], qw[wi], nd[:, None]].float()  # (n, Q): the host's G at its own neuron
+        av, wv, scale = aq[:, 0], None, None
+        if a.verdict == "exact" or any(forms):  # the exact paths use the dense first-question write (blind worlds)
+            wvq, scq = writes_q(aq, nd, wi)  # (Wn, Q, NODES), (n, Q)
+            wv = wvq[:, 0]
             _, scale = world_write(av, nd, wi)
-        Gw = LGh[comb_w[:, None], qw].float()  # (Wn, Q, NODES), each world's host
-        shift = f_w[:, None] * (wvq * Gw).sum(2)  # (Wn, Q)
-        m0w = Lm0h[comb_w[:, None], qw]  # (Wn, Q)
+            del wvq
+        else:
+            scq = scales_q(aq, nd, wi)[0]  # (n, Q) - COMPOSICION §16.2
+        shift = torch.zeros(Wn, aq.shape[1], device=dev).index_add_(0, wi, f_w[wi][:, None] * aq * scq * Gi)  # (Wn, Q)
+        if CHECK_SPARSE:
+            wvq_, scq_ = writes_q(aq, nd, wi)
+            shift_d = f_w[:, None] * (wvq_ * LGh[lcomb_w[:, None], qw].float()).sum(2)
+            assert torch.allclose(scq, scq_, rtol=1e-4, atol=1e-6), float((scq - scq_).abs().max())
+            assert torch.allclose(shift, shift_d, rtol=1e-3, atol=1e-4), float((shift - shift_d).abs().max())
+            del wvq_
+        m0w = Lm0h[mcomb_w[:, None], qw]  # (Wn, Q)
         if a.verdict == "exact":
             # R2: only the worlds paid by their own verdict are served; the host alone once per question
             served = [w for w in range(Wn) if arms[int(arm_of[w])][3] in ("full", "niche", "outside")]
@@ -1254,7 +1321,7 @@ def main():
             form = torch.zeros_like(v, dtype=torch.bool)
             Gdiv = None
         # each individual's own contribution to each question's margin
-        ci = f_w[wi][:, None] * aq * scq * Gw[wi, :, nd]  # (n, Q)
+        ci = f_w[wi][:, None] * aq * scq * Gi  # (n, Q)
         lived[idx] += 1
         pay = torch.zeros(n, device=dev)
         arm_i = arm_of[wi]
@@ -1328,7 +1395,7 @@ def main():
         # over the episode; the shares' sums S are constants, and a change no one pushed for teaches no one
         if any(learns):
             r_ = influence_rate(vi, sp_[wi], sn_[wi])
-            dJda = a.kappa * f_w[wi][:, None] * scq * r_ * Gw[wi, :, nd]  # (n, Q): the pay's derivative in each a_q
+            dJda = a.kappa * f_w[wi][:, None] * scq * r_ * Gi  # (n, Q): the pay's derivative in each a_q
             if any(forms) and (tick + 1) % a.episode == 0:  # L1f: this tick, the form worlds learn from the exact
                 dJx = form_sample(av, wi, nd, wv, scale)  # blind worlds: every a_q the same
                 dJda = torch.where(form_w[wi][:, None], (dJx / dJda.shape[1])[:, None].expand_as(dJda), dJda)
@@ -1529,7 +1596,7 @@ def main():
             h = measure(tick + 1)
             history.append(h)
             save_state(tick + 1)
-            log(f"  tick {tick + 1} ({time.time() - t0:.0f}s):")
+            log(f"  tick {tick + 1} ({time.time() - t0:.0f}s; GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB):" if torch.cuda.is_available() else f"  tick {tick + 1} ({time.time() - t0:.0f}s):")
             for name, x in h["arms"].items():
                 log(f"     {name}: n {x['alive']:.0f}, sp {x['species']:.0f}; tables {x['tables'][0]:.1f}/"
                     f"{x['tables'][1]:.1f}, outside {x['outside'][0]:.1f}/{x['outside'][1]:.1f}; cos "
