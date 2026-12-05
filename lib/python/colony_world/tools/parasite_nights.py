@@ -68,10 +68,13 @@ def b1_args():
     return b1, beta, lo, hi
 
 
-def load_host(tasks):
-    """Qwen in fp32 (the exact judge's dtype), its chat prefix, a Writer on the colony layers."""
+def load_host(tasks, layers=None):
+    """Qwen in fp32 (the exact judge's dtype), its chat prefix, a Writer on the colony layers (B1's, or layers=(lo, hi):
+    the habitat of a pool, §16)."""
     from parasite_world.__main__ import load
     b1, beta, lo, hi = b1_args()
+    if layers is not None:
+        lo, hi = layers
     dev = torch.device("cuda")
     model, tok = load(Path(root) / "runs" / ".models" / "qwen05", torch.float32)
     H = model.config.intermediate_size
@@ -83,6 +86,10 @@ def load_host(tasks):
     return dict(model=model, tok=tok, plain=plain, Pf=len(plain.prefix()), im_end=im_end,
                 eos={tok.eos_token_id, im_end}, writer=writer, layers=list(range(lo, hi)), beta=beta, lo=lo,
                 L=hi - lo, H=H, dev=dev)
+
+
+def pool_layers(pool):
+    return pool["lo"], pool["lo"] + pool["L"]
 
 
 def trace(hs, tasks, batch_size=4, log=None, tag=""):
@@ -208,6 +215,154 @@ def cmd_pool(a):
     log(f"written {out / 'pool.pt'}; {time.time() - t0:.0f}s")
 
 
+def cmd_extend(a):
+    """Adds to a pool: new groups (their reserved questions and their slices for --rounds) and, for every group, the
+    slices of --rounds it lacks. Only the new questions are traced; the old ones keep their trace."""
+    pp = Path(a.pool)
+    log = logger(pp.parent / "log.txt")
+    t0 = time.time()
+    pool = torch.load(pp, weights_only=False)
+    new_groups = parse_groups(a.groups) if a.groups else {}
+    rounds = [int(x) for x in a.rounds.split(",")]
+    tasks = []
+    have = {t["id"] for t in pool["tasks"]}
+    base = len(pool["tasks"])
+
+    def add(ts):
+        i0 = base + len(tasks)
+        tasks.extend(ts)
+        return list(range(i0, base + len(tasks)))
+    for g, fams in new_groups.items():
+        assert g not in pool["groups"], f"group {g} already in the pool"
+        pool["groups"][g] = fams
+        pool["life"][g] = {}
+        pool["reserved"][g] = add([t for f in fams for t in stream("confirmation", [f], a.reserved // len(fams),
+                                                                       start=3000)])
+    for g, fams in pool["groups"].items():
+        for r in rounds:
+            if r in pool["life"][g]:
+                continue
+            pool["life"][g][r] = add(stream("life", fams, a.per_round, start=LIFE_START + (r - 2) * a.per_round))
+    assert not ({t["id"] for t in tasks} & have), "a new question is already in the pool"
+    log(f"extend: {len(tasks)} new questions; groups {list(new_groups)}; rounds {rounds}")
+    hs = load_host(pool["tasks"] + tasks)
+    r = trace(hs, tasks, batch_size=a.batch_size, log=log, tag="extend")
+    X = percepts(hs, tasks)
+    pool["tasks"] += tasks
+    for k in ("right", "valid", "step", "a_tok", "b_tok"):
+        pool[k] = torch.cat([pool[k], r[k]])
+    pool["m"] = torch.cat([pool["m"], r["m_free"]])
+    pool["G"] = torch.cat([pool["G"], r["G_free"]])
+    pool["X"] = torch.cat([pool["X"], X])
+    pool["ctx"] = list(pool["ctx"]) + list(r["ctx"])
+    pool["start"] = list(pool["start"]) + list(r["start"])
+    pool["rounds"] = sorted(set(pool["rounds"]) | set(rounds))
+    for g in pool["groups"]:
+        for rr in rounds:
+            ix = pool["life"][g][rr]
+            log(f"  {g} round {rr}: Qwen right {float(pool['right'][ix].float().mean()):.2f}")
+        log(f"  {g} reserved: Qwen right {int(pool['right'][pool['reserved'][g]].sum())}/{len(pool['reserved'][g])}")
+    torch.save(pool, pp)
+    log(f"written {pp}; {len(pool['tasks'])} questions; {time.time() - t0:.0f}s")
+
+
+def cmd_relayer(a):
+    """§16: the same pool (questions, verdicts, critical contexts) in another habitat (--layers lo:hi): Qwen's G at each
+    question's critical context and the own-neuron percepts, traced again on the new layers. The normalization keeps
+    the old pool's on the layers both share (every earlier population's) and takes the development questions' (the
+    pool's life slices) on the new ones. Checked against the old pool on the shared layers."""
+    old = torch.load(a.pool, weights_only=False)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    log = logger(out / "log.txt")
+    t0 = time.time()
+    lo, hi = (int(x) for x in a.layers.split(":"))
+    hs = load_host(old["tasks"], (lo, hi))
+    L, H, n = hi - lo, hs["H"], len(old["tasks"])
+    log(f"relayer: {n} questions, layers {old['lo']}:{old['lo'] + old['L']} -> {lo}:{hi}")
+    order = sorted(range(n), key=lambda i: len(old["ctx"][i]))
+    G = torch.zeros(n, L, H, dtype=torch.half)
+    m = torch.zeros(n)
+    for c0 in range(0, n, a.batch_size):
+        ix = order[c0:c0 + a.batch_size]
+        ms, Gs = margin_G_batch(hs["model"], hs["layers"], hs["beta"], [old["ctx"][i] for i in ix],
+                                [old["start"][i] for i in ix], [int(old["a_tok"][i]) for i in ix],
+                                [int(old["b_tok"][i]) for i in ix], None, 1.0)
+        G[ix] = Gs.half().cpu()
+        m[ix] = torch.tensor(ms)
+        if (c0 // a.batch_size) % 250 == 0:
+            log(f"  G {c0 + len(ix)}/{n}; {time.time() - t0:.0f}s")
+    ok = old["valid"]
+    s0, s1 = max(lo, old["lo"]), min(hi, old["lo"] + old["L"])
+    gn = G[ok][:, s0 - lo:s1 - lo].float()
+    go = old["G"][ok][:, s0 - old["lo"]:s1 - old["lo"]].float()
+    log(f"  margins against the pool: max |diff| {float((m[ok] - old['m'][ok].float()).abs().max()):.1e}; G on the "
+        f"shared layers {s0}:{s1}: relative error {float((gn - go).norm() / go.norm()):.1e}; {time.time() - t0:.0f}s")
+    X = percepts(hs, old["tasks"])
+    xo = old["X"].float().view(n, old["L"], H)[:, s0 - old["lo"]:s1 - old["lo"]]
+    log(f"  percepts on the shared layers: max |diff| {float((X.float().view(n, L, H)[:, s0 - lo:s1 - lo] - xo).abs().max()):.1e}")
+    dev_ix = sorted({i for g in old["life"] for r in old["life"][g].values() for i in r})
+    Xd = X[dev_ix].float()
+    mu, sd = Xd.mean(0).view(L, H), Xd.std(0).clamp_min(1e-6).view(L, H)
+    mu[s0 - lo:s1 - lo] = old["mu"].float().view(old["L"], H)[s0 - old["lo"]:s1 - old["lo"]]
+    sd[s0 - lo:s1 - lo] = old["sd"].float().view(old["L"], H)[s0 - old["lo"]:s1 - old["lo"]]
+    new = dict(old)
+    new.update(G=G, X=X, mu=mu.reshape(-1).half(), sd=sd.reshape(-1).half(), lo=lo, L=L, H=H, relayered_from=a.pool)
+    torch.save(new, out / "pool.pt")
+    log(f"written {out / 'pool.pt'}; {time.time() - t0:.0f}s")
+
+
+def ref_tokens(hs, t):
+    """The right answer's tokens and the end token: greedy generation gives the answer iff each wins in its step."""
+    return hs["tok"].encode(t["answer"], add_special_tokens=False) + [hs["im_end"]]
+
+
+def cmd_seq(a):
+    """SPEC-NOCHES-SUCESIVAS §14: the whole answer's surrogate. For every pool question and every step k of its right
+    answer, forced: m_k = logit(ref_k) - max of the others after the prompt and ref[:k], and its G at Qwen. Greedy
+    generation is right iff min_k m_k > 0. Saved beside the pool (pool_seq.pt)."""
+    pp = Path(a.pool)
+    log = logger(pp.parent / "log.txt")
+    t0 = time.time()
+    pool = torch.load(pp, weights_only=False)
+    tasks = pool["tasks"]
+    hs = load_host(tasks, pool_layers(pool))
+    rows = []  # (question, k, ctx, a_tok, start)
+    for i, t in enumerate(tasks):
+        pid = hs["plain"].encode(t["prompt"])
+        ref = ref_tokens(hs, t)
+        for k in range(len(ref)):
+            rows.append((i, k, pid + ref[:k], ref[k], pool["start"][i]))
+    log(f"seq: {len(tasks)} questions, {len(rows)} steps")
+    order = sorted(range(len(rows)), key=lambda r: len(rows[r][2]))
+    m = torch.zeros(len(rows))
+    G = torch.zeros(len(rows), hs["L"], hs["H"], dtype=torch.half)
+    for c0 in range(0, len(order), a.batch_size):
+        ix = order[c0:c0 + a.batch_size]
+        ms, Gs = margin_G_batch(hs["model"], hs["layers"], hs["beta"], [rows[r][2] for r in ix],
+                                [rows[r][4] for r in ix], [rows[r][3] for r in ix], [None] * len(ix), None, 1.0)
+        m[ix] = torch.tensor(ms)
+        G[ix] = Gs.half().cpu()
+        if (c0 // a.batch_size) % 500 == 0:
+            log(f"  {c0 + len(ix)}/{len(rows)}; {time.time() - t0:.0f}s")
+    q = torch.tensor([r[0] for r in rows])
+    k = torch.tensor([r[1] for r in rows])
+    off = torch.zeros(len(tasks) + 1, dtype=torch.long)
+    off[1:] = torch.bincount(q, minlength=len(tasks)).cumsum(0)
+    mins = torch.stack([m[off[i]:off[i + 1]].min() for i in range(len(tasks))])
+    agree = float(((mins > 0) == pool["right"]).float().mean())
+    log(f"  greedy right against min_k m_k > 0: agree {agree:.4f}; steps per question {len(rows) / len(tasks):.2f}; "
+        f"{time.time() - t0:.0f}s")
+    for g in pool["groups"]:
+        ix = pool["reserved"][g]
+        wrong = [i for i in ix if not bool(pool["right"][i])]
+        bad = torch.tensor([int((m[off[i]:off[i + 1]] < 0).sum()) for i in wrong]) if wrong else torch.zeros(1)
+        log(f"  {g}: wrong questions with 1 / 2 / 3+ losing steps: {int((bad == 1).sum())} / {int((bad == 2).sum())} / "
+            f"{int((bad >= 3).sum())}")
+    torch.save(dict(q=q, k=k, m=m, G=G, off=off), pp.parent / "pool_seq.pt")
+    log(f"written {pp.parent / 'pool_seq.pt'}; {time.time() - t0:.0f}s")
+
+
 # ---------------------------------------------------------------- chain state
 
 def load_chain(path):
@@ -222,12 +377,22 @@ def cmd_init(a):
     out = Path(a.chain)
     out.mkdir(parents=True, exist_ok=True)
     stack = []
-    if a.a_run:
+    if a.stack_from:  # §16: a branch, the stack as it was after round --upto (later homeostasis factors undone)
+        src = load_chain(a.stack_from)
+        undo = [1.] * a.worlds
+        for e in src["log"]:
+            if e["step"] == "consolidate" and e["round"] > a.upto and "factor" in e:
+                undo = [u * f_ for u, f_ in zip(undo, e["factor"])]
+        for mm in src["stack"]:
+            if mm["round"] <= a.upto:
+                stack.append(dict(mm, scale=[s_ / u for s_, u in zip(mm["scale"], undo)]))
+        a.a_worlds = src["a_worlds"]
+    elif a.a_run:
         stack.append(dict(run=a.a_run, arm=a.a_arm, world_of=[w % a.a_worlds for w in range(a.worlds)],
                           scale=[1.] * a.worlds, round=1))
     ch = dict(pool=a.pool, days=a.days.split(","), rehearsal=not a.no_rehearsal, homeostasis=a.homeostasis,
               relinearize=a.relinearize, verify=a.verify,
-              worlds=a.worlds, a_worlds=a.a_worlds if a.a_run else 0, f=1.0, stack=stack, log=[])
+              worlds=a.worlds, a_worlds=a.a_worlds if (a.a_run or a.stack_from) else 0, f=1.0, stack=stack, log=[])
     save_chain(out, ch)
     print(json.dumps(ch, indent=1))
 
@@ -240,18 +405,31 @@ class Stack:
     """The chain's frozen populations, each world's write per question: sum_k s_kw D_k(world_of_k[w]) (Q, L, H)."""
 
     def __init__(self, ch, L, H, lo, dev):
-        self.L, self.H, self.dev = L, H, dev
-        self.nbr, self.cw = graph(lo, L, H, dev)
+        self.L, self.H, self.lo, self.dev = L, H, lo, dev
+        self.graphs = {}
         self.members = []
+        _, _, blo, bhi = b1_args()
         for m in ch["stack"]:
             st = torch.load(Path(root) / m["run"] / "state.pt", weights_only=False)
             ra = json.load(open(Path(root) / m["run"] / "ps1.json"))["args"]
-            self.members.append((m, st, ra))
+            mlo, mhi = m.get("layers", (blo, bhi))  # §16: each member keeps the habitat it lived in
+            assert lo <= mlo and mhi <= lo + L, f"member {m['run']} lives in {mlo}:{mhi}, outside {lo}:{lo + L}"
+            if (mlo, mhi) not in self.graphs:
+                self.graphs[(mlo, mhi)] = graph(mlo, mhi - mlo, H, dev)
+            self.members.append((m, st, ra, mlo, mhi))
 
     def writes(self, k, w, X):
-        """Member k's write in world w on the questions whose normalized percepts are X: (Q, L, H), unscaled."""
-        m, st, ra = self.members[k]
-        return population_writes(st, m["arm"], m["world_of"][w], X, ra, self.nbr, self.cw, self.L, self.H, self.dev)
+        """Member k's write in world w on the questions whose normalized percepts are X (Q, L*H in the chain's
+        habitat): (Q, L, H), unscaled, zero outside the member's own layers."""
+        m, st, ra, mlo, mhi = self.members[k]
+        nbr, cw = self.graphs[(mlo, mhi)]
+        a0, a1 = (mlo - self.lo) * self.H, (mhi - self.lo) * self.H
+        d = population_writes(st, m["arm"], m["world_of"][w], X[:, a0:a1], ra, nbr, cw, mhi - mlo, self.H, self.dev)
+        if (mlo, mhi) == (self.lo, self.lo + self.L):
+            return d
+        out = torch.zeros(d.shape[0], self.L, self.H, device=self.dev)
+        out[:, mlo - self.lo:mhi - self.lo] = d
+        return out
 
 
 def round_questions(pool, ch, rnd, per_day):
@@ -335,6 +513,26 @@ def generate_rows(hs, t, D, F, start, ctx=None, a_tok=None, b_tok=None):
     return torch.tensor(right), m
 
 
+@torch.no_grad()
+def forced_steps(hs, t, D, F, start):
+    """Each row's margin at every step of the right answer, forced: m_k = logit(ref_k) - max of the others (R, K)."""
+    model, dev, writer = hs["model"], hs["dev"], hs["writer"]
+    R = D.shape[0]
+    pid = hs["plain"].encode(t["prompt"])
+    ref = ref_tokens(hs, t)
+    ids = pid + ref[:-1]
+    writer.arm(D, F, start)
+    try:
+        o = model.model(input_ids=torch.tensor([ids] * R, device=dev))
+        lg = model.lm_head(o.last_hidden_state[:, len(pid) - 1:]).float()  # (R, K, V)
+    finally:
+        writer.disarm()
+    rt = torch.tensor(ref, device=dev)
+    right = lg.gather(2, rt[None, :, None].expand(R, -1, 1)).squeeze(2)
+    lg.scatter_(2, rt[None, :, None].expand(R, -1, 1), -float("inf"))
+    return (right - lg.max(2).values).cpu()
+
+
 def stack_D(stack, W, X, idx_q, scales, skip=None):
     """(W, Q, L, H) every world's stack write on the questions X, without member `skip`."""
     D = None
@@ -360,7 +558,7 @@ def cmd_day(a):
     own, rest, counts = round_questions(pool, ch, a.round, a.per_day)
     lived = own + rest
     tasks = [pool["tasks"][i] for i in lived]
-    hs = load_host(tasks + [pool["tasks"][i] for g in pool["reserved"] for i in pool["reserved"][g]])
+    hs = load_host(tasks + [pool["tasks"][i] for g in pool["reserved"] for i in pool["reserved"][g]], pool_layers(pool))
     dev, L, H, W, f = hs["dev"], hs["L"], hs["H"], ch["worlds"], ch["f"]
     stack = Stack(ch, L, H, hs["lo"], dev)
     scales = [m["scale"] for m in ch["stack"]]
@@ -376,6 +574,20 @@ def cmd_day(a):
     qwen_right = torch.zeros(len(lived), dtype=torch.bool)
     qwen_m = torch.zeros(len(lived))
     G_real = torch.zeros(W, len(lived), L, H, dtype=torch.half) if ch.get("relinearize") else None
+    seq = None
+    if ch.get("seq"):  # §14: the whole answer: every step's real margin, per world
+        ps = torch.load(Path(root) / ch["pool"].replace("pool.pt", "pool_seq.pt"), weights_only=False)
+        rows_l = [list(range(int(ps["off"][i]), int(ps["off"][i + 1]))) for i in lived]
+        Kmax = max(len(r) for r in rows_l)
+        sidx = torch.full((len(lived), Kmax), -1, dtype=torch.long)
+        flat = []
+        for q, r in enumerate(rows_l):
+            sidx[q, :len(r)] = torch.arange(len(flat), len(flat) + len(r))
+            flat += r
+        flat_t = torch.tensor(flat)
+        seq = dict(idx=sidx, G=ps["G"][flat_t].view(len(flat), -1), m_qwen=ps["m"][flat_t],
+                   m=torch.zeros(W, len(flat)), rows=rows_l)
+        del ps
     for c0 in range(0, len(lived), a.chunk):
         cq = list(range(c0, min(c0 + a.chunk, len(lived))))
         Dc = stack_D(stack, W, Xl[cq], cq, scales)  # (W, Qc, L, H)
@@ -388,6 +600,10 @@ def cmd_day(a):
                                    int(pool["a_tok"][i]), int(pool["b_tok"][i]))
             qwen_right[q], qwen_m[q] = r_[0], m_[0]
             right[:, q], m_real[:, q] = r_[1:], m_[1:]
+            if seq is not None:
+                mk = forced_steps(hs, pool["tasks"][i], D, F, pool["start"][i])  # (1 + W, K)
+                cols = seq["idx"][q][seq["idx"][q] >= 0]
+                seq["m"][:, cols] = mk[1:]
             if G_real is not None:  # relinearize: each world's margin and G at its real host, Qwen's critical context
                 ms = []
                 for w0 in range(0, W, a.grad_batch):  # the full logits of a backward: a few rows at a time
@@ -404,6 +620,19 @@ def cmd_day(a):
     okq = pool["valid"][lived]
     merr = float((qwen_m[okq] - pool["m"][lived][okq].float()).abs().max()) if bool(okq.any()) else float("nan")
     log(f"  Qwen row against the pool's trace: verdicts agree {agree:.3f}, margin max |diff| {merr:.1e}")
+    if seq is not None:  # the seq surrogate's own reading: greedy right iff every forced step wins
+        mins = torch.stack([seq["m"][:, seq["idx"][q][seq["idx"][q] >= 0]].min(1).values for q in range(len(lived))], 1)
+        log(f"  seq: the day's verdict against min_k m_k > 0, per world: agree {float(((mins > 0) == right).float().mean()):.4f}")
+        Gs = seq["G"].to(dev)
+        pred_seq = torch.zeros(W, len(lived), dtype=torch.bool)
+        for c0 in range(0, len(lived), a.chunk):
+            cq = list(range(c0, min(c0 + a.chunk, len(lived))))
+            Dc = stack_D(stack, W, Xl[cq], cq, scales).view(W, len(cq), -1)
+            for j, q in enumerate(cq):
+                cols = seq["idx"][q][seq["idx"][q] >= 0]
+                mp = seq["m_qwen"][cols].to(dev)[None] + f * Dc[:, j] @ Gs[cols].float().T  # (W, K)
+                pred_seq[:, q] = (mp.min(1).values > 0).cpu()
+        del Gs
     # the night's margins: the day's real margin, its sign held to the day's verdict; unreadable at Qwen: inert
     okc = ok.cpu()
     m_n = torch.where(right, m_real.clamp_min(1e-4), m_real.clamp_max(-1e-4))
@@ -421,16 +650,25 @@ def cmd_day(a):
         if not bool(sel.any()):
             continue
         rn, pn = real_net[:, sel].sum(1).float(), pred_net[:, sel].sum(1).float()
+        if seq is not None:
+            pnet_s = pred_seq.int() - q_r.int()[None]
+            flips_s = (real_net[:, sel] != 0) | (pnet_s[:, sel] != 0)
+            seen_s = float(((real_net[:, sel] == pnet_s[:, sel]) & flips_s).sum() / flips_s.sum().clamp_min(1))
         flips = (real_net[:, sel] != 0) | (pred_net[:, sel] != 0)
         seen = float(((real_net[:, sel] == pred_net[:, sel]) & flips).sum() / flips.sum().clamp_min(1))
         summary["groups"][g] = dict(n=int(sel.sum()), qwen_right=int(q_r[sel].sum()),
                                     stack_right=float(right[:, sel].sum(1).float().mean()),
                                     real_net=float(rn.mean()), predicted_net=float(pn.mean()), changes_seen=seen,
                                     margin_gap=float((m_pred[:, sel] - m_real[:, sel])[:, okc[sel]].abs().median()))
+        if seq is not None:
+            summary["groups"][g].update(predicted_net_seq=float(pnet_s[:, sel].sum(1).float().mean()),
+                                        changes_seen_seq=seen_s)
         s = summary["groups"][g]
         log(f"  {g}: {s['n']} questions, Qwen right {s['qwen_right']}, stack right {s['stack_right']:.1f}; net vs Qwen "
             f"real {s['real_net']:+.1f}, surrogate {s['predicted_net']:+.1f}; changes the surrogate gets "
-            f"{s['changes_seen']:.2f}; median |m_pred - m_real| {s['margin_gap']:.2f}")
+            f"{s['changes_seen']:.2f}; median |m_pred - m_real| {s['margin_gap']:.2f}"
+            + (f"; seq surrogate {s['predicted_net_seq']:+.1f}, changes it gets {s['changes_seen_seq']:.2f}"
+               if seq is not None else ""))
     # the night's file: the cache's layout (parasite_ps1.py --night); the day's group as the "tables"
     res_idx = [i for g in pool["groups"] for i in pool["reserved"][g]]
     first_g = next(iter(pool["groups"]))
@@ -467,7 +705,8 @@ def cmd_day(a):
                 summary["groups"][g]["cos_G_real_qwen"] = float(cosg[:, sel & okc].mean())
         log("  relinearized: cosine of each world's G with Qwen's, by group: " + ", ".join(
             f"{g} {summary['groups'][g]['cos_G_real_qwen']:.2f}" for g in summary["groups"]))
-    torch.save(dict(data=data, life_m=m_n, life_G=G_real, reserved_m=rp, Xl=Xl.half().cpu(), Xr=Xr.half().cpu(), lived=lived,
+    life_seq = None if seq is None else dict(idx=seq["idx"], G=seq["G"], m=seq["m"])
+    torch.save(dict(lo=pool["lo"], L=pool["L"], data=data, life_m=m_n, life_G=G_real, life_seq=life_seq, reserved_m=rp, Xl=Xl.half().cpu(), Xr=Xr.half().cpu(), lived=lived,
                     right=right, m_real=m_real, m_pred=m_pred, qwen_right=qwen_right, summary=summary,
                     worlds=W), rd / "night.pt")
     ch["log"].append(dict(step="day", **summary))
@@ -488,12 +727,13 @@ def cmd_consolidate(a):
     night = torch.load(rd / "night.pt", weights_only=False)
     W = ch["worlds"]
     ch["stack"].append(dict(run=str(run.relative_to(Path(root).resolve())).replace("\\", "/"), arm="night",
-                            world_of=list(range(W)), scale=[1.] * W, round=a.round))
+                            world_of=list(range(W)), scale=[1.] * W, round=a.round,
+                            layers=list(pool_layers(pool))))
     entry = dict(step="consolidate", round=a.round)
     if ch.get("verify"):  # the night proposes a direction, the world picks the step: exact, on the day's questions
         lived = night["lived"]
         tasks = [pool["tasks"][i] for i in lived]
-        hs = load_host(tasks)
+        hs = load_host(tasks, pool_layers(pool))
         dev, L, H = hs["dev"], hs["L"], hs["H"]
         stack = Stack(ch, L, H, hs["lo"], dev)
         K = len(stack.members) - 1  # the new member
@@ -522,9 +762,10 @@ def cmd_consolidate(a):
         stack = Stack(ch, pool["L"], pool["H"], pool["lo"], dev)
         X = night["Xl"].float().to(dev)
         scales = [m["scale"] for m in ch["stack"]]
-        norm = torch.stack([stack_D(stack, W, X[c0:c0 + a.chunk], list(range(len(X[c0:c0 + a.chunk]))), scales)
-                            .norm(dim=3).sum(dim=(1, 2)).cpu() for c0 in range(0, len(X), a.chunk)]).sum(0) / (
-            len(X) * pool["L"])  # (W,) the mean per-layer norm over the day's questions  # (W,) the mean per-layer norm over the day's questions
+        nl = torch.stack([stack_D(stack, W, X[c0:c0 + a.chunk], list(range(len(X[c0:c0 + a.chunk]))), scales)
+                          .norm(dim=3).sum(dim=1).cpu() for c0 in range(0, len(X), a.chunk)]).sum(0) / len(X)  # (W, L)
+        occ = (nl > 1e-6).sum(1).clamp_min(1)  # §16: the layers the stack writes in (11 when every member is in 0-10)
+        norm = nl.sum(1) / occ  # (W,) the mean per-layer norm over the day's questions, over the occupied layers
         c = 1 / norm.clamp_min(1)
         for m in ch["stack"]:
             m["scale"] = [s * float(c[w]) for w, s in enumerate(m["scale"])]
@@ -546,7 +787,7 @@ def cmd_judge(a):
     t0 = time.time()
     pool = torch.load(Path(root) / ch["pool"], weights_only=False)
     res_idx = [i for g in pool["groups"] for i in pool["reserved"][g]]
-    hs = load_host([pool["tasks"][i] for i in res_idx])
+    hs = load_host([pool["tasks"][i] for i in res_idx], pool_layers(pool))
     dev, L, H, W, f = hs["dev"], hs["L"], hs["H"], ch["worlds"], ch["f"]
     stack = Stack(ch, L, H, hs["lo"], dev)
     K = len(stack.members)
@@ -617,8 +858,25 @@ def main():
     p.add_argument("--per-round", type=int, default=200)
     p.add_argument("--reserved", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=4)
+    p = sub.add_parser("extend")
+    p.add_argument("pool")
+    p.add_argument("--groups", default="")
+    p.add_argument("--rounds", required=True)
+    p.add_argument("--per-round", type=int, default=200)
+    p.add_argument("--reserved", type=int, default=200)
+    p.add_argument("--batch-size", type=int, default=4)
+    p = sub.add_parser("seq")
+    p.add_argument("pool")
+    p.add_argument("--batch-size", type=int, default=4)
+    p = sub.add_parser("relayer")
+    p.add_argument("pool")
+    p.add_argument("out")
+    p.add_argument("--layers", default="0:24")
+    p.add_argument("--batch-size", type=int, default=4)
     p = sub.add_parser("init")
     p.add_argument("chain")
+    p.add_argument("--stack-from", default="", help="a chain to branch from: its stack after round --upto")
+    p.add_argument("--upto", type=int, default=1)
     p.add_argument("--pool", required=True, help="the pool.pt, relative to the repository")
     p.add_argument("--days", required=True)
     p.add_argument("--no-rehearsal", action="store_true")
@@ -639,7 +897,7 @@ def main():
         p.add_argument("--ablate", action="store_true")
         p.add_argument("--grad-batch", type=int, default=4, help="rows per backward when relinearizing")
     a = ap.parse_args()
-    {"n0": cmd_n0, "pool": cmd_pool, "init": cmd_init, "day": cmd_day, "consolidate": cmd_consolidate,
+    {"n0": cmd_n0, "pool": cmd_pool, "extend": cmd_extend, "seq": cmd_seq, "relayer": cmd_relayer, "init": cmd_init, "day": cmd_day, "consolidate": cmd_consolidate,
      "judge": cmd_judge}[a.cmd](a)
 
 

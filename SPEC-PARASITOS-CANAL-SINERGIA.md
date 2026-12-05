@@ -125,3 +125,45 @@ Todo experimento compara los mismos 8 huéspedes emparejados y el mismo presupue
    selección evolutiva del canal de aprendizaje en vida sobre el canal? (Recomendado: sí, ambos brazos en CS0.)
 3. ¿Tamaño inicial del canal `K = 4` o `K = 8`? (Recomendado: `K = 4`, suficiente para separar familia y contexto sin
    disparar la dimensionalidad de búsqueda.)
+
+## 7. Lo que `linear` pide al canal (05/12/2026, SPEC-NOCHES-SUCESIVAS §14–§15)
+
+**Estado real del canal en el código.**
+- El canal vivo existió en `parasite_world` (`shared_slots`, `shared_decay`, `channel_credit`). Se descartó con el
+  resultado nulo y los cuatro lastres de §1.
+- En `parasite_ps1.py` sólo está el techo sin canal: `pca-gate` (ARMS_P3/P4), una compuerta que lee la PCA del
+  residual.
+- **CS0 (emisores → canal → actuadores sobre el sustituto) no está implementado.**
+
+**Lo que mostraron las medidas sobre `linear`.**
+- Los operandos se leen exactamente desde la capa 1, por sondas lineales sobre las neuronas propias.
+- El resultado no está en Qwen en ninguna capa ni en ningún paso.
+- Una cifra conocida se dicta desde las neuronas de las capas 18–23, en la posición que la genera: 162 de 200 frente
+  a 3, y 0 con la cifra equivocada. Desde las capas 0–10 no se dicta.
+
+**Consecuencias para el diseño. Cambios respecto a §3:**
+1. **Hábitat partido por papel.** Emisores en las capas tempranas (0–10, el hábitat de hoy). Actuadores en las capas
+   18–23, hoy fuera del hábitat (`layers` de B1 es 0:11).
+2. **El canal tiene que llevar un resultado calculado**, no una señal de contexto.
+   - f = a·x + b·y + c es bilineal en los operandos. Un emisor que escribe `tanh(E·o)` sobre su propia neurona sólo
+     llega a un producto de forma aproximada, a través de muchos.
+   - Hace falta una capa intermedia: emisores que combinen dos lecturas (`tanh(e₁·o₁ + e₂·o₂)`, o un producto
+     explícito o₁·o₂), o dos saltos de canal.
+   - Con K = 4 el canal puede llevar f como escalar. Los actuadores lo convierten en cifras con bandas: cada actuador
+     se activa en un intervalo de s (diferencia de dos sigmoides) y empuja la cifra de ese intervalo para su paso.
+3. **Los actuadores actúan por paso de generación.** Leen su propia neurona en la posición actual, lo que da el paso
+   (signo, primera cifra, segunda cifra), y la escritura ya no es constante en todas las posiciones. Escribir en la
+   posición que se genera es compatible con la caché.
+4. **El sustituto tiene que cubrir las capas tardías y el paso.** Hace falta G por paso en las capas 18–23 (el `seq` de
+   NOCHES §14 sobre otras capas). Por §15, el juez exacto decide el paso de escala.
+
+**Respuestas propuestas a §6:**
+1. Separación estricta de papeles (emisores en 0–10, actuadores en 18–23).
+2. Darwin y Lamarck, ambos brazos.
+3. K = 4.
+
+**Primera prueba falsable (CS0-L):**
+- **Brazos:** `linear` solo, emisores y actuadores de cero. Controles `channel-cut` y `channel-shuffle` de §4, y un
+  techo con oráculo: actuadores que leen f exacto en lugar del canal.
+- **Éxito:** el canal supera a los dos controles en exacto sobre las reservadas.
+- **Fracaso:** si el techo con oráculo tampoco aprende a dictar, el problema está en los actuadores y no en el cálculo.

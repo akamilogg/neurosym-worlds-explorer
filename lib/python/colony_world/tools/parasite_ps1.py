@@ -683,8 +683,11 @@ def main():
     dev = torch.device("cuda")
     b1 = json.load(open(os.path.join(a.b1, "b1.json")))["args"]
     lo, hi = (int(x) for x in b1["layers"].split(":"))
-    L = hi - lo
+    b1_habitat = (lo, hi)
     night = torch.load(a.night, weights_only=False) if a.night else None
+    if night is not None and "lo" in night:  # NOCHES §16: the night's habitat is its pool's
+        lo, hi = night["lo"], night["lo"] + night["L"]
+    L = hi - lo
     data = night["data"] if night is not None else torch.load(a.cache, weights_only=False)
     H = data["life tables"]["G"].shape[2]
     LG = torch.cat([data["life tables"]["G"], data["life outside"]["G"]]).float().to(dev).view(-1, L * H)
@@ -724,10 +727,10 @@ def main():
     else:
         del model
         torch.cuda.empty_cache()
-    if os.path.exists(mixed):
+    if os.path.exists(mixed) and (lo, hi) == b1_habitat:
         refs["static mixed"] = directions(B64, torch.load(mixed, weights_only=True)["static"].to(dev)[None])[0]
     b3x = os.path.join(root, "runs", "colony-host-b3x", "population_s0_contingent.pt")
-    if os.path.exists(b3x):
+    if os.path.exists(b3x) and (lo, hi) == b1_habitat:
         pop_ = torch.load(b3x, weights_only=True)
         d_ = directions(B64[..., :pop_["k"]], pop_["c"].to(dev))
         refs["B3a-x mean"] = unit((d_ * pop_["E"].to(dev).clamp_min(0)[:, None, None]).sum(0))
@@ -825,6 +828,13 @@ def main():
             LGh = night["life_G"].to(dev).view(Wn, len(Lm0), -1)
             lcomb_w = torch.arange(Wn, device=dev)
             log(f"  relinearized: each world's own G on the lived questions, {tuple(LGh.shape)}")
+    seq_n = None
+    if night is not None and night.get("life_seq") is not None:  # NOCHES §14: the whole answer's surrogate
+        ls_ = night["life_seq"]
+        seq_n = dict(idx=ls_["idx"].to(dev), G=ls_["G"].to(dev), m=ls_["m"].float().to(dev))
+        assert seq_n["m"].shape[0] == Wn and seq_n["idx"].shape[0] == len(Lm0)
+        log(f"  the whole answer: {seq_n['G'].shape[0]} forced steps on {len(Lm0)} questions (up to "
+            f"{seq_n['idx'].shape[1]} each); verdict = every step wins")
         log(f"  the night {a.night}: {len(Lm0)} questions lived ({n_tab} of the day's group), {len(Rm0)} reserved; "
             f"right on the day {float((Lm0h > 0).float().sum(1).mean()):.1f} per world, Qwen {int((Lm0 > 0).sum())}")
     del LG, RG
@@ -1253,6 +1263,20 @@ def main():
             assert torch.allclose(shift, shift_d, rtol=1e-3, atol=1e-4), float((shift - shift_d).abs().max())
             del wvq_
         m0w = Lm0h[mcomb_w[:, None], qw]  # (Wn, Q)
+        if seq_n is not None:  # NOCHES §14: right iff min_k (m_k + shift_k) > 0; credit by the deciding step
+            S_ = seq_n["idx"][qw]  # (Wn, Q, K)
+            ok_ = S_ >= 0
+            Sc_ = S_.clamp_min(0)
+            Gk = seq_n["G"][Sc_[wi], nd[:, None, None]].float()  # (n, Q, K)
+            shk = torch.zeros(Wn, Q_ := qw.shape[1], Sc_.shape[2], device=dev).index_add_(
+                0, wi, (f_w[wi][:, None] * aq * scq)[:, :, None] * Gk)
+            mk = seq_n["m"][torch.arange(Wn, device=dev)[:, None, None], Sc_]
+            mk = torch.where(ok_, mk, torch.full_like(mk, 1e9))
+            M_new, kst = torch.where(ok_, mk + shk, torch.full_like(mk, 1e9)).min(2)
+            M_old = mk.min(2).values
+            m0w, shift = M_old, M_new - M_old
+            Gi = Gk.gather(2, kst[wi][:, :, None]).squeeze(2)
+            del Gk, shk, mk
         if a.verdict == "exact":
             # R2: only the worlds paid by their own verdict are served; the host alone once per question
             served = [w for w in range(Wn) if arms[int(arm_of[w])][3] in ("full", "niche", "outside")]

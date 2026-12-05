@@ -359,3 +359,202 @@ En R-H1-V, noche 3, los 24 mundos son positivos en T, L y Q, y 19 de 24 en C.
 - Una rejilla de escalas más fina alrededor de ½.
 - Un repaso que proteja mejor L.
 - Una segunda semilla de A.
+
+## 13. Cuarta noche: `linear` (05/12/2026)
+
+El usuario pidió continuar con `linear`, la familia que B1 no movió (COLONIA-HUESPED §30.10).
+- **N0:** Qwen acierta el 2 %, pero el 21 % de sus fallos tiene m > −1 en el primer token donde se aparta de la
+  respuesta.
+- **Fondo ampliado:** `extend` añade el grupo `Lin` (200 reservadas, Qwen acierta 3) y la ronda 4 de todos los grupos.
+  Sólo se trazan las 1.200 preguntas nuevas, en 170 s.
+- **Continuación de R-H1-V, ronda 4:** 100 preguntas de `Lin` y unas 25 de T, L, Q y C, con paso verificado y H1.
+
+**Juez exacto, 1.300 reservadas.** "Sin noche k" es la ablación de esa población:
+
+| | T | L | Q | C | Lin | total |
+|---|---|---|---|---|---|---|
+| tras la noche 3 (§12) | +42,3 | +29,0 | +19,7 | +4,1 | — | +95,1 |
+| **tras la noche 4** | **+41,0 ± 1,1** | **+38,7 ± 3,1** | **+18,0 ± 1,1** | +1,0 ± 1,6 | **+3,4 ± 0,3** | **+102,0** |
+| sin la noche 4 | +38,6 | +29,8 | +15,2 | +4,3 | +2,2 | |
+| sustituto, tras la noche 4 | +41,2 | +45,8 | +15,4 | −3,9 | **+36,9** | |
+
+En `Lin`, 23 mundos son positivos y ninguno negativo (p = 6e-10).
+
+**Lectura**
+1. **`linear` se mueve, pero poco.** Pasa de 3 a unas 6,4 de 200 (+3,4 ± 0,3).
+   - Más de la mitad ya venía de las noches anteriores, por transferencia (+2,2 sin la noche 4).
+   - Es un efecto real (23 de 24 mundos) y el doble que Qwen, pero sigue siendo diminuto.
+2. **La cuarta noche no borra lo anterior y además recupera L** (de +29,8 a +38,7). El repaso de L en el día 4 ayuda.
+   - T y Q se mantienen.
+   - C queda en Qwen.
+   - El total sube a +102,0, con 4 poblaciones en la pila.
+3. **El sustituto se equivoca de cabo a rabo en `linear`:** +36,9 predicho frente a +3,4 real. Ve sólo el 22 % de los
+   cambios del día.
+   - **La causa:** las respuestas de `linear` tienen varios tokens (signo y cifras), y el margen libre mira sólo el
+     primer token donde la generación se aparta de la respuesta.
+   - Darle la vuelta a ese token no basta si el siguiente también falla.
+   - En las familias anteriores la respuesta se decidía, en la práctica, en un solo token.
+
+**El principio roto: el sustituto tiene que ver toda la respuesta, no un token.** Bajo generación greedy, la respuesta
+sale entera si y sólo si, forzando la respuesta correcta, cada uno de sus tokens gana en su paso.
+- Con m_k = logit(ref_k) − max de los demás en el paso k, se acierta ⇔ min_k m_k > 0.
+- **El sustituto que lo ve:** v = 1[min_k (m_k + f·D·G_k) > 0], con una G por paso de la respuesta.
+- Para `linear` son de 2 a 4 pasos, así que se guardan de 2 a 4 G por pregunta. El día mide los m_k reales igual que hoy
+  mide uno.
+- Esto vale también para cualquier respuesta corta de varios tokens. GSM8K, con razonamiento libre de cientos de
+  tokens, es otro problema.
+
+## 14. El sustituto de la respuesta entera, y por qué `linear` sigue sin moverse (05/12/2026)
+
+**El sustituto** (`parasite_nights.py seq`, `init` con `seq`, `parasite_ps1.py`).
+- Para cada paso k de la respuesta correcta, forzada y con el token de fin, se guardan:
+  - m_k = logit(ref_k) − max de los demás;
+  - su G en Qwen.
+- Una pregunta se acierta si min_k (m_k + f·D·G_k) > 0. El crédito va al paso que decide.
+- El día mide los m_k reales de cada mundo en una sola pasada.
+- **La equivalencia es exacta:** "acierta en generación greedy" ⇔ "min_k m_k > 0". Coincide al 1,0000 en las 3.900
+  preguntas del fondo y en los 24 mundos del día.
+- Ve en `Lin` el 60 % de los cambios del día, frente al 22 % del sustituto de un token.
+- 11.787 pasos, 3,0 por pregunta, trazados en 769 s.
+
+**R-H1-VS, ronda 4:** R-H1-V restaurada tras la noche 3, y la misma noche de `linear` con el sustituto nuevo.
+
+| | T | L | Q | C | Lin | total |
+|---|---|---|---|---|---|---|
+| R-H1-V, ronda 4 (§13, un token) | +41,0 | +38,7 | +18,0 | +1,0 | +3,4 | +102,0 |
+| R-H1-VS, ronda 4 (respuesta entera) | +37,6 | +35,3 | +14,9 | +5,0 | +2,5 | +95,3 |
+
+Ver mejor no sirve: en `Lin`, la noche 4 añade +0,2 (+2,3 sin ella).
+
+**¿Hay algo que aprender?** Se escribe, para cada pregunta que Qwen falla, su propia dirección: la suma de las G de sus
+pasos débiles, con norma por capa s. Es una cota con oráculo, porque usa la respuesta.
+
+| familia | Qwen falla | arregladas, s = 0,02 / 0,05 / 0,1 / 0,2 / 0,3 | con alguna s | una dirección común, de desarrollo (s = 0,05): arregla / rompe |
+|---|---|---|---|---|
+| `Lin` | 197 | 26 / 24 / 24 / 14 / 5 | 45 | 8 / 0 de 3 |
+| L (`mid3`) | 131 | 68 / 75 / 52 / 33 / 25 | 94 | 32 / 37 de 69 |
+| T | 104 | 49 / 78 / 84 / 61 / 33 | 90 | 35 / 17 de 96 |
+
+- Con la dirección propia de cada pregunta, `Lin` tendría entre 26 y 45 rescates. Las poblaciones sacan +3.
+- En L y T, las poblaciones capturan cerca de la mitad de la cota (+40 de unos 80); en `Lin`, menos del 10 %.
+- **Las direcciones propias son casi ortogonales entre preguntas en todas las familias** (coseno medio 0,07 en `Lin`,
+  0,06 en L, 0,14 en T). Una dirección común no basta en ninguna: en L arregla 32 y rompe 37.
+- Lo que una población consigue en L lo consigue **leyendo la pregunta**: su escritura depende de su percepción.
+
+**¿Qué puede leer?** Sondas lineales (ridge) sobre la entrada de down_proj en el último token del prompt. Se entrenan
+con las preguntas de vida y se evalúan en las reservadas:
+
+| qué | capas 0–10 (el hábitat) | capas 0–22 | clase mayoritaria |
+|---|---|---|---|
+| `mid3`: qué posición es la del medio | 0,66 | — | 0,40 |
+| `Lin`: signo de la respuesta | 0,73 | 0,56–0,70 | 0,51 |
+| `Lin`: primera cifra | 0,22–0,24 | 0,15–0,27 | 0,34 |
+| `Lin`: última cifra | 0,08–0,12 | 0,09–0,14 | 0,14 |
+
+**Lectura.** Al terminar de leer el prompt, Qwen sabe qué número es el del medio y el signo del resultado de `linear`,
+pero **no sus cifras, en ninguna de las 24 capas.**
+- Una escritura que depende de lo que Qwen representa puede expresar lo que Qwen sabe y no dice. Es el caso de L y de T,
+  y de la calibración de §30.9.
+- No puede producir un resultado que Qwen no calcula. La cota de 26–45 rescates en `Lin` necesita conocer la respuesta,
+  es decir, un oráculo.
+- **El sustituto ya no es el límite. El límite es lo que el huésped representa.** El enunciado de B1 ("lo que Qwen no
+  sabe no aparece") se precisa así: aparece lo que Qwen representa, aunque no lo diga.
+
+**Lo que abriría `linear` es que la colonia calcule por sí misma.** Hasta ahora sólo leía y escribía. Hay dos vías:
+1. **Percibir durante la generación,** no sólo al final del prompt. Las cifras se deciden token a token, y lo que Qwen
+   representa en esos pasos puede ser distinto. Es barato de sondar antes de construir nada.
+2. **Colonias con canales entre individuos** (SPEC-PARASITOS-CANAL-SINERGIA). Una red propia que combine lo que leen
+   varias neuronas. Es la visión de §1: la colonia como red que controla al huésped, no como un conjunto de empujones
+   independientes.
+
+## 15. Qué representa Qwen mientras escribe, y desde dónde se puede dictar una cifra (05/12/2026)
+
+`parasite_gen_probe.py` (`runs/parasite-nights/gen-probe`): 3.000 preguntas `linear` nuevas para entrenar y 1.000 para
+evaluar (las 200 reservadas primero). La respuesta correcta va forzada. En cada paso de la respuesta se guardan:
+- el residual de las 25 capas;
+- las neuronas propias de las 24 capas.
+
+**Sondas (ridge) del token que toca, por paso:**
+
+| paso | Qwen forzado acierta | clase mayoritaria | mejor sonda (residual / neuronas, cualquier capa) | en los pasos que Qwen falla |
+|---|---|---|---|---|
+| primera cifra | 0,22 | 0,29 | 0,33 / 0,33 | 0,24 / 0,25 |
+| segunda cifra | 0,08 | 0,115 | 0,18 / 0,18 | 0,15 / 0,16 |
+
+**Al final del prompt** (exactitud para los operandos; R² para el resto):
+
+| | capas 1–17 | capas 18–23 |
+|---|---|---|
+| operandos a, b, c, x, y | 1,00 desde la capa 1 (0,96–1,00 en las neuronas de la 0) | 0,86–1,00 |
+| a·x | R² 0,70–0,93 | baja a 0,66–0,73 |
+| f | R² 0,55–0,83 | baja a 0,36–0,45 |
+
+**Qwen lee el problema perfectamente y no lo resuelve.** Tiene los cinco operandos exactos desde la capa 1. Tiene una
+idea aproximada del tamaño del resultado: R² 0,8, que con una desviación típica de unas 25 unidades es un error de unas
+10. Las cifras exactas no están ni al final del prompt ni mientras las escribe, en ninguna capa. La propuesta 1
+(percibir durante la generación) queda descartada como fuente de las cifras.
+
+**Desde dónde se puede dictar una cifra, si se conociera.** Juez exacto, generación libre, las 200 reservadas (Qwen
+acierta 3). En la posición que genera cada cifra se escribe una dirección en el espacio de neuronas propias de cada
+capa del bloque, y se compara la cifra correcta con una equivocada.
+
+| dirección | bloque de capas | s = 0,1 | 0,2 | 0,4 | 1,0 |
+|---|---|---|---|---|---|
+| media de las G de la cifra en las preguntas de vida, sin la parte común | 0–10, desde el prompt | 7 | 7 | 6 | — |
+| la misma, con una cifra equivocada | 0–10, desde el prompt | 2 | 1 | 3 | — |
+| W_downᵀ (desembebido de la cifra − media de las cifras) | 0–10 | 3 | 3 | 3 | 5 |
+| | 11–17 | 5 | 5 | 8 | 5 |
+| | **18–23** | **26** | **42** | **106** | **162** |
+| | 18–23, cifra equivocada | 4 | 3 | 1 | 0 |
+
+- **El sustituto lineal engaña a esta escala.** Con s = 0,2 predecía 202 de 281 pasos de cifra arreglados. Una
+  dirección común a todas las cifras arreglaba los mismos. Pero en exacto, desde las capas 0–10, apenas pasa nada.
+- **Desde las capas 0–10 una cifra no se dicta, ni conociendo la respuesta.** Desde las 18–23 sí, y es específico
+  de la cifra: con la cifra equivocada da 0.
+
+**Lo que `linear` pide.** No basta con dirigir. Una colonia que lo abra tiene que:
+1. leer los operandos, que Qwen ya representa exactamente en las capas tempranas;
+2. **calcular** f, que Qwen no calcula;
+3. **dictar** cada cifra desde las capas tardías, en el paso que la genera, así que tiene que saber en qué paso está.
+
+Es justo la división sensor → actuador de SPEC-PARASITOS-CANAL-SINERGIA, con dos cambios: el canal lleva un resultado
+calculado, y los actuadores viven en las capas 18–23 y actúan por paso de generación. Ver allí §7.
+
+## 16. Hábitat abierto a las 24 capas (05/12/2026, primera prueba)
+
+**Implementación.**
+- `parasite_nights.py relayer`: el mismo fondo de preguntas, retrazado en las capas 0:24 (`runs/parasite-nights/pool24`).
+  En las capas 0–10 coincide con el fondo anterior: G con error relativo 6e-6 y percepciones idénticas.
+- Cada miembro de la pila conserva su propio hábitat (`layers`), y la pila lo coloca en el de la cadena.
+- La homeostasis promedia sólo sobre las capas en las que la pila escribe.
+- `init --stack-from C --upto r` ramifica una cadena tal como estaba tras la ronda r: deshace los factores de
+  homeostasis posteriores.
+- La noche toma el hábitat de su `night.pt`. Los parásitos parten uniformes en las 24 capas y se mueven por el grafo
+  del sustrato `qwen05-24L-k8`.
+
+**R24-Lin: R-H1-V tras la noche 3, y la noche de `linear` con el hábitat de 24 capas.**
+
+| | T | C | L | Q | Lin | total |
+|---|---|---|---|---|---|---|
+| R-H1-V, ronda 4 (hábitat 0–10) | +41,0 | +1,0 | +38,7 | +18,0 | +3,4 | +102,0 |
+| R24-Lin, ronda 4 (hábitat 0–23) | +40,6 | −13,4 | +39,2 | +20,4 | +3,0 ± 0,3 | +89,8 |
+| R24-Lin sin el miembro nuevo | +42,3 | +4,1 | +29,0 | +19,7 | +2,4 | +97,5 |
+
+- **Dónde se instalan:** el 35 % de los vivos en las capas 0–10, el 42 % en las 11–17 y el 23 % en las 18–23. Al azar
+  sería 46 / 29 / 25. Hay un pico en la capa 22 (7 %).
+- La escritura satura la cota en todas las capas (4 % de la norma en cada una), así que el reparto de la norma no
+  sigue al de la población.
+- **El paso verificado** eligió casi siempre ¼. Aciertos del día según la escala: 0 → 73,2; ¼ → 76,7; ½ → 74,6;
+  1 → 52,5.
+- **El miembro nuevo aporta +0,6 en `Lin`, ayuda en L (+10) y daña C (−17,5).** El sustituto vio el daño en C (−13,4
+  predicho) pero prometía +38,9 en `Lin`. En las capas tardías, el sustituto lineal de un token con escritura constante
+  sobrestima mucho, como ya mostró §15.
+- **Lectura:** abrir el hábitat no abre `linear` por sí solo. Las capas tardías dictan, pero hace falta saber qué cifra
+  dictar y en qué paso, y la población sólo percibe el final del prompt y escribe lo mismo en todas las posiciones.
+  Queda pendiente CANAL-SINERGIA §7: escritura por paso y un resultado calculado.
+
+**R24-L** (la noche de L con el hábitat de 24 capas, desde la ronda 1): interrumpida por el operador a mitad de la
+noche. Sólo hay día: A solo en el día de L da −14,8 en L, como en R-H1-V. Pendiente.
+
+Nota: D: se llenó durante el primer intento. Los `night.pt` de R-H0-G y R-H1-GV y `pool/pool-r23.pt` se movieron a
+`E:/archive-gato-y-raton` (ver `runs/parasite-nights/MOVED-TO-E.txt`).
