@@ -573,3 +573,219 @@ class SinglePassColonyHook:
         for h_ in self.handles:
             h_.remove()
         self.handles = []
+
+
+class MultiColonySinglePassHook:
+    """Execute a STACK of M consolidated V2 colonies in ONE live forward pass (with combined H1 layer cap).
+
+    Each member in `members` is a dict:
+        colony:    ColonyNet
+        world_j:   int
+        f_scale:   float
+        mu_x:      (L*H,) tensor
+        sd_x:      (L*H,) tensor
+        pca_bases: optional list[dict(mu, B, sd)]
+
+    Supports:
+      - Batched free autoregressive `model.generate` (including KV-cache T==1 steps & per-row start tensor).
+      - Detached execution during Day `k+1` tracing (`detach_writes=True`) so `autograd.grad` computes
+        the EXACT local gradient G around the already-improved `Host + Stack[0..k-1]`!
+      - Combined homeostasis safety cap (`layer_cap=1.0`) across the sum of member writes at every layer.
+    """
+
+    def __init__(self, model, members: list, beta: float, layers=None, layer_cap: float = 1.0,
+                 detach_writes: bool = False):
+        self.model = model
+        self.beta = float(beta)
+        self.layer_cap = float(layer_cap)
+        self.detach_writes = bool(detach_writes)
+        self.armed = False
+        self.start = 0
+        self.handles = []
+
+        if not members:
+            self.L = model.config.num_hidden_layers
+            self.layers = list(range(self.L)) if layers is None else list(layers)
+            self.packed = []
+            return
+
+        col0 = members[0]["colony"]
+        self.dev = col0.dev
+        self.L = col0.L
+        self.H = col0.H
+        self.layers = list(range(self.L)) if layers is None else list(layers)
+
+        self.packed = []
+        for m_spec in members:
+            col = m_spec["colony"]
+            wj = int(m_spec["world_j"])
+            f_sc = float(m_spec["f_scale"])
+            if f_sc == 0.0:
+                continue
+            mu_x = m_spec["mu_x"].float().to(self.dev).view(self.L, self.H)
+            sd_x = m_spec["sd_x"].float().to(self.dev).view(self.L, self.H).clamp_min(1e-6)
+            pca_raw = m_spec.get("pca_bases")
+            Kg = col.Kg if (pca_raw is not None and col.Kg > 0) else 0
+            pca_bases = None
+            if Kg > 0:
+                pca_bases = [
+                    dict(
+                        mu=pca_raw[i]["mu"].float().to(self.dev),
+                        B=pca_raw[i]["B"].float().to(self.dev),
+                        sd=pca_raw[i]["sd"].float().to(self.dev).clamp_min(1e-6),
+                    )
+                    for i in range(self.L)
+                ]
+            s = slice(wj * col.N, (wj + 1) * col.N)
+            al = col.alive[s]
+            idx = torch.arange(wj * col.N, (wj + 1) * col.N, device=self.dev)[al]
+            nd = col.node[idx]
+            lay = nd // self.H
+            neu = nd % self.H
+            We = col._effective_weights(col.spc[idx], col.code[idx])
+            f_stat = torch.stack([
+                torch.ones(len(idx), device=self.dev),
+                col.E[idx] / col.cfg.threshold,
+                col.age[idx] / 50.0,
+                lay.float() / float(self.L),
+            ], dim=1)
+            o_stat = torch.einsum("nop,np->no", We[:, :, :4], f_stat)
+            wx = We[:, :, 4]
+            wz = We[:, :, 5:5 + Kg] if Kg > 0 else None
+            pre_g = 1.0 / math.sqrt(max(max(len(idx), 1) / float(self.L), 1.0))
+
+            by_layer = {}
+            for l_i in range(self.L):
+                ml = (lay == l_i)
+                if not bool(ml.any()):
+                    by_layer[l_i] = None
+                    continue
+                alpha = torch.tanh(o_stat[ml, 0])
+                p_emit = torch.sigmoid(o_stat[ml, 2])
+                by_layer[l_i] = dict(
+                    neu=neu[ml],
+                    alpha=alpha,
+                    gamma0=o_stat[ml, 1] + col.cfg.gate_bias,
+                    wx_g=wx[ml, 1],
+                    wz_g=(wz[ml, 1] if wz is not None else None),
+                    p_emit=p_emit,
+                    u_read=o_stat[ml, 4:4 + col.C],
+                    e0=o_stat[ml, 4 + col.C:4 + 2 * col.C],
+                    wx_e=wx[ml, 4 + col.C:4 + 2 * col.C],
+                    wz_e=(wz[ml, 4 + col.C:4 + 2 * col.C] if wz is not None else None),
+                    relay=torch.tanh(o_stat[ml, 4 + 2 * col.C:4 + 3 * col.C]),
+                )
+            self.packed.append(dict(
+                C=col.C, Kg=Kg, f_scale=f_sc, pre_g=pre_g,
+                n_hops=col.cfg.n_hops, step_decay=col.cfg.step_decay,
+                cut=(col.cfg.channel_mode == "cut"),
+                mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases, by_layer=by_layer,
+                bus_sum=None, bus_cnt=None, prev_s_in=[None] * self.L, layer_z=[None] * self.L,
+            ))
+
+        need_z = any(p["Kg"] > 0 for p in self.packed)
+        for i, li in enumerate(self.layers):
+            if need_z:
+                def z_hook(module, inputs, i=i):
+                    if not self.armed:
+                        return None
+                    h_in = inputs[0].detach().float()
+                    for p in self.packed:
+                        if p["Kg"] > 0:
+                            b = p["pca_bases"][i]
+                            p["layer_z"][i] = (((h_in - b["mu"]) @ b["B"]) / b["sd"]).clamp(-3.0, 3.0)
+                    return None
+                self.handles.append(model.model.layers[li].register_forward_pre_hook(z_hook))
+
+            def hook(module, inputs, i=i):
+                if not self.armed or not self.packed:
+                    return None
+                return self._layer_forward(i, inputs[0])
+            self.handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
+
+    def _layer_forward(self, l_i, x):
+        B, T, H = x.shape
+        h = x.detach().float() if self.detach_writes else x.float()
+        D_tot = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
+
+        for p in self.packed:
+            if l_i == 0:
+                p["bus_sum"] = torch.zeros(B, T, p["C"], device=x.device, dtype=torch.float32)
+                p["bus_cnt"] = torch.zeros(1, device=x.device, dtype=torch.float32)
+                if T > 1:
+                    p["prev_s_in"] = [None] * self.L
+            spec = p["by_layer"][l_i]
+            if spec is None:
+                continue
+            neu = spec["neu"]
+            x_l = ((h[:, :, neu] - p["mu_x"][l_i, neu]) / p["sd_x"][l_i, neu]).clamp(-3.0, 3.0)
+            z_l = p["layer_z"][l_i] if p["Kg"] > 0 else None
+
+            s_in = torch.zeros_like(p["bus_sum"]) if p["cut"] else (p["bus_sum"] / (p["bus_cnt"] + 1.0).sqrt())
+            if p["step_decay"] > 0.0 and not p["cut"]:
+                if T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
+                    s_in = p["step_decay"] * p["prev_s_in"][l_i] + s_in
+                p["prev_s_in"][l_i] = s_in[:, -1:, :].detach()
+
+            bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
+            gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
+            if z_l is not None and spec["wz_g"] is not None:
+                gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
+            a = spec["alpha"][None, None, :] * torch.sigmoid(gamma_t)
+
+            if not p["cut"]:
+                e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]
+                if z_l is not None and spec["wz_e"] is not None:
+                    e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
+                if p["n_hops"] >= 2:
+                    e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
+                else:
+                    e_vec = torch.tanh(e_base)
+                p["bus_sum"] = p["bus_sum"] + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
+                p["bus_cnt"] = p["bus_cnt"] + spec["p_emit"].sum()
+
+            D_m = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
+            D_m.index_add_(2, neu, a * p["pre_g"])
+            nrm_m = D_m.norm(dim=2, keepdim=True)
+            D_m = D_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
+            D_tot = D_tot + p["f_scale"] * D_m
+
+        # Combined post-H1 homeostasis cap across the entire stacked write!
+        nrm_t = D_tot.norm(dim=2, keepdim=True)
+        D_tot = D_tot * torch.where(nrm_t > self.layer_cap, self.layer_cap / nrm_t.clamp_min(1e-12), torch.ones_like(nrm_t))
+
+        if T == 1 or (isinstance(self.start, int) and self.start == 0):
+            delta = (self.beta * h.norm(dim=2, keepdim=True)) * D_tot
+            if self.detach_writes:
+                delta = delta.detach()
+            return (x + delta.to(x.dtype),)
+        if isinstance(self.start, int):
+            if self.start < T:
+                delta = (self.beta * h[:, self.start:].norm(dim=2, keepdim=True)) * D_tot[:, self.start:]
+                if self.detach_writes:
+                    delta = delta.detach()
+                y = x.clone()
+                y[:, self.start:] = y[:, self.start:] + delta.to(x.dtype)
+                return (y,)
+            return None
+        pos_t = torch.arange(T, device=x.device)[None, :]
+        mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
+        delta = (self.beta * h.norm(dim=2, keepdim=True)) * D_tot * mask
+        if self.detach_writes:
+            delta = delta.detach()
+        return (x + delta.to(x.dtype),)
+
+    def arm(self, start=0):
+        self.start = start if isinstance(start, torch.Tensor) else int(start)
+        self.armed = True
+        for p in self.packed:
+            p["prev_s_in"] = [None] * self.L
+
+    def disarm(self):
+        self.armed = False
+
+    def close(self):
+        self.armed = False
+        for h_ in self.handles:
+            h_.remove()
+        self.handles = []

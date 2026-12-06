@@ -1,0 +1,207 @@
+"""Generic benchmark loader & task-agnostic verifiers for the V2 multi-night Day/Night scaling loop.
+
+Supports standard open benchmarks downloaded once and cached as JSONL in `runs/.benchmarks/`,
+synthetic families from `parasite_world.tasks`, and arbitrary custom `jsonl:<path>` datasets:
+  - `gsm8k`         : OpenAI GSM8K math word problems (official train/test split; verifier='number')
+  - `arc_easy`      : AI2 ARC-Easy science MCQ (official train/validation/test; verifier='mcq')
+  - `arc_challenge` : AI2 ARC-Challenge science MCQ (official train/validation/test; verifier='mcq')
+  - `linear_cot`    : Multi-step linear evaluation with concise reasoning (verifier='number')
+  - `C`             : 5-family direct-answer general safeguard (verifier='exact')
+  - `jsonl:<path>`  : User-supplied JSONL with {prompt, answer, verifier?, max_new_tokens?}
+"""
+import json
+import os
+import re
+from pathlib import Path
+
+import requests
+
+from parasite_world.tasks import stream
+
+ROOT = Path(__file__).resolve().parents[3]
+CACHE_DIR = ROOT / "runs" / ".benchmarks"
+LIFE_START = 2000
+
+CONCISE_NUM_SUFFIX = "Be concise (2-4 short lines, no LaTeX). End with 'Answer: <number>'."
+CONCISE_MCQ_SUFFIX = "Think briefly (1-2 short lines), then end with 'Answer: <letter>'."
+DEFAULT_C_FAMS = ["table1", "add2", "compare2", "update2last", "update2first"]
+
+
+def _normalize_number(s: str) -> str:
+    s = s.strip().replace(",", "").replace("$", "").replace("%", "")
+    try:
+        v = float(s)
+        if v.is_integer():
+            return str(int(v))
+        return f"{v:.6g}"
+    except ValueError:
+        return s
+
+
+def extract_answer(text: str, verifier: str = "number") -> str:
+    """Task-agnostic answer extractor supporting 'exact', 'number', and 'mcq'."""
+    s = text.strip()
+    if verifier == "exact":
+        return s
+    if verifier == "mcq":
+        m = re.findall(r"Answer\s*:\s*\(?([A-Ea-e1-5])\)?", s, flags=re.IGNORECASE)
+        if m:
+            ch = m[-1].upper()
+            return {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(ch, ch)
+        # Fallback: standalone A-D near the end
+        m2 = re.findall(r"\b([A-D])\b", s)
+        return m2[-1].upper() if m2 else ""
+    # Default: 'number'
+    m = re.findall(r"Answer\s*:\s*\$?\s*([+-]?\d[\d,]*(?:\.\d+)?)", s, flags=re.IGNORECASE)
+    if m:
+        return _normalize_number(m[-1])
+    m_hash = re.findall(r"####\s*\$?\s*([+-]?\d[\d,]*(?:\.\d+)?)", s)
+    if m_hash:
+        return _normalize_number(m_hash[-1])
+    nums = re.findall(r"(?<![\w.])([+-]?\d[\d,]*(?:\.\d+)?)(?![\w.])", s)
+    return _normalize_number(nums[-1]) if nums else ""
+
+
+def verify_answer(text: str, gold: str, verifier: str = "number") -> bool:
+    pred = extract_answer(text, verifier=verifier)
+    if verifier == "number":
+        return pred != "" and pred == _normalize_number(str(gold))
+    if verifier == "mcq":
+        g = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(str(gold).strip().upper(), str(gold).strip().upper())
+        return pred != "" and pred == g
+    return pred == str(gold).strip()
+
+
+def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
+    """Fetch `n_rows` from HuggingFace datasets-server JSON API and cache locally under `runs/.benchmarks/`."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    safe = f"{dataset.replace('/', '_')}__{config}__{split}__{n_rows}.jsonl"
+    cache_path = CACHE_DIR / safe
+    if cache_path.exists():
+        rows = [json.loads(line) for line in open(cache_path, encoding="utf-8") if line.strip()]
+        if len(rows) >= n_rows or len(rows) > 0:
+            return rows[:n_rows]
+
+    rows = []
+    offset = 0
+    while len(rows) < n_rows:
+        length = min(100, n_rows - len(rows))
+        resp = requests.get(
+            "https://datasets-server.huggingface.co/rows",
+            params=dict(dataset=dataset, config=config, split=split, offset=offset, length=length),
+            timeout=30,
+        )
+        resp.raise_for_status()
+        batch = resp.json().get("rows", [])
+        if not batch:
+            break
+        rows.extend(item["row"] for item in batch)
+        offset += len(batch)
+        if len(batch) < length:
+            break
+
+    with open(cache_path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return rows[:n_rows]
+
+
+def _format_arc_row(row: dict, idx: int, bench: str) -> dict:
+    labels = row["choices"]["label"]
+    texts = row["choices"]["text"]
+    # Normalize numeric ARC labels ('1','2','3','4') to ('A','B','C','D') consistently
+    norm_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
+    norm_labels = [norm_map.get(str(lb).upper(), str(lb).upper()) for lb in labels]
+    choices_str = "\n".join(f"{lb}) {tx}" for lb, tx in zip(norm_labels, texts))
+    ans = norm_map.get(str(row["answerKey"]).strip().upper(), str(row["answerKey"]).strip().upper())
+    prompt = f"Question: {row['question'].strip()}\n{choices_str}\n{CONCISE_MCQ_SUFFIX}"
+    return dict(
+        id=f"{bench}/{row.get('id', idx)}",
+        benchmark=bench,
+        prompt=prompt,
+        answer=ans,
+        verifier="mcq",
+        max_new_tokens=128,
+    )
+
+
+def _format_gsm8k_row(row: dict, idx: int) -> dict:
+    ans_raw = row["answer"]
+    m = re.findall(r"####\s*([+-]?\d[\d,]*(?:\.\d+)?)", ans_raw)
+    ans = _normalize_number(m[-1]) if m else extract_answer(ans_raw, "number")
+    prompt = f"Problem: {row['question'].strip()}\n{CONCISE_NUM_SUFFIX}"
+    return dict(
+        id=f"gsm8k/{idx}",
+        benchmark="gsm8k",
+        prompt=prompt,
+        answer=ans,
+        verifier="number",
+        max_new_tokens=192,
+    )
+
+
+def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved: int = 200) -> dict:
+    """Return strictly disjoint splits `dict(name, verifier, max_new_tokens, life, holdout, reserved)`."""
+    if name == "gsm8k":
+        train_rows = _fetch_hf_rows("openai/gsm8k", "main", "train", n_life + n_holdout)
+        test_rows = _fetch_hf_rows("openai/gsm8k", "main", "test", n_reserved)
+        life = [_format_gsm8k_row(r, i) for i, r in enumerate(train_rows[:n_life])]
+        holdout = [_format_gsm8k_row(r, n_life + i) for i, r in enumerate(train_rows[n_life:n_life + n_holdout])]
+        reserved = [_format_gsm8k_row(r, i) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="number", max_new_tokens=192, life=life, holdout=holdout, reserved=reserved)
+
+    if name in ("arc_easy", "arc_challenge"):
+        cfg = "ARC-Easy" if name == "arc_easy" else "ARC-Challenge"
+        train_rows = _fetch_hf_rows("allenai/ai2_arc", cfg, "train", n_life)
+        val_rows = _fetch_hf_rows("allenai/ai2_arc", cfg, "validation", n_holdout)
+        test_rows = _fetch_hf_rows("allenai/ai2_arc", cfg, "test", n_reserved)
+        life = [_format_arc_row(r, i, name) for i, r in enumerate(train_rows[:n_life])]
+        holdout = [_format_arc_row(r, i, name) for i, r in enumerate(val_rows[:n_holdout])]
+        reserved = [_format_arc_row(r, i, name) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="mcq", max_new_tokens=128, life=life, holdout=holdout, reserved=reserved)
+
+    if name == "linear_cot":
+        def wrap(ts):
+            out = []
+            for t in ts:
+                p = t["prompt"].replace(
+                    "Answer with the number only.",
+                    "Be concise (2-3 short lines, no LaTeX). End with 'Answer: <number>'.",
+                )
+                out.append(dict(id=t["id"], benchmark=name, prompt=p, answer=t["answer"],
+                                verifier="number", max_new_tokens=128))
+            return out
+        return dict(
+            name=name, verifier="number", max_new_tokens=128,
+            life=wrap(stream("life", ["linear"], n_life, start=LIFE_START)),
+            holdout=wrap(stream("life", ["linear"], n_holdout, start=LIFE_START + 1000)),
+            reserved=wrap(stream("confirmation", ["linear"], n_reserved, start=3000)),
+        )
+
+    if name == "C":
+        def wrap_c(ts):
+            return [dict(id=t["id"], benchmark="C", prompt=t["prompt"], answer=t["answer"],
+                         verifier="exact", max_new_tokens=8) for t in ts]
+        return dict(
+            name="C", verifier="exact", max_new_tokens=8,
+            life=wrap_c(stream("life", DEFAULT_C_FAMS, n_life, start=LIFE_START)),
+            holdout=wrap_c(stream("life", DEFAULT_C_FAMS, n_holdout, start=LIFE_START + 1000)),
+            reserved=wrap_c(stream("confirmation", DEFAULT_C_FAMS, n_reserved, start=3000)),
+        )
+
+    if name.startswith("jsonl:"):
+        path = Path(name[len("jsonl:"):])
+        raw = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+        items = [
+            dict(id=r.get("id", f"custom/{i}"), benchmark=path.stem, prompt=r["prompt"], answer=str(r["answer"]),
+                 verifier=r.get("verifier", "number"), max_new_tokens=int(r.get("max_new_tokens", 128)))
+            for i, r in enumerate(raw)
+        ]
+        life = items[:n_life]
+        holdout = items[n_life:n_life + n_holdout]
+        reserved = items[n_life + n_holdout:n_life + n_holdout + n_reserved]
+        v = items[0]["verifier"] if items else "number"
+        mnt = items[0]["max_new_tokens"] if items else 128
+        return dict(name=path.stem, verifier=v, max_new_tokens=mnt, life=life, holdout=holdout, reserved=reserved)
+
+    raise ValueError(f"Unknown benchmark: {name}")

@@ -441,7 +441,8 @@ class ColonyNet:
             self.wid[idx] = old_wid
             self.W = old_W
 
-    def sleep_tick(self, q_idx, seq_idx, seq_G, seq_m, X_step, Z_step=None, pay_mask=None):
+    def sleep_tick(self, q_idx, seq_idx, seq_G, seq_m, X_step, Z_step=None, pay_mask=None,
+                   step_credit_override=None):
         """Run ONE ultra-fast vectorized sleep tick over all W worlds on batch `q_idx` (Q,).
 
         Args:
@@ -530,11 +531,12 @@ class ColonyNet:
         #     regressed step k), giving a smooth stepping-stone gradient on multi-token answers (sign -> d1 -> d2)
         #     at 0.0 ms runtime overhead!
         eff_w = step_w * v.unsqueeze(2)  # (W, Q, Kmax)
-        if cfg.step_credit > 0.0:
+        sc_eff = cfg.step_credit if step_credit_override is None else float(step_credit_override)
+        if sc_eff > 0.0:
             still_fail = (M_old <= 0) & (M_new <= 0)  # (W, Q)
             v_k = (((mk + shk) > 0).float() - (mk > 0).float()) * ok_w.float()  # (W, Q, Kmax) in {-1, 0, +1}
             n_steps_q = ok_w.float().sum(dim=2, keepdim=True).clamp_min(1.0)
-            partial = (cfg.step_credit / n_steps_q) * v_k * still_fail.unsqueeze(2).float()
+            partial = (sc_eff / n_steps_q) * v_k * still_fail.unsqueeze(2).float()
             if cfg.prefix_credit:
                 # Causal prefix gate: on a still-failing sequence, only credit/penalize steps up to the
                 # FIRST originally failing step k* (repairs reasoning bifurcations in autoregressive order!).

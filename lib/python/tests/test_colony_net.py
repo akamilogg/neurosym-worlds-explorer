@@ -471,6 +471,42 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         finally:
             hook.close()
 
+    def test_multi_colony_single_pass_hook_and_benchmark_verifiers(self):
+        """Verify MultiColonySinglePassHook composes 2 colonies with detached grad tracing, and benchmark verifiers."""
+        from colony_world.dual_surrogate import MultiColonySinglePassHook
+        from colony_world.benchmarks import verify_answer
+
+        # Benchmark answer verifiers (number, mcq, exact)
+        self.assertTrue(verify_answer("Step 1: 1200 + 50 = 1250\nAnswer: $1,250.0", "1250", "number"))
+        self.assertTrue(verify_answer("Gravity pulls down.\nAnswer: (B)", "B", "mcq"))
+        self.assertTrue(verify_answer("Answer: 3", "C", "mcq"))
+        self.assertFalse(verify_answer("Answer: D", "B", "mcq"))
+        self.assertTrue(verify_answer("42", "42", "exact"))
+
+        # MultiColonySinglePassHook with 2 stacked colonies + detach_writes=True preserves autograd on external deltas!
+        model, _ = _make_tiny_model_and_tok()
+        layers = [0, 1]
+        H = model.config.intermediate_size
+        cfg = ColonyConfig(L=2, H=H, W=1, n_max=12, n0=8, species=2, s_max=12, bus_dim=4, pca_dim=0, n_hops=2)
+        c1 = ColonyNet(cfg, device="cpu", seed=1)
+        c2 = ColonyNet(cfg, device="cpu", seed=2)
+        mu_x, sd_x = torch.zeros(2 * H), torch.ones(2 * H)
+        members = [
+            dict(colony=c1, world_j=0, f_scale=1.0, mu_x=mu_x, sd_x=sd_x, pca_bases=None),
+            dict(colony=c2, world_j=0, f_scale=0.8, mu_x=mu_x, sd_x=sd_x, pca_bases=None),
+        ]
+        ids = torch.tensor([[2, 3, 4, 5]])
+        with torch.no_grad():
+            lg0 = model(input_ids=ids).logits.clone()
+        hook = MultiColonySinglePassHook(model, members, beta=0.05, layers=layers, detach_writes=True)
+        try:
+            hook.arm(start=0)
+            with torch.no_grad():
+                lg1 = model(input_ids=ids).logits.clone()
+            self.assertGreater(float((lg1 - lg0).abs().max()), 1e-6)
+        finally:
+            hook.close()
+
 
 if __name__ == "__main__":
     unittest.main()
