@@ -159,59 +159,79 @@ def cmd_collect(a):
           f"C holdout={int(hold_c_base.sum())}/{len(hold_c)}, C reserved={int(res_c_base.sum())}/{len(res_c)} "
           f"[{time.time() - t0:.1f}s]", flush=True)
 
-    # 2. On-policy Day on `life_r`: greedy pass@1 + N-sample exploration (T=0.7) -> pick closest-to-greedy winner!
-    print(f"  Sampling on-policy traces on {len(life_r)} life questions (N={a.samples}, T={a.temperature})...", flush=True)
+    # 2. On-policy Day on `life_r` (or external same-family teacher traces if --teacher-traces is passed)
     enc_life_r = [plain.encode(t["prompt"]) for t in life_r]
-    g_right, g_txts, g_lens = _batched_greedy_eval(model, tok, plain, life_r, im_end, dev, direct=False,
-                                                   max_new_tokens=a.max_new_tokens, batch_size=50)
     life_r_refs = [None] * len(life_r)
-    n_greedy_ok, n_sample_disc = 0, 0
-    for qi in range(len(life_r)):
-        if bool(g_right[qi]):
-            n_greedy_ok += 1
-            life_r_refs[qi] = tok.encode(g_txts[qi], add_special_tokens=False) + [im_end]
+    n_greedy_ok, n_sample_disc, n_teacher_used = 0, 0, 0
 
-    # Sample ONLY on greedy failures (just like production retry/exploration, saves GPU time!)
-    fail_qs = [qi for qi in range(len(life_r)) if not bool(g_right[qi])]
-    N = a.samples
-    for i0 in range(0, len(fail_qs), 10):
-        chunk_q = fail_qs[i0:i0 + 10]
-        b = [enc_life_r[qi] for qi in chunk_q]
-        mx = max(len(x) for x in b)
-        rep = [x for x in b for _ in range(N)]
-        inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
-        attn = torch.zeros_like(inp)
-        for j, x in enumerate(rep):
-            inp[j, mx - len(x):] = torch.tensor(x, device=dev)
-            attn[j, mx - len(x):] = 1
-        torch.manual_seed(a.seed + i0)
-        with torch.no_grad():
-            out_g = model.generate(
-                input_ids=inp, attention_mask=attn, max_new_tokens=a.max_new_tokens,
-                do_sample=True, temperature=a.temperature, top_p=0.95,
-                eos_token_id=im_end, pad_token_id=pad_id,
-            )
-        for bi, qi in enumerate(chunk_q):
-            cands = []
-            for r in range(N):
-                seq = out_g[bi * N + r, mx:].tolist()
-                if im_end in seq:
-                    seq = seq[:seq.index(im_end) + 1]
-                txt = tok.decode(seq, skip_special_tokens=True)
-                if extract_final_answer(txt, direct=False) == life_r[qi]["answer"]:
-                    if not seq or seq[-1] != im_end:
-                        seq = seq + [im_end]
-                    ms = _token_margins_no_grad(model, enc_life_r[qi], seq, dev)
-                    cands.append((int((ms <= 0).sum()), -float(ms.clamp_max(0).sum()), len(seq), seq))
-            if cands:
-                cands.sort(key=lambda x: (x[0], x[1], x[2]))
-                life_r_refs[qi] = cands[0][3]
-                n_sample_disc += 1
+    teacher_map = {}
+    if a.teacher_traces:
+        raw_t = json.load(open(a.teacher_traces, encoding="utf-8"))
+        for row in raw_t:
+            if row.get("ok") and row.get("text"):
+                teacher_map[int(row["q"])] = row["text"]
+        print(f"  Loaded {len(teacher_map)} verified teacher traces from {a.teacher_traces} (mode={a.teacher_mode})", flush=True)
+
+    if a.teacher_traces and a.teacher_mode == "raw":
+        # Pure off-policy teacher traces *tal cual* (exact test of same-family style tax!)
+        for qi in range(len(life_r)):
+            if qi in teacher_map:
+                life_r_refs[qi] = tok.encode(teacher_map[qi], add_special_tokens=False) + [im_end]
+                n_teacher_used += 1
+        fail_qs = []
+    else:
+        print(f"  Sampling on-policy traces on {len(life_r)} life questions (N={a.samples}, T={a.temperature})...", flush=True)
+        g_right, g_txts, g_lens = _batched_greedy_eval(model, tok, plain, life_r, im_end, dev, direct=False,
+                                                       max_new_tokens=a.max_new_tokens, batch_size=50)
+        for qi in range(len(life_r)):
+            if bool(g_right[qi]):
+                n_greedy_ok += 1
+                life_r_refs[qi] = tok.encode(g_txts[qi], add_special_tokens=False) + [im_end]
+
+        # Sample ONLY on greedy failures (just like production retry/exploration, saves GPU time!)
+        fail_qs = [qi for qi in range(len(life_r)) if not bool(g_right[qi])]
+        N = a.samples
+        for i0 in range(0, len(fail_qs), 10):
+            chunk_q = fail_qs[i0:i0 + 10]
+            b = [enc_life_r[qi] for qi in chunk_q]
+            mx = max(len(x) for x in b)
+            rep = [x for x in b for _ in range(N)]
+            inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
+            attn = torch.zeros_like(inp)
+            for j, x in enumerate(rep):
+                inp[j, mx - len(x):] = torch.tensor(x, device=dev)
+                attn[j, mx - len(x):] = 1
+            torch.manual_seed(a.seed + i0)
+            with torch.no_grad():
+                out_g = model.generate(
+                    input_ids=inp, attention_mask=attn, max_new_tokens=a.max_new_tokens,
+                    do_sample=True, temperature=a.temperature, top_p=0.95,
+                    eos_token_id=im_end, pad_token_id=pad_id,
+                )
+            for bi, qi in enumerate(chunk_q):
+                cands = []
+                for r in range(N):
+                    seq = out_g[bi * N + r, mx:].tolist()
+                    if im_end in seq:
+                        seq = seq[:seq.index(im_end) + 1]
+                    txt = tok.decode(seq, skip_special_tokens=True)
+                    if extract_final_answer(txt, direct=False) == life_r[qi]["answer"]:
+                        if not seq or seq[-1] != im_end:
+                            seq = seq + [im_end]
+                        ms = _token_margins_no_grad(model, enc_life_r[qi], seq, dev)
+                        cands.append((int((ms <= 0).sum()), -float(ms.clamp_max(0).sum()), len(seq), seq))
+                if cands:
+                    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                    life_r_refs[qi] = cands[0][3]
+                    n_sample_disc += 1
+                elif a.teacher_traces and a.teacher_mode == "fallback" and qi in teacher_map:
+                    life_r_refs[qi] = tok.encode(teacher_map[qi], add_special_tokens=False) + [im_end]
+                    n_teacher_used += 1
 
     kept_r = [(life_r[qi], life_r_refs[qi]) for qi in range(len(life_r)) if life_r_refs[qi] is not None]
-    print(f"  Day on-policy yield: greedy={n_greedy_ok}/{len(life_r)}, newly_discovered={n_sample_disc}/{len(fail_qs)}, "
-          f"total_kept={len(kept_r)}/{len(life_r)} ({100*len(kept_r)/len(life_r):.1f}%) [{time.time() - t0:.1f}s]",
-          flush=True)
+    print(f"  Day yield: greedy={n_greedy_ok}/{len(life_r)}, sampled={n_sample_disc}/{len(fail_qs)}, "
+          f"teacher={n_teacher_used}, total_kept={len(kept_r)}/{len(life_r)} ({100*len(kept_r)/len(life_r):.1f}%) "
+          f"[{time.time() - t0:.1f}s]", flush=True)
 
     # 3. Single-pass 24L trace with AUTOMATIC BIFURCATION PRUNING + causal layer-input PCA-8!
     # We store ONLY the critical active steps per trace (all m0<=0 bifurcations + tightest frontier <= margin_cutoff,
@@ -465,7 +485,8 @@ def cmd_run(a):
     res_r_right = torch.zeros(W, len(pool["res_r"]), dtype=torch.bool)
     res_c_right = torch.zeros(W, len(pool["res_c"]), dtype=torch.bool)
     res_r_mean_lens = []
-    world0_examples = []
+    best_w = max(range(W), key=lambda w: max(hold_scores[w].values()))
+    champion_examples = []
 
     for w in range(W):
         if chosen_scales[w] == 0.0:
@@ -484,11 +505,10 @@ def cmd_run(a):
             res_r_right[w] = rr
             res_c_right[w] = rc
             res_r_mean_lens.append(round(sum(lens_r) / len(lens_r), 1))
-            if w == 0:
-                # Save a few newly rescued reserved examples for qualitative inspection
+            if w == best_w:
                 for qi in range(len(pool["res_r"])):
-                    if bool(rr[qi]) and not bool(q_res_r[qi]) and len(world0_examples) < 3:
-                        world0_examples.append(dict(
+                    if bool(rr[qi]) and not bool(q_res_r[qi]) and len(champion_examples) < 3:
+                        champion_examples.append(dict(
                             q=qi, prompt=pool["res_r"][qi]["prompt"], gold=pool["res_r"][qi]["answer"],
                             colony_gen=txts_r[qi],
                         ))
@@ -501,6 +521,20 @@ def cmd_run(a):
     ws_c, pq_c = world_stats(net_c), paired_questions(net_c, torch.zeros_like(net_c))
     tot = ws_r["mean"] + ws_c["mean"]
 
+    # Holdout-selected deployable champion w* (chosen strictly by disjoint holdout score!)
+    champ_r = int(res_r_right[best_w].sum())
+    champ_c = int(res_c_right[best_w].sum())
+    champ_r_net = champ_r - int(q_res_r.sum())
+    champ_c_net = champ_c - int(q_res_c.sum())
+    champ_hold = max(hold_scores[best_w].values())
+    per_world_res = [
+        dict(w=w, scale=chosen_scales[w], hold_bal=max(hold_scores[w].values()),
+             R_net=int(res_r_right[w].sum()) - int(q_res_r.sum()),
+             C_net=int(res_c_right[w].sum()) - int(q_res_c.sum()),
+             len_R=res_r_mean_lens[w])
+        for w in range(W)
+    ]
+
     log(f"  [FREE-GREEDY Judge] R (Qwen {int(q_res_r.sum()):3d}/{len(pool['res_r'])}, len {pool['qwen_base']['res_r_avg_len']} -> "
         f"{sum(res_r_mean_lens)/W:.1f}): {ws_r['mean']:+6.1f} ± {ws_r['se']:.1f} "
         f"({ws_r['positive']}+/{ws_r['negative']}-, p_w={ws_r['p_t']:.2g}, p_q={pq_r['p']:.2g} "
@@ -509,14 +543,25 @@ def cmd_run(a):
         f"({ws_c['positive']}+/{ws_c['negative']}-, p_w={ws_c['p_t']:.2g}, p_q={pq_c['p']:.2g} "
         f"[{pq_c['better']}+/{pq_c['worse']}-])")
     log(f"  [FREE-GREEDY Judge] TOTAL vs Qwen: {tot:+.1f} (judge {time.time()-jt0:.1f}s; total {time.time()-t_all:.1f}s)")
-    if world0_examples:
-        log(f"  Sample rescued unseen reserved trace (w0): {world0_examples[0]['colony_gen']!r} (gold={world0_examples[0]['gold']})")
+    log(f"  [Holdout Champion w*={best_w}] s={chosen_scales[best_w]}, hold_bal={champ_hold:.3f} -> "
+        f"R={champ_r}/{len(pool['res_r'])} ({champ_r_net:+d}, {100*champ_r/len(pool['res_r']):.1f}%, len={res_r_mean_lens[best_w]}) | "
+        f"C={champ_c}/{len(pool['res_c'])} ({champ_c_net:+d}, {100*champ_c/len(pool['res_c']):.1f}%) | "
+        f"TOTAL={champ_r_net + champ_c_net:+d}")
+    if champion_examples:
+        log(f"  Sample rescued unseen reserved trace (w*={best_w}): {champion_examples[0]['colony_gen']!r} (gold={champion_examples[0]['gold']})")
 
     rep = dict(
         args=vars(a),
         layer_blocks=dict(early=round(b_early, 3), mid=round(b_mid, 3), late=round(b_late, 3)),
         chosen_scales=chosen_scales, hold_scores=hold_scores,
         res_r_mean_lens=res_r_mean_lens,
+        per_world_reserved=per_world_res,
+        holdout_champion=dict(
+            w=best_w, scale=chosen_scales[best_w], hold_bal=champ_hold,
+            R_right=champ_r, R_net=champ_r_net, R_pct=round(100 * champ_r / len(pool["res_r"]), 2),
+            C_right=champ_c, C_net=champ_c_net, C_pct=round(100 * champ_c / len(pool["res_c"]), 2),
+            total_net=champ_r_net + champ_c_net, len_R=res_r_mean_lens[best_w],
+        ),
         reserved_free_greedy=dict(
             R=dict(n=len(pool["res_r"]), qwen=int(q_res_r.sum()), net=round(ws_r["mean"], 2), se=round(ws_r["se"], 2),
                    pos=ws_r["positive"], neg=ws_r["negative"], p_worlds=ws_r["p_t"],
@@ -526,7 +571,7 @@ def cmd_run(a):
                    p_questions=pq_c["p"], q_better=pq_c["better"], q_worse=pq_c["worse"]),
             total_net=round(tot, 2),
         ),
-        world0_examples=world0_examples,
+        champion_examples=champion_examples,
         elapsed=round(time.time() - t_all, 1),
     )
     json.dump(rep, open(out / "onpolicy_report.json", "w"), indent=1)
@@ -554,6 +599,8 @@ def main():
     p.add_argument("--max-steps-r", type=int, default=10)
     p.add_argument("--pca-k", type=int, default=8)
     p.add_argument("--beta", type=float, default=0.04)
+    p.add_argument("--teacher-traces", default="", help="optional JSON of verified external/same-family teacher traces")
+    p.add_argument("--teacher-mode", default="raw", choices=("raw", "fallback"))
     p.add_argument("--seed", type=int, default=0)
 
     p = sub.add_parser("run")
