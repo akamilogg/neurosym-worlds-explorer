@@ -114,17 +114,21 @@ Evaluado en **generación autorregresiva *greedy* libre real** (`SinglePassColon
 
 - **Poda automática e impuesto de estilo dentro de la misma familia:**
   - Trazas *on-policy* propias de `0.5B` (`154/200` en `pass@8`): **89,1 % podado** (`3,9` pasos/traza, `2,3` bifurcaciones $m_0 \le 0$).
-  - Trazas `raw` **tal cual** de `Qwen2.5-1.5B-Instruct` (`114/200 = 57,0 %` *greedy*, `151/200` tras 4 reintentos): **87,6 % podado** (`5,1` pasos/traza, `3,9` bifurcaciones $m_0 \le 0$) — impuesto de estilo mínimo (`+1,6` bifurcaciones/traza) sin reescritura.
+  - Trazas `raw` **tal cual** de `Qwen2.5-1.5B-Instruct` (misma familia, `114/200 = 57,0 %` *greedy*, `151/200` tras 4 reintentos): **87,6 % podado** (`5,1` pasos/traza, `3,9` bifurcaciones $m_0 \le 0$).
+  - Trazas `raw` **tal cual** de `microsoft/Phi-3.5-mini-instruct` (otra familia, `177/200 = 88,5 %` *greedy*): **87,0 % podado** (`5,6` pasos/traza, `4,3` bifurcaciones $m_0 \le 0$).
+  - Trazas de `Phi-3.5-mini` **proyectadas al dialecto de `0.5B`** (1 pasada offline de `28,6 s`, `170/177` reescritas verificadas): **86,7 % podado** (`5,1` pasos/traza, **`3,3` bifurcaciones $m_0 \le 0$** — ¡incluso por debajo de `Qwen-1.5B raw`!).
 
 | Fuente de trazas / Variante (`24L`, `W=8`, `lamarck`, `2500` ticks) | Sueño | Media `R` (200) | Media `C` (500) | **Total medio** | Campeón `w*` (por `holdout`) → `R` reserv. | `C` reserv. (`w*`) | **Total `w*`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Qwen-0.5B base (sin colonia) | — | `40/200` (`20.0%`) | `351/500` (`70.2%`) | `0` | `40/200` (`20.0%`, `len 12.1`) | `351/500` (`70.2%`) | `0` |
-| *On-policy* `0.5B` · `live` · `sc=0.0` | `89.9 s` | `+17.4 ± 11.7` | **`+13.6 ± 6.4`** | `+31.0` | `w*=7`: `131/200` (`+91`, `65.5%`) | **`403/500` (`+52`, `80.6%`)** | **`+143`** |
+| *On-policy* `0.5B` · `live` · `sc=0.0` | `89.9 s` | `+17.4 ± 11.7` | `+13.6 ± 6.4` | `+31.0` | `w*=7`: `131/200` (`+91`, `65.5%`) | **`403/500` (`+52`, `80.6%`)** | **`+143`** |
 | *On-policy* `0.5B` · `cut` · `sc=0.0` | `203.0 s` | `+18.1 ± 15.6` | `+0.9 ± 3.2` | `+19.0` | `w*=1`: **`158/200` (`+118`, `79.0%`)** | `358/500` (`+7`, `71.6%`) | `+125` |
 | *On-policy* `0.5B` · `live` · `sc=0.3` | `99.5 s` | `+9.4 ± 15.2` | `+1.1 ± 1.9` | `+10.5` | `w*=3`: `154/200` (`+114`, `77.0%`) | `346/500` (`-5`, `69.2%`) | `+109` |
 | *On-policy* `0.5B` · `live` · `prefix=0.3` | `95.4 s` | `+22.5 ± 10.9` | `+0.0 ± 3.0` | `+22.5` | `w*=4`: `110/200` (`+70`, `55.0%`) | `342/500` (`-9`, `68.4%`) | `+61` |
-| **Maestro `1.5B` `raw` · `live` · `sc=0.0`** | `109.6 s` | **`+33.8 ± 18.1`** | `+3.8 ± 3.6` | **`+37.5`** | `w*=7`: **`153/200` (`+113`, `76.5%`)** | `362/500` (`+11`, `72.4%`) | **`+124`** |
-| Maestro `1.5B` `raw` · `live` · `prefix=0.3` | `108.9 s` | `+8.6 ± 9.6` | `+12.8 ± 6.4` | `+21.4` | `w*=3`: `115/200` (`+75`, `57.5%`) | `386/500` (`+35`, `77.2%`) | `+110` |
+| Maestro `Qwen-1.5B` `raw` · `live` · `sc=0.0` | `109.6 s` | **`+33.8 ± 18.1`** | `+3.8 ± 3.6` | `+37.5` | `w*=7`: **`153/200` (`+113`, `76.5%`)** | `362/500` (`+11`, `72.4%`) | `+124` |
+| Maestro `Qwen-1.5B` `raw` · `live` · `prefix=0.3` | `108.9 s` | `+8.6 ± 9.6` | `+12.8 ± 6.4` | `+21.4` | `w*=3`: `115/200` (`+75`, `57.5%`) | `386/500` (`+35`, `77.2%`) | `+110` |
+| Maestro `Phi-3.5` `raw` (otra familia) · `live` · `sc=0.0` | `113.4 s` | `+7.2 ± 15.7` (`2+/5-`) | `+14.1 ± 7.8` | `+21.4` | `w*=7`: `116/200` (`+76`, `58.0%`) | `400/500` (`+49`, `80.0%`) | `+125` |
+| **Maestro `Phi-3.5` proyectado a `0.5B` · `live` · `sc=0.0`** | `102.9 s` | **`+29.1 ± 12.0` (`p_w=0.046`)** | **`+18.0 ± 5.6` (`p_w=0.014`)** | **`+47.1`** | `w*=6`: `112/200` (`+72`, `56.0%`) | `374/500` (`+23`, `74.8%`) | `+95` (`w7:+113`) |
 
 ### 5.4. Conclusiones clave de la línea V2
 
