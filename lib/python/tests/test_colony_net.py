@@ -508,5 +508,15 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             hook.close()
 
 
+    def test_parse_teacher_spec(self):
+        from colony_world.tools.benchmark_loop import parse_teacher_spec
+        self.assertEqual(parse_teacher_spec(""), {})
+        self.assertEqual(parse_teacher_spec("../../runs/.models/phi35"), {"*": "../../runs/.models/phi35"})
+        self.assertEqual(
+            parse_teacher_spec("arc_challenge=../../runs/.models/qwen15,gsm8k=../../runs/.models/phi35"),
+            {"arc_challenge": "../../runs/.models/qwen15", "gsm8k": "../../runs/.models/phi35"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

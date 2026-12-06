@@ -13,6 +13,7 @@ in a continuous biological Day -> Sleep -> Disjoint-Holdout Consolidation -> Res
   - Judge r evaluates ALL reserved benchmark test sets after every round to track true scaling.
 """
 import argparse
+import gc
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ import time
 from pathlib import Path
 
 import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 root = str(Path(__file__).resolve().parents[4])
 sys.path.insert(0, os.path.join(root, "lib", "python"))
@@ -99,15 +101,143 @@ def _token_margins_live(model, pid, ref, dev, hook=None, start=0):
             hook.disarm()
 
 
+def parse_teacher_spec(spec: str):
+    """Parse `--teacher-model` spec: either a single path/id or `bench=path,bench2=path2` map."""
+    if not spec or not spec.strip():
+        return {}
+    out = {}
+    for tok_s in spec.split(","):
+        tok_s = tok_s.strip()
+        if not tok_s:
+            continue
+        if "=" in tok_s:
+            k, v = tok_s.split("=", 1)
+            out[k.strip()] = v.strip()
+        else:
+            out["*"] = tok_s
+    return out
+
+
+def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list, cache_dir: Path, log):
+    """Pre-generate & cache greedy teacher traces BEFORE loading the student host (zero VRAM contention!).
+
+    Returns `{bench_name: [dict(q, ok, hit_eos, len, text), ...]}` for every round benchmark that has a teacher.
+    """
+    if not teacher_spec:
+        return {}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Group benchmarks by teacher model path so each teacher loads at most once
+    by_model = {}
+    for b_name in round_list:
+        t_path = teacher_spec.get(b_name) or teacher_spec.get("*")
+        if t_path:
+            by_model.setdefault(t_path, []).append(b_name)
+
+    traces = {}
+    for t_path, b_names in by_model.items():
+        m_tag = Path(t_path).name.replace("/", "_").replace("\\", "_")
+        missing = []
+        for b_name in b_names:
+            tasks = bench_map[b_name]["life"]
+            c_file = cache_dir / f"{m_tag}_{b_name}_n{len(tasks)}.json"
+            if c_file.exists():
+                rows = json.load(open(c_file, encoding="utf-8"))
+                if len(rows) == len(tasks):
+                    n_ok = sum(1 for r in rows if r["ok"])
+                    log(f"  [Teacher cache hit] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                        f"({100*n_ok/max(len(tasks),1):.1f}%) <- {c_file.name}")
+                    traces[b_name] = rows
+                    continue
+            missing.append((b_name, tasks, c_file))
+
+        if not missing:
+            continue
+
+        t0 = time.time()
+        tok_t = AutoTokenizer.from_pretrained(t_path)
+        tok_t.padding_side = "left"
+        if tok_t.pad_token_id is None:
+            tok_t.pad_token_id = tok_t.eos_token_id
+        # Use bf16; for larger teachers (e.g. Phi-3.5 3.8B on 8GB GPU), device_map='auto' avoids OOM cleanly
+        use_auto = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
+        if use_auto:
+            model_t = AutoModelForCausalLM.from_pretrained(
+                t_path, torch_dtype=torch.bfloat16,
+                device_map="auto", max_memory={0: "7200MiB", "cpu": "24GiB"},
+            ).eval()
+            bs = 20
+        else:
+            model_t = AutoModelForCausalLM.from_pretrained(
+                t_path, torch_dtype=torch.bfloat16,
+            ).to("cuda:0").eval()
+            bs = 32
+        dev0 = torch.device("cuda:0")
+        log(f"  [Teacher loaded] {m_tag} in {time.time() - t0:.1f}s (device_map={'auto' if use_auto else 'cuda:0'})")
+
+        try:
+            for b_name, tasks, c_file in missing:
+                tb = time.time()
+                max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
+                prompts = []
+                for t in tasks:
+                    msgs = [{"role": "user", "content": t["prompt"]}]
+                    txt_p = tok_t.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                    prompts.append(tok_t.encode(txt_p, add_special_tokens=False))
+                rows = []
+                n_ok = 0
+                for i0 in range(0, len(tasks), bs):
+                    b = prompts[i0:i0 + bs]
+                    mx = max(len(x) for x in b)
+                    inp = torch.full((len(b), mx), tok_t.pad_token_id, dtype=torch.long, device=dev0)
+                    attn = torch.zeros_like(inp)
+                    for j, x in enumerate(b):
+                        inp[j, mx - len(x):] = torch.tensor(x, device=dev0)
+                        attn[j, mx - len(x):] = 1
+                    with torch.no_grad():
+                        out = model_t.generate(
+                            input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
+                            do_sample=False, eos_token_id=tok_t.eos_token_id, pad_token_id=tok_t.pad_token_id,
+                        )
+                    for j in range(len(b)):
+                        qi = i0 + j
+                        seq = out[j, mx:].tolist()
+                        hit_eos = tok_t.eos_token_id in seq
+                        if hit_eos:
+                            seq = seq[:seq.index(tok_t.eos_token_id)]
+                        txt = tok_t.decode(seq, skip_special_tokens=True).strip()
+                        ok = hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"])
+                        n_ok += int(ok)
+                        rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
+                json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
+                log(f"  [Teacher gen] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                    f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
+                    f"[{time.time()-tb:.1f}s -> {c_file.name}]")
+                traces[b_name] = rows
+        finally:
+            del model_t
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    return traces
+
+
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
-                      samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0):
-    """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable self-generated traces.
+                      samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0,
+                      teacher_rows=None, teacher_mode="hybrid", proj_samples=3):
+    """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
 
     Applies three 100% task-agnostic quality filters:
       1. Exact generated token IDs (zero BPE decode->encode drift).
       2. Clean EOS termination (`im_end in seq` — eliminates mid-sentence `-24` margin poison!).
       3. Reachability & consistency filter (`n_bifs <= max_bifs`, `worst_m >= min_margin`, and on MCQ
-         requiring >= 2/N verified hits to suppress 1-in-4 lucky coin-flip noise).
+         requiring >= 2/N verified hits for on-policy rollouts to suppress 1-in-4 coin-flip noise).
+
+    When `teacher_rows` is supplied (`teacher_mode` in {'hybrid', 'project', 'raw'}):
+      - `hybrid` (recommended): keeps clean on-policy traces first; for remaining failures where the
+        teacher succeeded, generates `1 greedy + proj_samples` student dialect rewrites (plus raw teacher
+        trace candidate) and picks the minimum-bifurcation verified candidate passing the reachability gate!
+      - `project`: skips on-policy sampling on greedy failures and uses projected/raw teacher rescues directly.
+      - `raw`: uses verified raw teacher traces directly on greedy failures (best for same-family concise teachers).
     """
     tok.padding_side = "left"
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
@@ -117,6 +247,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
 
     hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
     n_dropped_trunc, n_dropped_unreach, n_dropped_lucky = 0, 0, 0
+    n_teacher_proj, n_teacher_raw = 0, 0
     try:
         # 1. Greedy pass@1 with current stack active (keep exact generated token IDs!)
         g_ok, _, _, g_seqs = batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=hook,
@@ -130,62 +261,158 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                     n_greedy += 1
                     refs[qi] = seq
 
-        # 2. Sample N rollouts on greedy failures (with stack active!)
+        # 2. On-policy sampling on greedy failures (skipped only if teacher_rows provided and mode != 'hybrid')
+        do_onpolicy = (teacher_rows is None) or (teacher_mode == "hybrid")
         fail_qs = [qi for qi in range(len(tasks)) if refs[qi] is None]
-        for i0 in range(0, len(fail_qs), 8):
-            chunk_q = fail_qs[i0:i0 + 8]
-            b = [enc[qi] for qi in chunk_q]
-            st_b = [starts_rel[qi] for qi in chunk_q]
-            mx = max(len(x) for x in b)
-            rep = [x for x in b for _ in range(samples)]
-            st_rep = [s for s in st_b for _ in range(samples)]
-            inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
-            attn = torch.zeros_like(inp)
-            st_row = torch.zeros(len(rep), dtype=torch.long, device=dev)
-            for j, x in enumerate(rep):
-                pl = mx - len(x)
-                inp[j, pl:] = torch.tensor(x, device=dev)
-                attn[j, pl:] = 1
-                st_row[j] = pl + st_rep[j]
-            torch.manual_seed(seed + i0)
-            if hook is not None:
-                hook.arm(start=st_row)
-            with torch.no_grad():
-                out_g = model.generate(
-                    input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                    do_sample=True, temperature=temperature, top_p=0.95,
-                    eos_token_id=im_end, pad_token_id=pad_id,
-                )
-            if hook is not None:
-                hook.disarm()
+        if do_onpolicy and samples > 0:
+            for i0 in range(0, len(fail_qs), 8):
+                chunk_q = fail_qs[i0:i0 + 8]
+                b = [enc[qi] for qi in chunk_q]
+                st_b = [starts_rel[qi] for qi in chunk_q]
+                mx = max(len(x) for x in b)
+                rep = [x for x in b for _ in range(samples)]
+                st_rep = [s for s in st_b for _ in range(samples)]
+                inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
+                attn = torch.zeros_like(inp)
+                st_row = torch.zeros(len(rep), dtype=torch.long, device=dev)
+                for j, x in enumerate(rep):
+                    pl = mx - len(x)
+                    inp[j, pl:] = torch.tensor(x, device=dev)
+                    attn[j, pl:] = 1
+                    st_row[j] = pl + st_rep[j]
+                torch.manual_seed(seed + i0)
+                if hook is not None:
+                    hook.arm(start=st_row)
+                with torch.no_grad():
+                    out_g = model.generate(
+                        input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
+                        do_sample=True, temperature=temperature, top_p=0.95,
+                        eos_token_id=im_end, pad_token_id=pad_id,
+                    )
+                if hook is not None:
+                    hook.disarm()
 
-            for bi, qi in enumerate(chunk_q):
-                cands = []
-                n_hits_clean = 0
-                t = tasks[qi]
-                for r in range(samples):
-                    raw_seq = out_g[bi * samples + r, mx:].tolist()
-                    if im_end not in raw_seq:
-                        n_dropped_trunc += 1
-                        continue
-                    seq = raw_seq[:raw_seq.index(im_end) + 1]
-                    txt = tok.decode(seq, skip_special_tokens=True)
-                    if verify_answer(txt, t["answer"], t["verifier"]):
-                        n_hits_clean += 1
-                        ms = _token_margins_live(model, enc[qi], seq, dev, hook=hook, start=starts_rel[qi])
-                        nb = int((ms <= 0).sum())
-                        worst_m = float(ms.min())
-                        if nb <= max_bifs and worst_m >= min_margin:
-                            cands.append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
-                        else:
-                            n_dropped_unreach += 1
-                min_req_hits = 2 if t["verifier"] == "mcq" else 1
-                if cands and n_hits_clean >= min_req_hits:
-                    cands.sort(key=lambda x: (x[0], x[1], x[2]))
-                    refs[qi] = cands[0][3]
-                    n_disc += 1
-                elif cands and n_hits_clean < min_req_hits:
-                    n_dropped_lucky += 1
+                for bi, qi in enumerate(chunk_q):
+                    cands = []
+                    n_hits_clean = 0
+                    t = tasks[qi]
+                    for r in range(samples):
+                        raw_seq = out_g[bi * samples + r, mx:].tolist()
+                        if im_end not in raw_seq:
+                            n_dropped_trunc += 1
+                            continue
+                        seq = raw_seq[:raw_seq.index(im_end) + 1]
+                        txt = tok.decode(seq, skip_special_tokens=True)
+                        if verify_answer(txt, t["answer"], t["verifier"]):
+                            n_hits_clean += 1
+                            ms = _token_margins_live(model, enc[qi], seq, dev, hook=hook, start=starts_rel[qi])
+                            nb = int((ms <= 0).sum())
+                            worst_m = float(ms.min())
+                            if nb <= max_bifs and worst_m >= min_margin:
+                                cands.append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
+                            else:
+                                n_dropped_unreach += 1
+                    min_req_hits = 2 if t["verifier"] == "mcq" else 1
+                    if cands and n_hits_clean >= min_req_hits:
+                        cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                        refs[qi] = cands[0][3]
+                        n_disc += 1
+                    elif cands and n_hits_clean < min_req_hits:
+                        n_dropped_lucky += 1
+
+        # 3. Teacher rescue + task-agnostic student dialect projection on remaining unresolved failures!
+        if teacher_rows is not None:
+            t_by_q = {r["q"]: r for r in teacher_rows if r.get("ok") and r.get("text")}
+            rem_qs = [qi for qi in range(len(tasks)) if refs[qi] is None and qi in t_by_q]
+            if rem_qs:
+                # Build rewrite prompts for dialect projection (only if mode != 'raw')
+                rew_enc = {}
+                if teacher_mode != "raw":
+                    for qi in rem_qs:
+                        p_rew = (
+                            "Rewrite the reference solution below in your own concise, clear style (no LaTeX), "
+                            "keeping the exact same final answer format requested in the question.\n"
+                            f"Question: {tasks[qi]['prompt']}\n"
+                            f"Reference solution:\n{t_by_q[qi]['text']}"
+                        )
+                        rew_enc[qi] = plain.encode(p_rew)
+
+                for i0 in range(0, len(rem_qs), 16):
+                    chunk_q = rem_qs[i0:i0 + 16]
+                    # Evaluate raw teacher trace candidate for each question
+                    cands_by_q = {qi: [] for qi in chunk_q}
+                    for qi in chunk_q:
+                        raw_txt = t_by_q[qi]["text"]
+                        raw_seq = tok.encode(raw_txt, add_special_tokens=False) + [im_end]
+                        if len(raw_seq) <= max_nt + 32:
+                            ms = _token_margins_live(model, enc[qi], raw_seq, dev, hook=hook, start=starts_rel[qi])
+                            nb, wm = int((ms <= 0).sum()), float(ms.min())
+                            if nb <= max_bifs and wm >= min_margin:
+                                cands_by_q[qi].append((nb, -float(ms.clamp_max(0).sum()), len(raw_seq), raw_seq, "raw"))
+
+                    # Generate 1 greedy + `proj_samples` sampled student dialect rewrites (without colony hook
+                    # during rewrite conditioning; margins are evaluated WITH current stack hook!)
+                    if teacher_mode != "raw":
+                        b = [rew_enc[qi] for qi in chunk_q]
+                        mx = max(len(x) for x in b)
+                        inp = torch.full((len(b), mx), pad_id, dtype=torch.long, device=dev)
+                        attn = torch.zeros_like(inp)
+                        for j, x in enumerate(b):
+                            inp[j, mx - len(x):] = torch.tensor(x, device=dev)
+                            attn[j, mx - len(x):] = 1
+                        with torch.no_grad():
+                            out_gr = model.generate(
+                                input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
+                                do_sample=False, eos_token_id=im_end, pad_token_id=pad_id,
+                            )
+                        proj_seqs_by_q = {qi: [out_gr[j, mx:].tolist()] for j, qi in enumerate(chunk_q)}
+
+                        if proj_samples > 0:
+                            rep = [x for x in b for _ in range(proj_samples)]
+                            inp_s = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
+                            attn_s = torch.zeros_like(inp_s)
+                            for j, x in enumerate(rep):
+                                inp_s[j, mx - len(x):] = torch.tensor(x, device=dev)
+                                attn_s[j, mx - len(x):] = 1
+                            torch.manual_seed(seed + 7777 + i0)
+                            with torch.no_grad():
+                                out_sp = model.generate(
+                                    input_ids=inp_s, attention_mask=attn_s, max_new_tokens=max_nt,
+                                    do_sample=True, temperature=0.6, top_p=0.95,
+                                    eos_token_id=im_end, pad_token_id=pad_id,
+                                )
+                            for j, qi in enumerate(chunk_q):
+                                for r in range(proj_samples):
+                                    proj_seqs_by_q[qi].append(out_sp[j * proj_samples + r, mx:].tolist())
+
+                        for qi in chunk_q:
+                            t = tasks[qi]
+                            seen_s = set()
+                            for raw_seq in proj_seqs_by_q[qi]:
+                                if im_end not in raw_seq:
+                                    continue
+                                seq = raw_seq[:raw_seq.index(im_end) + 1]
+                                key = tuple(seq)
+                                if key in seen_s:
+                                    continue
+                                seen_s.add(key)
+                                txt = tok.decode(seq, skip_special_tokens=True)
+                                if verify_answer(txt, t["answer"], t["verifier"]):
+                                    ms = _token_margins_live(model, enc[qi], seq, dev, hook=hook, start=starts_rel[qi])
+                                    nb, wm = int((ms <= 0).sum()), float(ms.min())
+                                    if nb <= max_bifs and wm >= min_margin:
+                                        cands_by_q[qi].append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq, "proj"))
+
+                    for qi in chunk_q:
+                        cands = cands_by_q[qi]
+                        if cands:
+                            cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                            refs[qi] = cands[0][3]
+                            n_disc += 1
+                            if cands[0][4] == "proj":
+                                n_teacher_proj += 1
+                            else:
+                                n_teacher_raw += 1
     finally:
         if hook is not None:
             hook.close()
@@ -193,6 +420,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     kept = [(tasks[qi], refs[qi]) for qi in range(len(tasks)) if refs[qi] is not None]
     return kept, dict(
         total=len(tasks), greedy_ok=n_greedy, newly_discovered=n_disc, kept=len(kept),
+        teacher_proj=n_teacher_proj, teacher_raw=n_teacher_raw,
         dropped_trunc=n_dropped_trunc, dropped_unreach=n_dropped_unreach, dropped_lucky=n_dropped_lucky,
     )
 
@@ -426,6 +654,12 @@ def main():
     ap.add_argument("--verify-scales", default="0.5,0.8,1.0")
     ap.add_argument("--top-k-verify", type=int, default=3,
                     help="surrogate pre-screen top-K worlds before exact autoregressive holdout verify (5x speedup!)")
+    ap.add_argument("--teacher-model", default="",
+                    help="optional teacher path/id or per-bench map (e.g. arc_challenge=../../runs/.models/qwen15,gsm8k=../../runs/.models/phi35)")
+    ap.add_argument("--teacher-mode", default="hybrid", choices=("hybrid", "project", "raw"),
+                    help="how to combine teacher rescues with student exploration")
+    ap.add_argument("--proj-samples", type=int, default=3,
+                    help="sampled student dialect rewrites per teacher rescue (in addition to 1 greedy rewrite)")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -452,6 +686,12 @@ def main():
             bench_map[name] = load_benchmark("C", n_life=a.n_life_c, n_holdout=a.n_holdout, n_reserved=a.n_reserved_c)
         else:
             bench_map[name] = load_benchmark(name, n_life=a.n_life, n_holdout=a.n_holdout, n_reserved=a.n_reserved)
+
+    # 1.5 Pre-generate & cache teacher traces BEFORE loading Qwen-0.5B (full 8GB VRAM for each!)
+    teacher_spec = parse_teacher_spec(a.teacher_model)
+    teacher_traces = ensure_teacher_traces(
+        teacher_spec, bench_map, round_list, Path(root) / "runs" / ".teachers", log,
+    )
 
     hs = load_full_host([dict(prompt="What is 10 + 10?", answer="20")], layers=(0, 24), beta=a.beta)
     hs["writer"].close()
@@ -504,10 +744,13 @@ def main():
             stack_members=stack, beta=a.beta, layers=layers,
             samples=a.samples, temperature=a.temperature,
             max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
+            teacher_rows=teacher_traces.get(b_name), teacher_mode=a.teacher_mode,
+            proj_samples=a.proj_samples,
         )
         rehearsal_bank[b_name] = kept_cur
         log(f"  Day {rnd} ({b_name}, {time.time()-dt0:.1f}s): greedy={day_stats['greedy_ok']}/{day_stats['total']}, "
-            f"discovered={day_stats['newly_discovered']}, kept={day_stats['kept']}/{day_stats['total']} "
+            f"discovered={day_stats['newly_discovered']} (t_proj={day_stats['teacher_proj']}, t_raw={day_stats['teacher_raw']}), "
+            f"kept={day_stats['kept']}/{day_stats['total']} "
             f"({100*day_stats['kept']/max(day_stats['total'],1):.1f}%, "
             f"filtered trunc={day_stats['dropped_trunc']}/unreach={day_stats['dropped_unreach']}/lucky={day_stats['dropped_lucky']})")
 
