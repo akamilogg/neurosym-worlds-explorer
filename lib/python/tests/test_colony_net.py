@@ -421,6 +421,56 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         self.assertAlmostEqual(run_case(False), 10.0, places=4)
         self.assertAlmostEqual(run_case(True), 0.0, places=5)
 
+    def test_surgical_colony_hook_interventions(self):
+        """Verify SurgicalColonyHook lesions, bus stimulus, host stimulus, and transplants alter logits & telemetry."""
+        from theatre.v2_live import SurgicalColonyHook, default_surgery
+        from theatre.layout import positions
+
+        model, tok = _make_tiny_model_and_tok()
+        layers = [0, 1]
+        H = model.config.intermediate_size
+        cfg = ColonyConfig(L=2, H=H, W=1, n_max=16, n0=12, species=2, s_max=16, bus_dim=4, pca_dim=0, n_hops=2)
+        col = ColonyNet(cfg, device="cpu", seed=3)
+        mu_x = torch.zeros(2 * H)
+        sd_x = torch.ones(2 * H)
+        pos = positions(model, layers)
+        hook = SurgicalColonyHook(model, col, world_j=0, mu_x=mu_x, sd_x=sd_x, beta=0.05, node_pos_xy=pos, layers=layers)
+        ids = torch.tensor([[2, 3, 4, 5]])
+        try:
+            with torch.no_grad():
+                hook.disarm()
+                lg_base = model(input_ids=ids).logits.clone()
+
+                # 1. Intact colony modifies logits and records telemetry
+                hook.arm(start=0, record=True)
+                lg_intact = model(input_ids=ids).logits.clone()
+                self.assertEqual(len(hook.steps_telemetry), 1)
+                self.assertGreater(float((lg_intact - lg_base).abs().max()), 1e-6)
+
+                # 2. Silencing all layers restores base logits exactly
+                sg = default_surgery()
+                sg["silence_act_layers"] = [0, 1]
+                hook.set_surgery(sg)
+                hook.arm(start=0, record=True)
+                lg_silenced = model(input_ids=ids).logits.clone()
+                self.assertTrue(torch.allclose(lg_silenced, lg_base, atol=1e-5))
+
+                # 3. Artificial host stimulus modifies logits even when colony actuators are silenced
+                sg["host_stimuli"] = [dict(id="h1", layer=0, x=0.0, y=0.0, r=0.0, strength=2.0)]
+                hook.set_surgery(sg)
+                hook.arm(start=0, record=True)
+                lg_hstim = model(input_ids=ids).logits.clone()
+                self.assertGreater(float((lg_hstim - lg_base).abs().max()), 1e-5)
+
+                # 4. Physical transplant moves parasites from layer 0 to layer 1
+                sg2 = default_surgery()
+                sg2["transplants"] = [dict(id="t1", src_layer=0, dst_layer=1, frac=1.0)]
+                hook.set_surgery(sg2)
+                self.assertEqual(int((hook.cur_node // H == 0).sum()), 0)
+                self.assertGreater(int(hook.cur_transplanted.sum()), 0)
+        finally:
+            hook.close()
+
 
 if __name__ == "__main__":
     unittest.main()
