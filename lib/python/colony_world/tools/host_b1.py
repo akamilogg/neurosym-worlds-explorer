@@ -58,7 +58,7 @@ class Writer:
     and the write are computed in float32 whatever the host's dtype."""
 
     def __init__(self, model, layers, beta):
-        self.beta, self.D, self.F, self.start = beta, None, None, 0
+        self.beta, self.layers, self.D, self.F, self.start = beta, list(layers), None, None, 0
         self.handles = []
         for i, li in enumerate(layers):
             def hook(module, inputs, i=i):

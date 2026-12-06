@@ -72,12 +72,16 @@ def capture(model, tok, qs, im_end, dev, log, tag):
             N.append(torch.stack([cap[li][pos] for li in range(L)]).transpose(0, 1).half().cpu())
             pr = lg.argmax(-1).tolist()
             digits = 0
+            is_neg = tok.decode([ref[0]]) == "-"
             for k, r in enumerate(ref):
                 s = tok.decode([r])
                 if r == im_end:
                     ro = "end"
                 elif s == "-":
                     ro = "sign"
+                elif digits == 0:
+                    ro = "d1_neg" if is_neg else "d1_pos"
+                    digits += 1
                 else:
                     ro = f"d{digits + 1}"
                     digits += 1
@@ -142,12 +146,31 @@ def r2(p, y):
     return float(1 - ((p - y) ** 2).sum() / ((y - y.mean()) ** 2).sum())
 
 
+def probe_mlp_class(Xtr, ytr, Xte, hidden=64, steps=200, lr=1e-2, wd=1e-2):
+    """Small 1-hidden-layer MLP probe to test whether nonlinear/modular digit features exist where ridge fails."""
+    classes = torch.unique(ytr)
+    y_idx = (ytr[:, None] == classes[None]).long().argmax(1)
+    mu, sd = Xtr.mean(0), Xtr.std(0) + 1e-4
+    Ztr, Zte = (Xtr - mu) / sd, (Xte - mu) / sd
+    torch.manual_seed(0)
+    net = torch.nn.Sequential(torch.nn.Linear(Ztr.shape[1], hidden), torch.nn.ReLU(),
+                              torch.nn.Linear(hidden, len(classes))).to(Xtr.device)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
+    for _ in range(steps):
+        opt.zero_grad()
+        torch.nn.functional.cross_entropy(net(Ztr), y_idx).backward()
+        opt.step()
+    with torch.no_grad():
+        return classes[net(Zte).argmax(1)]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--train", type=int, default=3000)
     ap.add_argument("--test", type=int, default=800)
     ap.add_argument("--layers", default="all", help="all: residual 0..24 and neurons 0..23; own: neurons 0..10 only")
+    ap.add_argument("--mlp", action="store_true", help="also fit a 1-hidden-layer MLP probe on residual layers")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -170,11 +193,25 @@ def main():
     log(f"gen-probe: train {len(tr_q)}, test {len(te_q)} (the pool's 200 reserved Lin first)")
     tr = capture(model, tok, tr_q, im_end, dev, log, "train")
     te = capture(model, tok, te_q, im_end, dev, log, "test")
-    lams = [1e0, 1e1, 1e2, 1e3, 1e4]
-    roles = ["sign", "d1", "d2", "end"]
+    lams = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5]
+    roles = ["d1_pos", "d1_neg", "d2", "end"]
     summary = dict(steps={}, prompt_end={})
 
-    # ---- next token per step role
+    # ---- sign at k=0 (negative '-' vs positive first digit)
+    f0_tr = torch.tensor([True] + [bool(tr["qi"][j] != tr["qi"][j - 1]) for j in range(1, len(tr["qi"]))])
+    f0_te = torch.tensor([True] + [bool(te["qi"][j] != te["qi"][j - 1]) for j in range(1, len(te["qi"]))])
+    minus_id = tok.encode("-", add_special_tokens=False)[0]
+    ys_tr = (tr["tgt"][f0_tr] == minus_id).long()
+    ys_te = (te["tgt"][f0_te] == minus_id).long()
+    sign_res = []
+    for l in range(tr["R"].shape[1]):
+        p = probe_class(tr["R"][f0_tr, l].float().to(dev), ys_tr.to(dev), te["R"][f0_te, l].float().to(dev), lams).cpu()
+        sign_res.append(round(float((p == ys_te).float().mean()), 3))
+    summary["steps"]["sign_k0"] = dict(n=int(f0_te.sum()), majority=float(max(ys_te.float().mean(), 1 - ys_te.float().mean())),
+                                       resid=sign_res)
+    log(f"step sign_k0: n {int(f0_te.sum())}, resid 0..24 acc: {' '.join(f'{v:.2f}' for v in sign_res)}")
+
+    # ---- next token per step role (d1 split into positive at prompt-end vs negative after '-')
     for ro in roles:
         mtr = torch.tensor([r == ro for r in tr["role"]])
         mte = torch.tensor([r == ro for r in te["role"]])
@@ -185,6 +222,8 @@ def main():
         maj = float((y_te == torch.mode(y_tr).values).float().mean())
         line = dict(n=int(mte.sum()), qwen=float(qwen_ok.float().mean()), majority=maj, qwen_wrong=int((~qwen_ok).sum()),
                     resid=[], resid_on_wrong=[], neur=[], neur_on_wrong=[])
+        if a.mlp:
+            line["resid_mlp"] = []
         for kind, key in (("resid", "R"), ("neur", "N")):
             nl = tr[key].shape[1]
             for l in range(nl):
@@ -196,11 +235,16 @@ def main():
                 ok = p == y_te
                 line[kind].append(round(float(ok.float().mean()), 3))
                 line[kind + "_on_wrong"].append(round(float(ok[~qwen_ok].float().mean()), 3) if (~qwen_ok).any() else None)
+                if a.mlp and kind == "resid":
+                    pm = probe_mlp_class(Xtr, y_tr.to(dev), Xte).cpu()
+                    line["resid_mlp"].append(round(float((pm == y_te).float().mean()), 3))
                 del Xtr, Xte
         summary["steps"][ro] = line
         log(f"step {ro}: n {line['n']}, Qwen forced right {line['qwen']:.3f}, majority {maj:.3f}, Qwen wrong on "
             f"{line['qwen_wrong']}")
         log(f"  residual 0..24 acc:        {' '.join(f'{v:.2f}' for v in line['resid'])}")
+        if a.mlp:
+            log(f"  residual MLP 0..24 acc:    {' '.join(f'{v:.2f}' for v in line['resid_mlp'])}")
         log(f"  residual on Qwen-wrong:    {' '.join(f'{v:.2f}' for v in line['resid_on_wrong'] if v is not None)}")
         log(f"  neurons 0..{len(line['neur']) - 1} acc:         {' '.join(f'{v:.2f}' for v in line['neur'])}")
         log(f"  neurons on Qwen-wrong:     {' '.join(f'{v:.2f}' for v in line['neur_on_wrong'] if v is not None)}")

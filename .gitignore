@@ -34,4 +34,5 @@ lib/*.sh
 lib/*.tap
 __pycache__/
 *.pyc
+.venv/
 .vscode/

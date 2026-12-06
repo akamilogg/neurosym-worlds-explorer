@@ -11,7 +11,11 @@ one tick late (the GPU always has the next tick queued, and a tick after every w
 and what the task leaves for the record is copied out asynchronously and read later, while the next task runs.
 """
 import torch
-from transformers import StaticCache
+try:
+    from transformers import StaticCache
+except ImportError:  # older transformers without StaticCache (unit tests on tiny() do not instantiate BatchCache)
+    class StaticCache:  # type: ignore[no-redef]
+        pass
 
 from .tasks import verdict
 

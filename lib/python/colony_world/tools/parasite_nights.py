@@ -391,7 +391,9 @@ def cmd_init(a):
         stack.append(dict(run=a.a_run, arm=a.a_arm, world_of=[w % a.a_worlds for w in range(a.worlds)],
                           scale=[1.] * a.worlds, round=1))
     ch = dict(pool=a.pool, days=a.days.split(","), rehearsal=not a.no_rehearsal, homeostasis=a.homeostasis,
-              relinearize=a.relinearize, verify=a.verify,
+              relinearize=a.relinearize, verify=a.verify, seq=a.seq,
+              always=[x for x in a.always.split(",") if x] if a.always else [],
+              verify_holdout=a.verify_holdout, min_c=a.min_c,
               worlds=a.worlds, a_worlds=a.a_worlds if (a.a_run or a.stack_from) else 0, f=1.0, stack=stack, log=[])
     save_chain(out, ch)
     print(json.dumps(ch, indent=1))
@@ -434,30 +436,70 @@ class Stack:
 
 def round_questions(pool, ch, rnd, per_day):
     """The day's new questions: per group, the first n of its round slice (the joint reference: every group, slices
-    of every round, in equal parts). Returns pool indices and the day's group first (the night's "tables")."""
+    of every round, in equal parts). Returns (own, rest, counts, holdout, holdout_groups).
+    Fixes: (1) explicit always-rehearsed groups (defaults to ['C'] when present, never sweeping unrelated extended
+    groups like Lin into earlier rounds); (2) minimum C quota so C never starves to 5/family; (3) optional disjoint
+    holdout taken from the tail of each group's round slice for unbiased --verify."""
     days = ch["days"]
     rs = pool["rounds"]
+    hold_n = int(ch.get("verify_holdout", 0))
     if len(days) == 1 and not ch["stack"]:  # the joint reference: every group mixed
         gs = list(pool["groups"])
         per = per_day // len(gs)
         pick = {g: [i for r in rs for i in pool["life"][g][r]][:per] for g in gs}
-        return [i for g in gs for i in pick[g]], [], {g: len(v) for g, v in pick.items()}
+        return [i for g in gs for i in pick[g]], [], {g: len(v) for g, v in pick.items()}, [], {}
     day = days[rnd - 1]
     slice_ = lambda g: pool["life"][g][rnd]  # noqa: E731
     if not ch["rehearsal"]:
-        own = slice_(day)[:per_day]
-        return own, [], {day: len(own)}
-    earlier = [g for g in days[:rnd - 1]] + [g for g in pool["groups"] if g not in days]
-    own = slice_(day)[:per_day // 2]
+        avail = slice_(day)
+        h_take = min(hold_n, max(0, len(avail) - per_day))
+        own = avail[:min(per_day, len(avail) - h_take)]
+        hold = avail[len(avail) - h_take:] if h_take > 0 else []
+        return own, [], {day: len(own)}, hold, ({day: list(range(len(hold)))} if hold else {})
+    always = ch.get("always") or (["C"] if ("C" in pool["groups"] and "C" not in days) else
+                                  [g for g in pool["groups"] if g not in days])
+    earlier = [g for g in days[:rnd - 1]] + [g for g in always if g not in days[:rnd - 1] and g != day]
+    # Reserve disjoint tail of each group's slice for verify_holdout (never seen by the night!)
+    hold, h_groups = [], {}
+    h_per = max(0, hold_n // max(1, 1 + len(earlier))) if hold_n > 0 else 0
+    reserved_tail = {}
+    for g in [day] + earlier:
+        av = slice_(g)
+        ht = min(h_per, max(0, len(av) // 4))
+        if "archivedp4" in pool["groups"][g]:
+            ht -= ht % 4
+        reserved_tail[g] = ht
+        if ht > 0:
+            i0 = len(hold)
+            hold.extend(av[-ht:])
+            h_groups[g] = list(range(i0, len(hold)))
+    avail_day = slice_(day)[:len(slice_(day)) - reserved_tail[day]]
+    own = avail_day[:per_day // 2]
     rest, counts = [], {day: len(own)}
     share = per_day - len(own)
-    for k, g in enumerate(earlier):
-        n = share // len(earlier) + (1 if k < share % len(earlier) else 0)
+    min_c = int(ch.get("min_c", 0))
+    # Allocate quotas: guarantee min_c to C (which spans 5 families) before splitting the remainder
+    quotas = {}
+    rem_groups = list(earlier)
+    if min_c > 0 and "C" in rem_groups:
+        av_c = len(slice_("C")) - reserved_tail["C"]
+        quotas["C"] = min(min_c, av_c, share)
+        rem_groups.remove("C")
+        rem_share = max(0, share - quotas["C"])
+    else:
+        rem_share = share
+    for k, g in enumerate(rem_groups):
+        n = rem_share // len(rem_groups) + (1 if k < rem_share % len(rem_groups) else 0)
+        av_g = len(slice_(g)) - reserved_tail[g]
+        quotas[g] = min(n, av_g)
+    for g in earlier:
+        n = quotas[g]
         if "archivedp4" in pool["groups"][g]:
             n -= n % 4  # whole paired scenes, both table sizes
-        rest += slice_(g)[:n]
+        av = slice_(g)[:len(slice_(g)) - reserved_tail[g]]
+        rest += av[:n]
         counts[g] = n
-    return own, rest, counts
+    return own, rest, counts, hold, h_groups
 
 
 @torch.no_grad()
@@ -555,15 +597,15 @@ def cmd_day(a):
     log = logger(rd / "day.txt")
     t0 = time.time()
     pool = torch.load(Path(root) / ch["pool"], weights_only=False)
-    own, rest, counts = round_questions(pool, ch, a.round, a.per_day)
+    own, rest, counts, holdout, holdout_groups = round_questions(pool, ch, a.round, a.per_day)
     lived = own + rest
     tasks = [pool["tasks"][i] for i in lived]
     hs = load_host(tasks + [pool["tasks"][i] for g in pool["reserved"] for i in pool["reserved"][g]], pool_layers(pool))
     dev, L, H, W, f = hs["dev"], hs["L"], hs["H"], ch["worlds"], ch["f"]
     stack = Stack(ch, L, H, hs["lo"], dev)
     scales = [m["scale"] for m in ch["stack"]]
-    log(f"day {a.round}: {len(lived)} new questions {counts}; {W} worlds, stack of {len(ch['stack'])}; "
-        f"{time.time() - t0:.0f}s")
+    log(f"day {a.round}: {len(lived)} new questions {counts}, verify holdout {len(holdout)}; {W} worlds, "
+        f"stack of {len(ch['stack'])}; {time.time() - t0:.0f}s")
     G = pool["G"][lived].float().to(dev).view(len(lived), -1)
     ok = pool["valid"][lived].to(dev)
     mq = pool["m"][lived].float().to(dev)
@@ -596,14 +638,23 @@ def cmd_day(a):
             i = lived[q]
             D = torch.cat([torch.zeros(1, L, H, device=dev), Dc[:, j]])
             F = torch.cat([torch.zeros(1, device=dev), torch.full((W,), f, device=dev)])
-            r_, m_ = generate_rows(hs, pool["tasks"][i], D, F, pool["start"][i], pool["ctx"][i],
-                                   int(pool["a_tok"][i]), int(pool["b_tok"][i]))
-            qwen_right[q], qwen_m[q] = r_[0], m_[0]
-            right[:, q], m_real[:, q] = r_[1:], m_[1:]
-            if seq is not None:
+            if a.fast_day and seq is not None and G_real is None:
+                # 1-pass exact forced_steps: greedy right <=> min_k m_k > 0 (SPEC-NOCHES-SUCESIVAS §14, ~5x faster)
                 mk = forced_steps(hs, pool["tasks"][i], D, F, pool["start"][i])  # (1 + W, K)
                 cols = seq["idx"][q][seq["idx"][q] >= 0]
                 seq["m"][:, cols] = mk[1:]
+                r_ = mk.min(1).values > 0
+                qwen_right[q], right[:, q] = r_[0], r_[1:]
+                qwen_m[q], m_real[:, q] = mk[0].min(), mk[1:].min(1).values
+            else:
+                r_, m_ = generate_rows(hs, pool["tasks"][i], D, F, pool["start"][i], pool["ctx"][i],
+                                       int(pool["a_tok"][i]), int(pool["b_tok"][i]))
+                qwen_right[q], qwen_m[q] = r_[0], m_[0]
+                right[:, q], m_real[:, q] = r_[1:], m_[1:]
+                if seq is not None:
+                    mk = forced_steps(hs, pool["tasks"][i], D, F, pool["start"][i])  # (1 + W, K)
+                    cols = seq["idx"][q][seq["idx"][q] >= 0]
+                    seq["m"][:, cols] = mk[1:]
             if G_real is not None:  # relinearize: each world's margin and G at its real host, Qwen's critical context
                 ms = []
                 for w0 in range(0, W, a.grad_batch):  # the full logits of a backward: a few rows at a time
@@ -633,10 +684,15 @@ def cmd_day(a):
                 mp = seq["m_qwen"][cols].to(dev)[None] + f * Dc[:, j] @ Gs[cols].float().T  # (W, K)
                 pred_seq[:, q] = (mp.min(1).values > 0).cpu()
         del Gs
-    # the night's margins: the day's real margin, its sign held to the day's verdict; unreadable at Qwen: inert
+    # the night's margins: valid only where Qwen's critical pair still agrees with the stack's real verdict.
+    # Where right != (m_real > 0) (3rd-token or later-step failure), mark life_valid=False so the 1-token surrogate
+    # cannot create a hair-trigger -1e-4 phantom rescue target on the wrong token pair!
     okc = ok.cpu()
-    m_n = torch.where(right, m_real.clamp_min(1e-4), m_real.clamp_max(-1e-4))
-    m_n = torch.where(okc[None], m_n, (right.float() * 2 - 1) * 1e-4)
+    life_valid = okc[None] & ((m_real > 0) == right)
+    m_n = torch.where(life_valid, m_real, (right.float() * 2 - 1) * 1e-4)
+    n_disagree = int((okc[None] & ~life_valid).sum())
+    if n_disagree:
+        log(f"  1-token sign mismatch masked inert: {n_disagree}/{W * len(lived)} world-questions")
     # the gap between surrogate and reality, by group: the verdict change against Qwen, predicted and real
     grp = {}
     for g in pool["groups"]:
@@ -706,7 +762,10 @@ def cmd_day(a):
         log("  relinearized: cosine of each world's G with Qwen's, by group: " + ", ".join(
             f"{g} {summary['groups'][g]['cos_G_real_qwen']:.2f}" for g in summary["groups"]))
     life_seq = None if seq is None else dict(idx=seq["idx"], G=seq["G"], m=seq["m"])
-    torch.save(dict(lo=pool["lo"], L=pool["L"], data=data, life_m=m_n, life_G=G_real, life_seq=life_seq, reserved_m=rp, Xl=Xl.half().cpu(), Xr=Xr.half().cpu(), lived=lived,
+    Xh = normalized(pool, holdout, dev).half().cpu() if holdout else None
+    torch.save(dict(lo=pool["lo"], L=pool["L"], data=data, life_m=m_n, life_valid=life_valid, life_G=G_real,
+                    life_seq=life_seq, reserved_m=rp, Xl=Xl.half().cpu(), Xr=Xr.half().cpu(), lived=lived,
+                    holdout=holdout, holdout_groups=holdout_groups, Xh=Xh,
                     right=right, m_real=m_real, m_pred=m_pred, qwen_right=qwen_right, summary=summary,
                     worlds=W), rd / "night.pt")
     ch["log"].append(dict(step="day", **summary))
@@ -730,48 +789,76 @@ def cmd_consolidate(a):
                             world_of=list(range(W)), scale=[1.] * W, round=a.round,
                             layers=list(pool_layers(pool))))
     entry = dict(step="consolidate", round=a.round)
-    if ch.get("verify"):  # the night proposes a direction, the world picks the step: exact, on the day's questions
-        lived = night["lived"]
-        tasks = [pool["tasks"][i] for i in lived]
+    def _layer_norm_factor(stack_obj, X_eval, scales_eval):
+        """Homeostasis factor c_w = 1 / max(1, max_layer_norm_w): uses max across layers (not mean over occupied
+        layers) so mixed 0:11 + 0:24 stacks never silently disable homeostasis on layers 0..10."""
+        nl = torch.stack([stack_D(stack_obj, W, X_eval[c0:c0 + a.chunk],
+                                  list(range(len(X_eval[c0:c0 + a.chunk]))), scales_eval)
+                          .norm(dim=3).sum(dim=1).cpu()
+                          for c0 in range(0, len(X_eval), a.chunk)]).sum(0) / len(X_eval)  # (W, L)
+        max_n = nl.max(1).values  # (W,)
+        return max_n, 1.0 / max_n.clamp_min(1.0)
+
+    if ch.get("verify"):  # verify on disjoint holdout (if present) POST-homeostasis with balanced group weighting
+        use_hold = bool(night.get("holdout"))
+        v_idx = night["holdout"] if use_hold else night["lived"]
+        v_groups = night.get("holdout_groups") if use_hold else None
+        tasks = [pool["tasks"][i] for i in v_idx]
         hs = load_host(tasks, pool_layers(pool))
         dev, L, H = hs["dev"], hs["L"], hs["H"]
         stack = Stack(ch, L, H, hs["lo"], dev)
         K = len(stack.members) - 1  # the new member
         S = [float(x) for x in ch["verify"].split(",")]
-        X = night["Xl"].float().to(dev)
+        Xv = (night["Xh"] if use_hold else night["Xl"]).float().to(dev)
+        Xl_h = night["Xl"].float().to(dev)
         scales = [m["scale"] for m in ch["stack"]]
-        right = torch.zeros(W, len(S), len(lived))
-        for c0 in range(0, len(lived), a.chunk):
-            cq = list(range(c0, min(c0 + a.chunk, len(lived))))
-            Dold = stack_D(stack, W, X[cq], cq, scales, skip=K)
-            Bn = torch.stack([stack.writes(K, w, X[cq]) for w in range(W)])  # (W, Qc, L, H)
+        # Precompute post-homeostasis scale factor c(s) for each candidate s so verify evaluates the ACTUAL deployed stack
+        c_by_s = {}
+        for si, s_ in enumerate(S):
+            if ch["homeostasis"]:
+                sc_try = [list(sc) for sc in scales]
+                sc_try[K] = [s_] * W
+                _, c_s = _layer_norm_factor(stack, Xl_h, sc_try)
+                c_by_s[si] = c_s.to(dev)
+            else:
+                c_by_s[si] = torch.ones(W, device=dev)
+        right = torch.zeros(W, len(S), len(v_idx))
+        for c0 in range(0, len(v_idx), a.chunk):
+            cq = list(range(c0, min(c0 + a.chunk, len(v_idx))))
+            Dold = stack_D(stack, W, Xv[cq], cq, scales, skip=K)
+            Bn = torch.stack([stack.writes(K, w, Xv[cq]) for w in range(W)])  # (W, Qc, L, H)
             for j, q in enumerate(cq):
-                D = torch.cat([Dold[:, j] + s_ * Bn[:, j] for s_ in S])  # rows: scale-major
+                D = torch.cat([c_by_s[si][:, None, None] * (Dold[:, j] + s_ * Bn[:, j]) for si, s_ in enumerate(S)])
                 F = torch.full((len(D),), ch["f"], device=dev)
-                r_ = generate_rows(hs, tasks[q], D, F, pool["start"][lived[q]])[0]
+                if a.fast_day:
+                    r_ = forced_steps(hs, tasks[q], D, F, pool["start"][v_idx[q]]).min(1).values > 0
+                else:
+                    r_ = generate_rows(hs, tasks[q], D, F, pool["start"][v_idx[q]])[0]
                 right[:, :, q] = r_.view(len(S), W).T.float()
+        # Balanced group score (each group contributes its accuracy, preventing 100 own questions from drowning C)
+        if v_groups:
+            score = sum(right[:, :, ix].mean(2) for ix in v_groups.values()) / len(v_groups)
+        else:
+            score = right.mean(2)
         tot = right.sum(2)  # (W, len(S))
-        best = torch.tensor([max(range(len(S)), key=lambda k: (float(tot[w, k]), S[k])) for w in range(W)])
+        best = torch.tensor([max(range(len(S)), key=lambda k: (float(score[w, k]), S[k])) for w in range(W)])
         chosen = [S[int(b)] for b in best]
         ch["stack"][-1]["scale"] = chosen
-        entry.update(verify_scales=S, right=tot.tolist(), chosen=chosen)
-        log(f"round {a.round}: verified on the {len(lived)} questions of the day; right by scale {S}: "
-            f"{[round(float(x), 1) for x in tot.mean(0)]} (mean over worlds); chosen {chosen}")
+        entry.update(verify_scales=S, verify_on=("holdout" if use_hold else "lived"),
+                     right=tot.tolist(), score=score.tolist(), chosen=chosen)
+        log(f"round {a.round}: verified on {len(v_idx)} {'holdout' if use_hold else 'day'} questions (post-H1); "
+            f"right by scale {S}: {[round(float(x), 1) for x in tot.mean(0)]}; chosen {chosen}")
     if ch["homeostasis"]:
         dev = torch.device("cuda")
         stack = Stack(ch, pool["L"], pool["H"], pool["lo"], dev)
         X = night["Xl"].float().to(dev)
         scales = [m["scale"] for m in ch["stack"]]
-        nl = torch.stack([stack_D(stack, W, X[c0:c0 + a.chunk], list(range(len(X[c0:c0 + a.chunk]))), scales)
-                          .norm(dim=3).sum(dim=1).cpu() for c0 in range(0, len(X), a.chunk)]).sum(0) / len(X)  # (W, L)
-        occ = (nl > 1e-6).sum(1).clamp_min(1)  # §16: the layers the stack writes in (11 when every member is in 0-10)
-        norm = nl.sum(1) / occ  # (W,) the mean per-layer norm over the day's questions, over the occupied layers
-        c = 1 / norm.clamp_min(1)
+        norm, c = _layer_norm_factor(stack, X, scales)
         for m in ch["stack"]:
             m["scale"] = [s * float(c[w]) for w, s in enumerate(m["scale"])]
         entry.update(norm_before=norm.tolist(), factor=c.tolist())
-        log(f"round {a.round}: stack norm before {float(norm.mean()):.2f} (max {float(norm.max()):.2f}); factor "
-            f"{float(c.mean()):.2f}")
+        log(f"round {a.round}: stack max-layer norm before {float(norm.mean()):.2f} (max {float(norm.max()):.2f}); "
+            f"factor {float(c.mean()):.2f}")
     ch["log"].append(entry)
     save_chain(chd, ch)
     log(f"stack: {[(m['run'], m['arm']) for m in ch['stack']]}")
@@ -808,7 +895,10 @@ def cmd_judge(a):
             D = torch.cat([torch.zeros(1, L, H, device=dev)] + [d[:, j] for d in Ds])
             F = torch.cat([torch.zeros(1, device=dev), torch.full((R - 1,), f, device=dev)])
             i = res_idx[q]
-            right[:, q] = generate_rows(hs, pool["tasks"][i], D, F, pool["start"][i])[0]
+            if a.fast_day:
+                right[:, q] = forced_steps(hs, pool["tasks"][i], D, F, pool["start"][i]).min(1).values > 0
+            else:
+                right[:, q] = generate_rows(hs, pool["tasks"][i], D, F, pool["start"][i])[0]
         log(f"  {c0 + len(cq)}/{Q}; {time.time() - t0:.0f}s")
     qr = right[0]
     agree = float((qr == pool["right"][res_idx]).float().mean())
@@ -816,24 +906,32 @@ def cmd_judge(a):
     pred_right = torch.where(ok[None], pred > 0, pool["right"][res_idx][None])
     out = dict(round=a.round, stack=[(m["run"], m["arm"]) for m in ch["stack"]], qwen_agree=agree, groups={})
     log(f"round {a.round}: {Q} reserved questions, {W} worlds, stack of {K}; Qwen against the pool {agree:.3f}")
+    from scipy import stats as _scipy_stats
+    from colony_world.tools.parasite_judge import paired_questions
     a_of = [w % ch["a_worlds"] for w in range(W)] if ch["a_worlds"] else list(range(W))
     for g in pool["groups"]:
         sel = torch.tensor([i in set(pool["reserved"][g]) for i in res_idx])
         net = lambda rows: (rows[:, sel].int() - qr[sel].int()[None]).T  # noqa: E731  (Q_g, W)
-        full = world_stats(net(right[1:1 + W]))
+        net_mat = net(right[1:1 + W])
+        full = world_stats(net_mat)
         byA = torch.tensor(full["per_world"]).float()
         groupsA = torch.stack([byA[[w for w in range(W) if a_of[w] == j]].mean() for j in sorted(set(a_of))])
         se_A = float(groupsA.std() / math.sqrt(len(groupsA))) if len(groupsA) > 1 else float("nan")
+        p_A = (float(_scipy_stats.ttest_1samp(groupsA.numpy(), 0.).pvalue)
+               if len(groupsA) > 1 and float(groupsA.std()) > 0 else float("nan"))
+        pq = paired_questions(net_mat, torch.zeros_like(net_mat))
         p_net = (pred_right[:, sel].int() - qr[sel].int()[None]).sum(1).float()
         e = dict(n=int(sel.sum()), qwen_right=int(qr[sel].sum()), net=full["mean"], se_worlds=full["se"],
-                 se_over_A=se_A, positive=full["positive"], negative=full["negative"], p_t=full["p_t"],
+                 se_over_A=se_A, p_over_A=p_A, p_questions=pq["p"], q_better=pq["better"], q_worse=pq["worse"],
+                 positive=full["positive"], negative=full["negative"], p_t=full["p_t"],
                  per_world=full["per_world"], predicted=float(p_net.mean()))
         for kk, k in enumerate(abl):
             rows = right[1 + W * (1 + kk):1 + W * (2 + kk)]
             e[f"without {k}"] = world_stats(net(rows))["mean"]
         out["groups"][g] = e
-        log(f"  {g}: Qwen {e['qwen_right']}/{e['n']}; stack {e['net']:+.1f} ± {e['se_worlds']:.1f} (± {se_A:.1f} over "
-            f"the A's), {e['positive']}+/{e['negative']}-, p {e['p_t']:.3g}; surrogate {e['predicted']:+.1f}"
+        log(f"  {g}: Qwen {e['qwen_right']}/{e['n']}; stack {e['net']:+.1f} ± {se_A:.1f} over A "
+            f"(± {e['se_worlds']:.1f} worlds), {e['positive']}+/{e['negative']}-, p_A {p_A:.3g}, "
+            f"p_q {pq['p']:.3g} ({pq['better']}+/{pq['worse']}-); surrogate {e['predicted']:+.1f}"
             + "".join(f"; without {k}: {e[f'without {k}']:+.1f}" for k in abl))
     tot = sum(out["groups"][g]["net"] for g in out["groups"])
     log(f"  total {tot:+.1f}; {time.time() - t0:.0f}s")
@@ -882,8 +980,13 @@ def main():
     p.add_argument("--no-rehearsal", action="store_true")
     p.add_argument("--homeostasis", action="store_true")
     p.add_argument("--relinearize", action="store_true", help="the day also gives each world's G at its real host")
-    p.add_argument("--verify", default="", help="scales of the new member tried in exact on the day's questions, "
+    p.add_argument("--verify", default="", help="scales of the new member tried in exact on the day's holdout, "
                                                  "e.g. 0,0.25,0.5,1: each world keeps its best")
+    p.add_argument("--seq", action="store_true", help="use whole-answer multi-step surrogate (pool_seq.pt)")
+    p.add_argument("--always", default="", help="comma-separated always-rehearsed groups (default: C if present)")
+    p.add_argument("--verify-holdout", type=int, default=48,
+                   help="disjoint day questions reserved for --verify (never seen during the night)")
+    p.add_argument("--min-c", type=int, default=50, help="minimum quota of C questions in rehearsal days")
     p.add_argument("--a-run", default="")
     p.add_argument("--a-arm", default="lamarck, tables, perceives")
     p.add_argument("--a-worlds", type=int, default=8)
@@ -895,6 +998,8 @@ def main():
         p.add_argument("--per-day", type=int, default=200)
         p.add_argument("--chunk", type=int, default=25)
         p.add_argument("--ablate", action="store_true")
+        p.add_argument("--fast-day", action="store_true",
+                       help="use 1-pass exact forced_steps (min_k m_k > 0) instead of autoregressive generation (~5x faster)")
         p.add_argument("--grad-batch", type=int, default=4, help="rows per backward when relinearizing")
     a = ap.parse_args()
     {"n0": cmd_n0, "pool": cmd_pool, "extend": cmd_extend, "seq": cmd_seq, "relayer": cmd_relayer, "init": cmd_init, "day": cmd_day, "consolidate": cmd_consolidate,

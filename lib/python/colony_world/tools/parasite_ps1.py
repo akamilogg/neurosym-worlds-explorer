@@ -835,8 +835,10 @@ def main():
         assert seq_n["m"].shape[0] == Wn and seq_n["idx"].shape[0] == len(Lm0)
         log(f"  the whole answer: {seq_n['G'].shape[0]} forced steps on {len(Lm0)} questions (up to "
             f"{seq_n['idx'].shape[1]} each); verdict = every step wins")
+    if night is not None:
         log(f"  the night {a.night}: {len(Lm0)} questions lived ({n_tab} of the day's group), {len(Rm0)} reserved; "
             f"right on the day {float((Lm0h > 0).float().sum(1).mean()):.1f} per world, Qwen {int((Lm0 > 0).sum())}")
+    life_valid_w = night["life_valid"].to(dev) if (night is not None and "life_valid" in night) else None
     del LG, RG
     # a shuffled world pays its paired world's vector: the arm fully paid with the same credit and tau
     sh = next((x for x in arms if x[3] == "shuffled"), None)
@@ -1071,7 +1073,9 @@ def main():
             ag["rho_density_pay"] = spearman(dens[sub].tolist(), rate[sub].tolist())
             # §15.5: to whom the exchange goes, what went back, its concentration, the meritless near contributors
             iw = idx[m_]
-            ga, mw = got_acc[iw], merit[iw]
+            ga = got_acc[iw]
+            use_net_m = int(xch_w[w]) in (4, 5)
+            mw = merit_net[iw].clamp_min(0) if use_net_m else merit[iw]
             ag["to_above_median"] = float(ga[mw > mw.median()].sum() / ga.sum().clamp_min(1e-12))
             ag["returned_share"] = float(given[w, 1] / given[w, 0].clamp_min(1e-12))
             ag["gini_got"] = gini(ga)
@@ -1263,7 +1267,7 @@ def main():
             assert torch.allclose(shift, shift_d, rtol=1e-3, atol=1e-4), float((shift - shift_d).abs().max())
             del wvq_
         m0w = Lm0h[mcomb_w[:, None], qw]  # (Wn, Q)
-        if seq_n is not None:  # NOCHES §14: right iff min_k (m_k + shift_k) > 0; credit by the deciding step
+        if seq_n is not None:  # NOCHES §14 (fixed): right iff min_k (m_k + shift_k) > 0; credit by rescued/broken steps
             S_ = seq_n["idx"][qw]  # (Wn, Q, K)
             ok_ = S_ >= 0
             Sc_ = S_.clamp_min(0)
@@ -1272,11 +1276,23 @@ def main():
                 0, wi, (f_w[wi][:, None] * aq * scq)[:, :, None] * Gk)
             mk = seq_n["m"][torch.arange(Wn, device=dev)[:, None, None], Sc_]
             mk = torch.where(ok_, mk, torch.full_like(mk, 1e9))
-            M_new, kst = torch.where(ok_, mk + shk, torch.full_like(mk, 1e9)).min(2)
+            M_new, k_dam = torch.where(ok_, mk + shk, torch.full_like(mk, 1e9)).min(2)
             M_old = mk.min(2).values
             m0w, shift = M_old, M_new - M_old
-            Gi = Gk.gather(2, kst[wi][:, :, None]).squeeze(2)
-            del Gk, shk, mk
+            # Damage (M_old > 0 -> M_new <= 0): k_dam is the step that broke.
+            # Rescue (M_old <= 0 -> M_new > 0): credit ALL steps that were failing (m_k <= 0) and crossed 0,
+            # NOT k_dam (which could be an unrelated step that was already positive!).
+            fail_m = (ok_ & (mk <= 0)).float()  # (Wn, Q, K)
+            fail_w = fail_m / fail_m.sum(2, keepdim=True).clamp_min(1.0)
+            Gi_dam = Gk.gather(2, k_dam[wi][:, :, None]).squeeze(2)
+            Gi_res = (Gk * fail_w[wi]).sum(2)
+            is_res_q = (M_old <= 0) & (M_new > 0)
+            Gi = torch.where(is_res_q[wi], Gi_res, Gi_dam)
+            del Gk, shk, mk, fail_m, fail_w, Gi_dam, Gi_res
+        elif life_valid_w is not None:  # mask world-questions where 1-token m_real disagreed with exact verdict
+            lv_ = life_valid_w[torch.arange(Wn, device=dev)[:, None], qw]
+            shift = torch.where(lv_, shift, torch.zeros_like(shift))
+            Gi = torch.where(lv_[wi], Gi, torch.zeros_like(Gi))
         if a.verdict == "exact":
             # R2: only the worlds paid by their own verdict are served; the host alone once per question
             served = [w for w in range(Wn) if arms[int(arm_of[w])][3] in ("full", "niche", "outside")]
@@ -1700,7 +1716,7 @@ def main():
         _, wv, _, _, _, _, A = reserved_writes(idx, keep=any(sees))
         extra = dict(qwrites=dict(node=node[idx].cpu(), wid=wid[idx].cpu(), A=A.cpu())) if any(sees) else {}
         torch.save(dict(writes=wv.view(Wn, L, H).half().cpu(), arms=[x[0] for x in arms],
-                        arm_of=arm_of.cpu(), f=a.f, f_of=f_w.cpu(), layers=b1["layers"],
+                        arm_of=arm_of.cpu(), f=a.f, f_of=f_w.cpu(), layers=f"{lo}:{hi}",
                         host_of=host_j_of, host_meta=host_meta, **extra), out / "writes.pt")
     save_state(a.ticks)
     if need_exact:

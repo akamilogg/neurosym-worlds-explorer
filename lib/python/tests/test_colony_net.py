@@ -1,0 +1,426 @@
+"""Unit tests for the V2 full-host connected parasite architecture, DualSurrogate, SinglePassColonyHook,
+mem1 symmetric memory benchmark, and Step-1 audited bug fixes."""
+import unittest
+import torch
+
+from colony_world.colony_net import (
+    ColonyConfig,
+    ColonyNet,
+    causal_bus_backward_credit,
+    causal_bus_forward,
+    compute_seq_verdict_and_credit_weights,
+    density_preserving_scales,
+)
+from colony_world.dual_surrogate import (
+    DualSurrogate,
+    SinglePassColonyHook,
+    fast_seq_trace,
+    forced_steps_exact,
+    prioritized_question_probs,
+)
+from colony_world.tools.host_b1 import Writer
+from colony_world.tools.parasite_nights import round_questions
+from parasite_world.tasks import stream
+
+
+def _make_tiny_model_and_tok():
+    """Use the real tiny Qwen2ForCausalLM when transformers supports Qwen2; otherwise a pure-PyTorch
+    Qwen2-compatible causal LM with identical .model.layers[l].mlp.down_proj and .lm_head interface."""
+    try:
+        from tests.test_parasite_world import Tok, tiny
+        return tiny(), Tok()
+    except ImportError:
+        class _MLP(torch.nn.Module):
+            def __init__(self, d, h):
+                super().__init__()
+                self.up = torch.nn.Linear(d, h, bias=False)
+                self.down_proj = torch.nn.Linear(h, d, bias=False)
+            def forward(self, x):
+                return self.down_proj(torch.nn.functional.silu(self.up(x)))
+
+        class _Layer(torch.nn.Module):
+            def __init__(self, d, h):
+                super().__init__()
+                self.mlp = _MLP(d, h)
+                self.ln = torch.nn.LayerNorm(d)
+            def forward(self, x):
+                return x + self.mlp(self.ln(x))
+
+        class _Inner(torch.nn.Module):
+            def __init__(self, vocab, d, h, n_layers):
+                super().__init__()
+                self.embed = torch.nn.Embedding(vocab, d)
+                self.layers = torch.nn.ModuleList([_Layer(d, h) for _ in range(n_layers)])
+            def forward(self, input_ids, output_hidden_states=False, **kwargs):
+                x = self.embed(input_ids)
+                hs = [x]
+                for ly in self.layers:
+                    x = ly(x)
+                    hs.append(x)
+                class _Out:
+                    pass
+                o = _Out()
+                o.last_hidden_state = x
+                o.hidden_states = tuple(hs) if output_hidden_states else None
+                return o
+
+        class _MockQwen(torch.nn.Module):
+            def __init__(self, vocab=32, d=16, h=24, n_layers=2):
+                super().__init__()
+                torch.manual_seed(0)
+                self.config = type("Cfg", (), dict(intermediate_size=h, num_hidden_layers=n_layers, hidden_size=d))()
+                self.model = _Inner(vocab, d, h, n_layers)
+                self.lm_head = torch.nn.Linear(d, vocab, bias=False)
+            def forward(self, input_ids, output_hidden_states=False, **kwargs):
+                o = self.model(input_ids=input_ids, output_hidden_states=output_hidden_states)
+                o.logits = self.lm_head(o.last_hidden_state)
+                return o
+
+        class _MockTok:
+            eos_token_id = 1
+            pad_token_id = 0
+            def encode(self, s, add_special_tokens=False):
+                return [4 + (ord(c) % 24) for c in s] or [4]
+            def apply_chat_template(self, msgs, tokenize=True, add_generation_prompt=True):
+                return self.encode(msgs[0]["content"])
+
+        return _MockQwen(), _MockTok()
+
+
+class SeqCreditFix(unittest.TestCase):
+    """Verify the fixed whole-answer multi-step credit attribution (fixes NOCHES §14 rescue-credit bug)."""
+
+    def test_rescue_credits_failing_step_not_smallest_positive_step(self):
+        # Question with 3 steps:
+        #   step 0: m=-0.3, shift=+1.5 -> +1.2 (THIS step was failing and got rescued!)
+        #   step 1: m=+4.0, shift=-0.2 -> +3.8 (always winning)
+        #   step 2: m=+0.5, shift=-0.1 -> +0.4 (always winning, SMALLEST positive after write!)
+        mk = torch.tensor([[[-0.3, 4.0, 0.5]]])
+        shk = torch.tensor([[[1.5, -0.2, -0.1]]])
+        ok = torch.tensor([[[True, True, True]]])
+        v, step_w, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, ok)
+        self.assertEqual(float(v[0, 0]), 1.0)
+        # 100% of rescue credit MUST go to step 0 (NOT step 2, which had the smallest post-write margin +0.4!)
+        self.assertAlmostEqual(float(step_w[0, 0, 0]), 1.0, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 1]), 0.0, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 2]), 0.0, places=6)
+
+    def test_multi_step_rescue_splits_credit_across_all_failing_steps(self):
+        mk = torch.tensor([[[-0.5, -0.2, 2.0]]])
+        shk = torch.tensor([[[1.0, 0.8, 0.0]]])
+        ok = torch.tensor([[[True, True, True]]])
+        v, step_w, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, ok)
+        self.assertEqual(float(v[0, 0]), 1.0)
+        self.assertAlmostEqual(float(step_w[0, 0, 0]), 0.5, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 1]), 0.5, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 2]), 0.0, places=6)
+
+    def test_damage_credits_broken_step(self):
+        mk = torch.tensor([[[1.5, 0.8, 2.0]]])
+        shk = torch.tensor([[[-0.1, -1.2, -0.3]]])
+        ok = torch.tensor([[[True, True, True]]])
+        v, step_w, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, ok)
+        self.assertEqual(float(v[0, 0]), -1.0)
+        self.assertAlmostEqual(float(step_w[0, 0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 1]), 1.0, places=6)
+        self.assertAlmostEqual(float(step_w[0, 0, 2]), 0.0, places=6)
+
+
+class CausalBusAndCredit(unittest.TestCase):
+    """Verify strict causality, 1-hop arbitrary layer skips, and exact finite-difference backward bus credit."""
+
+    def test_causal_bus_strictly_causal_and_skips_layers(self):
+        W, B_s, L, C = 1, 2, 6, 4
+        # 2 parasites: parasite 0 at layer 0 emits e0; parasite 1 at layer 5 emits e1
+        wi = torch.tensor([0, 0])
+        lay = torch.tensor([0, 5])
+        emit = torch.tensor([[[1.0, -0.5, 0.25, 0.0], [0.0, 1.0, 0.0, -1.0]],
+                             [[-1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]])
+        gate = torch.tensor([1.0, 1.0])
+        S_in, denom = causal_bus_forward(emit, gate, wi, lay, W, B_s, L, mode="live")
+        # Layer 0 sees strictly 0 (cannot see itself or layer 5!)
+        self.assertTrue(torch.allclose(S_in[0, :, 0, :], torch.zeros(B_s, C)))
+        # Layer 5 sees layer 0's emission directly in 1 hop (divided by sqrt(1 + 1))!
+        expected = emit[0] / (2.0 ** 0.5)
+        self.assertTrue(torch.allclose(S_in[0, :, 5, :], expected, atol=1e-6))
+        # Cut mode zeros bus completely
+        S_cut, _ = causal_bus_forward(emit, gate, wi, lay, W, B_s, L, mode="cut")
+        self.assertTrue(torch.equal(S_cut, torch.zeros_like(S_cut)))
+
+    def test_backward_credit_matches_autograd_exact(self):
+        torch.manual_seed(42)
+        W, B_s, L, C, n = 2, 3, 5, 4, 12
+        wi = torch.randint(0, W, (n,))
+        lay = torch.randint(0, L, (n,))
+        emit = torch.randn(n, B_s, C, requires_grad=True)
+        gate = torch.rand(n)
+        S_in, denom = causal_bus_forward(emit, gate, wi, lay, W, B_s, L, mode="live")
+        # Arbitrary linear objective over S_in
+        weights = torch.randn_like(S_in)
+        obj = (S_in * weights).sum()
+        (grad_auto,) = torch.autograd.grad(obj, emit)
+        # Analytic reverse cumsum
+        delta_emit = causal_bus_backward_credit(weights, denom)
+        grad_ana = delta_emit[wi, :, lay, :] * gate[:, None, None]
+        self.assertTrue(torch.allclose(grad_auto, grad_ana, atol=1e-5))
+
+
+class DensityPreservingBudget(unittest.TestCase):
+    """Verify global budget mode allows emergent layer silencing while preventing 24L over-perturbation."""
+
+    def test_global_budget_allows_silencing_layers_unlike_per_layer(self):
+        W, L, H, node_cap = 1, 4, 8, 4
+        # 20 parasites in layer 0, 1 parasite in layer 1, 0 in layers 2-3
+        nd = torch.cat([torch.arange(20) % H, torch.tensor([H])])
+        wi = torch.zeros(len(nd), dtype=torch.long)
+        aq = torch.ones(len(nd), 2)
+        _, nrm_glob, _ = density_preserving_scales(aq, nd, wi, W, L, H, node_cap, budget_mode="global",
+                                                   layer_cap=1.0, global_cap=1.0)
+        _, nrm_legacy, _ = density_preserving_scales(aq, nd, wi, W, L, H, node_cap, budget_mode="per_layer",
+                                                     layer_cap=1.0, global_cap=1.0)
+        # Global mode: heavily populated layer 0 writes MUCH stronger than sparse layer 1!
+        self.assertGreater(float(nrm_glob[0, 0, 0]), 2.0 * float(nrm_glob[0, 1, 0]))
+        # RMS across all layers never exceeds global_cap
+        rms = float(nrm_glob[0, :, 0].pow(2).mean().sqrt())
+        self.assertLessEqual(rms, 1.0 + 1e-5)
+        # Legacy per-layer mode gave sparse layer 1 norm=0.5 (same order as dense layer 0)
+        self.assertGreater(float(nrm_legacy[0, 1, 0]), float(nrm_glob[0, 1, 0]))
+
+
+class ColonyNetEndToEnd(unittest.TestCase):
+    """Test full-host ColonyNet sleep ticks (Darwin & Lamarck, live/cut/shuffle/no_credit) and state save/load."""
+
+    def test_sleep_ticks_and_controls_run_cleanly(self):
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        L, H, W, Q, Kmax = 6, 16, 4, 10, 3
+        N_steps = Q * Kmax
+        seq_idx = torch.arange(N_steps, device=dev).view(Q, Kmax)
+        seq_G = torch.randn(N_steps, L * H, device=dev) * 0.2
+        seq_m = torch.randn(W, N_steps, device=dev) * 0.5
+        X_step = torch.randn(N_steps, L * H, device=dev).clamp(-3, 3)
+        Z_step = torch.randn(N_steps, L, 4, device=dev).clamp(-3, 3)
+
+        for mode in ("live", "cut", "shuffle", "no_credit"):
+            for learn in ("none", "lamarck"):
+                cfg = ColonyConfig(
+                    L=L, H=H, W=W, n_max=64, n0=32, species=4, s_max=64,
+                    bus_dim=4, pca_dim=4, n_hops=2, budget_mode="global",
+                    channel_mode=mode, learn_mode=learn, episode=2, margin_noise=0.05,
+                )
+                net = ColonyNet(cfg, device=dev, seed=7)
+                for _ in range(4):
+                    q_batch = torch.randint(0, Q, (4,), device=dev)
+                    st = net.sleep_tick(q_batch, seq_idx, seq_G, seq_m, X_step, Z_step)
+                    self.assertGreater(st["alive"], 0)
+                if mode == "no_credit":
+                    self.assertEqual(st["bus_credit_abs"], 0.0)
+                # Verify state_dict round-trip
+                net2 = ColonyNet.from_state_dict(net.state_dict(), device=dev)
+                self.assertEqual(net2.tick, net.tick)
+                self.assertTrue(torch.equal(net2.node, net.node))
+
+    def test_pure_emitter_earns_bus_credit_with_zero_qwen_write(self):
+        """A parasite with alpha=0 (writes nothing into Qwen) must earn positive/nonzero bus credit when live."""
+        dev = torch.device("cpu")
+        L, H, W = 4, 8, 1
+        cfg = ColonyConfig(
+            L=L, H=H, W=W, n_max=16, n0=8, species=2, s_max=16,
+            bus_dim=4, pca_dim=0, n_hops=1, diagnostic_split=2,
+            channel_mode="live", channel_credit=0.5, kappa=100.0,
+        )
+        net = ColonyNet(cfg, device=dev, seed=3)
+        # Put 4 emitters in layers 0..1 and 4 actuators in layers 2..3
+        net.node[:4] = torch.tensor([0, 1, H, H + 1])
+        net.node[4:8] = torch.tensor([2 * H, 2 * H + 1, 3 * H, 3 * H + 1])
+        Q, Kmax = 6, 2
+        seq_idx = torch.arange(Q * Kmax).view(Q, Kmax)
+        # Strong G in layers 2..3 so actuators trigger verdict flips
+        seq_G = torch.randn(Q * Kmax, L * H) * 5.0
+        seq_m = torch.full((W, Q * Kmax), -0.05)  # right near 0 so writes flip verdicts!
+        X_step = torch.randn(Q * Kmax, L * H)
+        net.sleep_tick(torch.arange(Q), seq_idx, seq_G, seq_m, X_step)
+        # Pure emitters (indices 0..3) had alpha=0 yet received non-zero bus credit!
+        self.assertGreater(float(net.earned_ch[:4].abs().sum()), 0.0)
+
+
+class DualSurrogateAndSinglePassHook(unittest.TestCase):
+    """Test fast_seq_trace, DualSurrogate quadratic calibration, 1-pass forced_steps, and SinglePassColonyHook."""
+
+    def test_fast_seq_trace_and_single_pass_hook_on_tiny_model(self):
+        model, tok = _make_tiny_model_and_tok()
+        tok.eos_token_id = 1
+        tok.pad_token_id = 0
+        layers, beta = [0, 1], 0.05
+        H = model.config.intermediate_size
+
+        class PlainStub:
+            def prefix(self):
+                return [2, 3]
+            def encode(self, p):
+                return [2, 3] + tok.apply_chat_template([{"content": p}])
+
+        plain = PlainStub()
+        tasks = [
+            dict(id="t0", prompt="one two three", answer="12"),
+            dict(id="t1", prompt="four five six", answer="34"),
+            dict(id="t2", prompt="seven eight", answer="5"),
+        ]
+        tr = fast_seq_trace(model, tok, plain, layers, beta, tasks, im_end=1, margin_cutoff=50.0, pca_k=4)
+        self.assertEqual(tuple(tr["G"].shape[1:]), (2, H))
+        self.assertEqual(tuple(tr["Z"].shape[1:]), (2, 4))
+        self.assertEqual(int(tr["seq_idx"].shape[0]), 3)
+
+        # Verify 1-pass forced_steps_exact matches traced m0 at D=0
+        writer = Writer(model, layers, beta)
+        try:
+            mk = forced_steps_exact(model, tok, plain, writer, tasks[0],
+                                    torch.zeros(1, 2, H), torch.zeros(1), start=2, im_end=1)
+            r0, r1 = int(tr["off"][0]), int(tr["off"][1])
+            self.assertTrue(torch.allclose(mk[0], tr["m0"][r0:r1], atol=1e-4))
+        finally:
+            writer.close()
+
+        # Verify SinglePassColonyHook runs cleanly inside live model forward and modifies logits when armed
+        cfg = ColonyConfig(L=2, H=H, W=1, n_max=16, n0=10, species=2, s_max=16, bus_dim=4, pca_dim=0, n_hops=2)
+        colony = ColonyNet(cfg, device="cpu", seed=1)
+        hook = SinglePassColonyHook(model, colony, world_j=0, mu_x=tr["mu_x"], sd_x=tr["sd_x"],
+                                    beta=beta, layers=layers, f_scale=1.0)
+        ids = torch.tensor([plain.encode(tasks[0]["prompt"])])
+        try:
+            with torch.no_grad():
+                hook.disarm()
+                lg0 = model(input_ids=ids).logits.clone()
+                hook.arm(start=2)
+                lg1 = model(input_ids=ids).logits.clone()
+            self.assertGreater(float((lg1 - lg0).abs().max()), 1e-6)
+        finally:
+            hook.close()
+
+    def test_dual_surrogate_calibration_reduces_quadratic_error(self):
+        Q, Kmax, W = 12, 2, 2
+        N_s = Q * Kmax
+        seq_idx = torch.arange(N_s).view(Q, Kmax)
+        m0 = torch.randn(N_s)
+        G = torch.randn(N_s, 16)
+        ds = DualSurrogate(seq_idx, m0, G, f_scale=1.0, ridge_lam=1e-3)
+        # True margins follow quadratic damping: m_real = m0 + 0.75 * lin - 0.4 * norm2 - 0.1
+        lin = torch.randn(W, N_s) * 2.0
+        norm2 = torch.rand(W, N_s) * 2.5 + 0.5
+        m_real = m0[None] + 0.75 * lin - 0.4 * norm2 - 0.1
+        gate = ds.calibrate_from_anchors(torch.arange(N_s), lin, norm2, m_real)
+        self.assertLess(gate["median_gap_calibrated"], 0.05)
+        self.assertLess(gate["median_gap_calibrated"], 0.2 * gate["median_gap_linear"])
+        self.assertTrue(gate["gate_ok"])
+
+        # Prioritized probs favor near-zero margins
+        probs = prioritized_question_probs(seq_idx, torch.tensor([[0.1, 0.2] + [5.0] * (N_s - 2)] * W), prio_temp=1.0)
+        self.assertGreater(float(probs[0]), 2.0 * float(probs[-1]))
+
+
+class Mem1AndRoundQuestionsFix(unittest.TestCase):
+    """Verify mem1 symmetric pairs and round_questions fixes (no Lin leak, C quota, disjoint holdout)."""
+
+    def test_mem1_symmetric_pairs(self):
+        ts = stream("life", ["mem1"], 10, start=0)
+        self.assertEqual(len(ts), 10)
+        for i in range(0, 10, 2):
+            a, b = ts[i], ts[i + 1]
+            self.assertEqual(a["scene"], b["scene"])
+            # Opposite answers and swapped competitors!
+            self.assertEqual(a["answer"], b["archived"])
+            self.assertEqual(a["archived"], b["answer"])
+            self.assertNotEqual(a["answer"], b["answer"])
+
+    def test_round_questions_no_lin_leak_and_disjoint_holdout(self):
+        # Simulate pool extended with Lin while chain only specifies days=['T', 'L', 'Q']
+        pool = dict(
+            groups={"T": ["archivedp4"], "C": ["add2"], "L": ["mid3"], "Q": ["archivedq8"], "Lin": ["linear"]},
+            rounds=[2, 3, 4],
+            life={g: {r: list(range(k * 1000 + r * 200, k * 1000 + (r + 1) * 200)) for r in (2, 3, 4)}
+                  for k, g in enumerate(("T", "C", "L", "Q", "Lin"))},
+        )
+        ch = dict(days=["T", "L", "Q"], rehearsal=True, stack=[{"round": 1}], verify_holdout=48, min_c=50)
+        own, rest, counts, hold, h_groups = round_questions(pool, ch, rnd=2, per_day=200)
+        # Lin MUST NOT leak into round 2!
+        self.assertNotIn("Lin", counts)
+        self.assertNotIn("Lin", h_groups)
+        # C gets at least min_c=50
+        self.assertGreaterEqual(counts["C"], 50)
+        # Holdout is strictly disjoint from training questions (own + rest)!
+        self.assertEqual(len(set(own + rest) & set(hold)), 0)
+        self.assertGreater(len(hold), 0)
+
+    def test_step_credit_partial_rescue_and_undiluted_damage(self):
+        """Partial-step credit pays for individual flipped tokens on still-failing questions,
+        while NEVER diluting full -1.0 whole-answer damage (protects C against reward hacking)."""
+        L, H, W = 2, 4, 1
+        # Question 0 (3 steps): step 0 fails (-0.1) & will be flipped by G=+5; step 1 stays deeply failing (-10.0); step 2 passes (+2.0)
+        # Question 1 (2 steps): step 0 barely passes (+0.1) & will be broken by G=-5; step 1 passes (+2.0) -> whole-answer damage!
+        seq_idx = torch.tensor([[0, 1, 2], [3, 4, -1]], dtype=torch.long)
+        seq_m = torch.tensor([[-0.1, -10.0, 2.0, 0.1, 2.0]], dtype=torch.float32)
+        seq_G = torch.zeros(5, L * H)
+        seq_G[0, :] = 5.0   # positive shift on Q0 step 0 -> partial flip!
+        seq_G[3, :] = -5.0  # negative shift on Q1 step 0 -> whole-answer damage!
+        X_step = torch.zeros(5, L * H)
+
+        def run_one(step_credit, q_batch):
+            cfg = ColonyConfig(
+                L=L, H=H, W=W, n_max=8, n0=4, species=1, s_max=4, bus_dim=4, pca_dim=0,
+                n_hops=1, channel_credit=0.0, channel_mode="cut", kappa=100.0,
+                step_credit=step_credit, margin_noise=0.0, mortality=0.0, metabolism=0.0, basal=0.0,
+            )
+            col = ColonyNet(cfg, device="cpu", seed=7)
+            idx = col.alive.nonzero().squeeze(1)
+            # Force positive writes alpha > 0, gate ~ 0.8 on all alive parasites
+            col.W0[:, 0] = 2.0
+            col.W0[:, 1] = 2.0
+            col.U.zero_()
+            col.E[idx] = 100.0
+            col.sleep_tick(q_batch, seq_idx, seq_G, seq_m, X_step)
+            return float(col.earned[idx].sum())
+
+        # On Q0 (still-failing multi-step with 1/3 step flipped): step_credit=0 pays 0, step_credit=0.3 pays +10.0 (0.3/3 * 100)!
+        pay0_off = run_one(0.0, torch.tensor([0]))
+        pay0_on = run_one(0.3, torch.tensor([0]))
+        self.assertAlmostEqual(pay0_off, 0.0, places=5)
+        self.assertAlmostEqual(pay0_on, 10.0, places=4)
+
+        # On Q1 (whole-answer damage): BOTH step_credit=0 and step_credit=0.3 pay full -100.0 (never diluted!)
+        pay1_off = run_one(0.0, torch.tensor([1]))
+        pay1_on = run_one(0.3, torch.tensor([1]))
+        self.assertAlmostEqual(pay1_off, -100.0, places=4)
+        self.assertAlmostEqual(pay1_on, -100.0, places=4)
+
+    def test_prefix_credit_masks_post_failure_steps(self):
+        """With prefix_credit=True, fixing a LATER failing step (k=2) while an EARLIER step (k=0)
+        still fails pays 0, whereas fixing the FIRST failing step (k=0) pays +step_credit/K * kappa."""
+        L, H, W = 2, 4, 1
+        # 3-step sequence: k=0 fails (-10.0), k=1 passes (+2.0), k=2 fails (-0.1) & flips!
+        seq_idx = torch.tensor([[0, 1, 2]], dtype=torch.long)
+        seq_m = torch.tensor([[-10.0, 2.0, -0.1]], dtype=torch.float32)
+        seq_G = torch.zeros(3, L * H)
+        seq_G[2, :] = 5.0  # flips k=2 only (after earlier unfixed failure k=0!)
+        X_step = torch.zeros(3, L * H)
+
+        def run_case(prefix_credit):
+            cfg = ColonyConfig(
+                L=L, H=H, W=W, n_max=8, n0=4, species=1, s_max=4, bus_dim=4, pca_dim=0,
+                n_hops=1, channel_credit=0.0, channel_mode="cut", kappa=100.0,
+                step_credit=0.3, prefix_credit=prefix_credit, margin_noise=0.0,
+                mortality=0.0, metabolism=0.0, basal=0.0,
+            )
+            col = ColonyNet(cfg, device="cpu", seed=7)
+            idx = col.alive.nonzero().squeeze(1)
+            col.W0[:, 0] = 2.0
+            col.W0[:, 1] = 2.0
+            col.U.zero_()
+            col.E[idx] = 100.0
+            col.sleep_tick(torch.tensor([0]), seq_idx, seq_G, seq_m, X_step)
+            return float(col.earned[idx].sum())
+
+        self.assertAlmostEqual(run_case(False), 10.0, places=4)
+        self.assertAlmostEqual(run_case(True), 0.0, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

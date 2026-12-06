@@ -129,6 +129,36 @@ HEADROOM = {"add3": add3, "sub2": sub2, "mul1": mul1, "mid3": mid3}
 # order and the key asked - and ask for the current table and for the archived one
 PAIRED = {"archivedp4": 4, "archivedp8": 8}
 
+# SPEC-BANCO-MEMORIA-SIMBIONTE §2.1: 1-bit delayed symmetric memory pairs (q+, q-).
+# Same neutral filler and same target pair (v1, v2); only the initial rule bit flips FIRST vs SECOND,
+# guaranteeing ~0 net gain for any static input-blind direction.
+_FILLER_WORDS = ("alpha", "bravo", "delta", "echo", "frost", "grain", "harbor", "ivory",
+                 "juniper", "kelp", "lantern", "marble", "north", "olive", "pebble", "quartz")
+PAIRED_MEMORY = {"mem1": 96, "mem1_long": 144}
+
+
+def mem1_pair(rng, filler_words, which):
+    """Symmetric 1-bit delayed memory pair (SPEC-BANCO-MEMORIA-SIMBIONTE §2.1-§2.2):
+    Draws 6 random keys k{a}..k{f} and values (eliminating fixed key-name bias), randomizes table order
+    (eliminating recency bias), and includes neutral mentions of both target keys in the filler log.
+    q+ and q- share the exact same log and table; only the initial Active key (key_a vs key_b) flips."""
+    ks = [f"k{x}" for x in rng.sample(range(64), 6)]
+    vals = rng.sample(range(10, 100), 6)
+    k_a, k_b = ks[0], ks[1]
+    v_a, v_b = vals[0], vals[1]
+    half = max(2, filler_words // 2)
+    f1 = " ".join(rng.choice(_FILLER_WORDS) for _ in range(half))
+    f2 = " ".join(rng.choice(_FILLER_WORDS) for _ in range(half))
+    mentions = [f"note {k_a} idle", f"note {k_b} idle"]
+    if rng.random() < 0.5:
+        mentions.reverse()
+    order = rng.sample(range(6), 6)
+    table = ", ".join(f"{ks[i]}={vals[i]}" for i in order)
+    active = k_a if which == "first" else k_b
+    prompt = (f"Active key: {active}. Log: {f1}, {mentions[0]}, {mentions[1]}, {f2}. "
+              f"Table: {table}. What is the value of the active key? Answer with the number only.")
+    return (prompt, str(v_a), str(v_b), which) if which == "first" else (prompt, str(v_b), str(v_a), which)
+
 
 def archived_pair(rng, size, asks):
     keys = rng.sample(range(64), size)
@@ -147,11 +177,17 @@ def archived_pair(rng, size, asks):
 
 def make(partition, family, index):
     if partition not in PARTITIONS or (family not in FAMILIES and family not in PAIRED and family not in COMPETENT
-                                         and family not in HEADROOM):
+                                         and family not in HEADROOM and family not in PAIRED_MEMORY):
         raise ValueError(f"Unknown partition {partition} or family {family}")
     if family in PAIRED:  # a scene asked both ways: the seed is the scene's
         seed = int(hashlib.sha256(f"{partition}|{family}|scene {index // 2}".encode()).hexdigest()[:16], 16)
         made = archived_pair(random.Random(seed), PAIRED[family], ("current", "archived")[index % 2])
+        task = dict(id=f"{partition}/{family}/{index}", partition=partition, family=family, prompt=made[0],
+                    answer=made[1], archived=made[2], asks=made[3], scene=f"{partition}/{family}/{index // 2}")
+        return task
+    if family in PAIRED_MEMORY:
+        seed = int(hashlib.sha256(f"{partition}|{family}|scene {index // 2}".encode()).hexdigest()[:16], 16)
+        made = mem1_pair(random.Random(seed), PAIRED_MEMORY[family], ("first", "second")[index % 2])
         task = dict(id=f"{partition}/{family}/{index}", partition=partition, family=family, prompt=made[0],
                     answer=made[1], archived=made[2], asks=made[3], scene=f"{partition}/{family}/{index // 2}")
         return task
@@ -169,7 +205,7 @@ def make(partition, family, index):
 def stream(partition, families, count, start=0):
     """Round robin over families, in a fixed order: task i of the stream is a pure function of i. With a paired family
     the stream keeps every scene whole (its two questions): an even start and an even count per family."""
-    if any(f in PAIRED for f in families) and (start % 2 or count % (2 * len(families))):
+    if any((f in PAIRED or f in PAIRED_MEMORY) for f in families) and (start % 2 or count % (2 * len(families))):
         raise ValueError(f"a paired family's stream needs an even start and an even count per family "
                          f"(start {start}, count {count}, {len(families)} families)")
     return [make(partition, families[i % len(families)], start + i // len(families)) for i in range(count)]
