@@ -7,10 +7,17 @@ Decouples evolving colony research (Sleep / Darwin / Lamarck / Credit) from prod
   - Lightweight `<2ms` `ColonyRouter` (`explicit`, `auto` with confidence fallback, `canary`)
   - vLLM plugin (`vllm.general_plugins`) + HuggingFace reference engine for exact parity testing
 """
-from .bundle import BUNDLE_SCHEMA_VERSION, export_colony_bundle, load_colony_manifest
+from .bundle import BUNDLE_SCHEMA_VERSION, export_colony_bundle, load_colony_manifest, strip_format_instructions
 from .registry import ColonyRegistry
-from .router import ColonyRouter, RouteDecision
-from .runtime import ARCH_REGISTRY, ColonyBatchMetadata, ColonyRuntimeOp, V2SparseMLPBusOp, build_runtime_op
+from .router import ColonyRouter, HostEmbeddingEncoder, HostMidLayerEncoder, RouteDecision
+from .runtime import (
+    ARCH_REGISTRY,
+    ColonyBatchMetadata,
+    ColonyRuntimeOp,
+    StackedColonyOp,
+    V2SparseMLPBusOp,
+    build_runtime_op,
+)
 
 __all__ = [
     "ARCH_REGISTRY",
@@ -19,9 +26,13 @@ __all__ = [
     "ColonyRegistry",
     "ColonyRouter",
     "ColonyRuntimeOp",
+    "HostEmbeddingEncoder",
+    "HostMidLayerEncoder",
     "RouteDecision",
+    "StackedColonyOp",
     "V2SparseMLPBusOp",
     "build_runtime_op",
     "export_colony_bundle",
     "load_colony_manifest",
+    "strip_format_instructions",
 ]

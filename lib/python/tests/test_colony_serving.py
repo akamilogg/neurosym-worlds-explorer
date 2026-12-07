@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from colony_world.colony_net import ColonyConfig, ColonyNet
-from colony_world.dual_surrogate import SinglePassColonyHook
+from colony_world.dual_surrogate import MultiColonySinglePassHook, SinglePassColonyHook
 
 from colony_serving import (
     ARCH_REGISTRY,
@@ -593,6 +593,458 @@ class TestColonyServing(unittest.TestCase):
                 self.assertGreater(float((y_mix[0:3] - y_clean[0:3]).abs().max()), 1e-4)
             finally:
                 unpatch_model_for_colonies(vmodel)
+
+    def test_09_stacked_colony_exact_parity_vs_multi_colony_hook(self):
+        """Verify <1e-5 parity between `MultiColonySinglePassHook` and `StackedColonyOp` across prefill + 3 decode steps."""
+        L, H, d_model = 4, 32, 16
+        for top_down in (True, False):
+            with self.subTest(top_down=top_down):
+                model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=51)
+                c1, mu1, sd1, pca1 = _make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=top_down, seed=61)
+                c2, mu2, sd2, pca2 = _make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=top_down, seed=71)
+
+                torch.manual_seed(2026)
+                h_pre = torch.randn(2, 4, d_model)
+                h_decs = [torch.randn(2, 1, d_model) for _ in range(3)]
+                starts = torch.tensor([1, 2], dtype=torch.long)
+
+                # 1. Ground truth: MultiColonySinglePassHook
+                hook = MultiColonySinglePassHook(
+                    model,
+                    [
+                        dict(colony=c1, world_j=0, f_scale=0.8, mu_x=mu1, sd_x=sd1, pca_bases=pca1),
+                        dict(colony=c2, world_j=0, f_scale=0.6, mu_x=mu2, sd_x=sd2, pca_bases=pca2),
+                    ],
+                    beta=0.04,
+                )
+                ref_outs = []
+                try:
+                    hook.arm(start=starts)
+                    with torch.no_grad():
+                        ref_outs.append(model(h_pre))
+                        for hd in h_decs:
+                            ref_outs.append(model(hd))
+                finally:
+                    hook.close()
+
+                # 2. Production runtime: inline stack `"c1@0.8+c2@0.6"` in ColonyRegistry!
+                with tempfile.TemporaryDirectory() as td:
+                    d1 = export_colony_bundle(
+                        Path(td) / "c1.colony", "c1", colony=c1, world_j=0, mu_x=mu1, sd_x=sd1,
+                        pca_bases=pca1, f_scale=0.8, beta=0.04, dtype=torch.float32,
+                    )
+                    d2 = export_colony_bundle(
+                        Path(td) / "c2.colony", "c2", colony=c2, world_j=0, mu_x=mu2, sd_x=sd2,
+                        pca_bases=pca2, f_scale=0.6, beta=0.04, dtype=torch.float32,
+                    )
+                    reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+                    reg.register(d1)
+                    reg.register(d2)
+                    self.assertTrue(reg.has("c1@0.8+c2@0.6"))
+                    patch_model_for_colonies(model)
+                    reg.alloc_request("r0", "c1@0.8+c2@0.6")
+                    reg.alloc_request("r1", "c1@0.8+c2@0.6")
+                    plan = DenseBatchPlan(
+                        colony_ids=["c1@0.8+c2@0.6", "c1@0.8+c2@0.6"],
+                        req_ids=["r0", "r1"],
+                        f_scales=[1.0, 1.0],
+                        start_per_row=[1, 2],
+                    )
+                    prod_outs = []
+                    try:
+                        with torch.no_grad(), colony_forward_context(reg, dense_plan=plan):
+                            prod_outs.append(model(h_pre))
+                            for hd in h_decs:
+                                prod_outs.append(model(hd))
+                    finally:
+                        unpatch_model_for_colonies(model)
+
+                for step_i, (r_out, p_out) in enumerate(zip(ref_outs, prod_outs)):
+                    diff = float((r_out - p_out).abs().max())
+                    self.assertLess(diff, 1e-5, f"Stack parity failed at step={step_i} (top_down={top_down}): diff={diff}")
+
+    def test_10_dynamic_microbatcher_coalesces_concurrent_http_requests(self):
+        """6 concurrent HTTP requests coalesce into heterogeneous batches in `DynamicMicroBatcher`."""
+        from concurrent.futures import ThreadPoolExecutor
+        import time as _time
+
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+        batch_sizes_seen = []
+
+        class _SlowMockEngine:
+            def __init__(self, reg, rtr):
+                self.reg = reg
+                self.rtr = rtr
+
+            def generate_batch(self, reqs, max_new_tokens=64, temperature=0.0):
+                from colony_serving.vllm_plugin import GenerationResult
+                batch_sizes_seen.append(len(reqs))
+                _time.sleep(0.03)  # Simulate GPU batch time so concurrent arrivals queue up
+                out = []
+                for req in reqs:
+                    txt = " ".join(m["content"] for m in req["messages"])
+                    dec = self.rtr.route(txt, model=req.get("model"), colony_id=req.get("colony_id"), registry=self.reg)
+                    out.append(GenerationResult(
+                        req_id="mb", text=f"ok:{dec.colony_id}:{txt}", prompt_tokens=4,
+                        completion_tokens=3, route=dec, elapsed_ms=30.0,
+                    ))
+                return out
+
+        reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+        rtr = ColonyRouter()
+        srv = ColonyHTTPServer(
+            ("127.0.0.1", 0), reg, rtr, engine=_SlowMockEngine(reg, rtr), model_id="qwen05",
+            max_batch_size=8, batch_wait_ms=25.0,
+        )
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        def _post(path: str, payload: dict):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                b1 = export_colony_bundle(Path(td) / "c1.colony", "c1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases)
+                _post("/v1/colonies/load", {"bundle_dir": str(b1)})
+
+                def _fire(i: int):
+                    cid = "c1" if (i % 2 == 0) else "none"
+                    return _post("/v1/chat/completions", {
+                        "model": "qwen05",
+                        "colony_id": cid,
+                        "messages": [{"role": "user", "content": f"q{i}"}],
+                    })
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    resps = list(ex.map(_fire, range(6)))
+
+                for i, body in enumerate(resps):
+                    exp_cid = "c1" if (i % 2 == 0) else None
+                    self.assertEqual(body["colony"]["colony_id"], exp_cid)
+                    self.assertEqual(body["choices"][0]["message"]["content"], f"ok:{exp_cid}:q{i}")
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/colonies/metrics", timeout=5) as resp:
+                    metrics = json.loads(resp.read().decode("utf-8"))
+                bm = metrics["batcher"]
+                self.assertEqual(bm["total_requests"], 6)
+                self.assertGreaterEqual(bm["max_batch_seen"], 2)
+                self.assertLess(bm["batches_executed"], 6)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_11_openai_sse_streaming_and_stack_admin_endpoint(self):
+        """Verify `POST /v1/colonies/stack` and OpenAI-compatible SSE `stream=true` token chunks."""
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+
+        class _StreamMockEngine:
+            def __init__(self, reg, rtr):
+                self.reg = reg
+                self.rtr = rtr
+
+            def generate_stream(self, req, max_new_tokens=64, temperature=0.0):
+                txt = " ".join(m["content"] for m in req["messages"])
+                dec = self.rtr.route(txt, model=req.get("model"), colony_id=req.get("colony_id"), registry=self.reg)
+                for step, piece in enumerate(["Hello", " ", "world", "!"]):
+                    yield dict(req_id="s1", delta=piece, token_id=step, step=step, route=dec, done=False)
+                yield dict(
+                    req_id="s1", delta="", done=True, finish_reason="stop",
+                    prompt_tokens=3, completion_tokens=4, route=dec, elapsed_ms=2.5,
+                )
+
+        reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+        rtr = ColonyRouter()
+        srv = ColonyHTTPServer(("127.0.0.1", 0), reg, rtr, engine=_StreamMockEngine(reg, rtr), model_id="qwen05")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d1 = export_colony_bundle(Path(td) / "c1.colony", "arc_q05", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases)
+                d2 = export_colony_bundle(Path(td) / "c2.colony", "gsm_q05", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases)
+                for d in (d1, d2):
+                    r = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/colonies/load",
+                        data=json.dumps({"bundle_dir": str(d)}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                # Register named stack via admin API
+                r_st = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/colonies/stack",
+                    data=json.dumps({
+                        "stack_id": "arc_gsm",
+                        "members": [["arc_q05", 0.8], ["gsm_q05", 0.6]],
+                        "warm_gpu": True,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(r_st, timeout=5) as resp:
+                    st_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st_body["stacked"])
+                self.assertEqual(st_body["manifest"]["arch"], "v2_stacked_colony")
+
+                # Stream SSE response against the named stack
+                r_sse = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "qwen05:arc_gsm",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(r_sse, timeout=5) as resp:
+                    self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                    raw = resp.read().decode("utf-8")
+
+                lines = [ln for ln in raw.splitlines() if ln.startswith("data: ")]
+                self.assertEqual(lines[-1], "data: [DONE]")
+                chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
+                text_out = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+                self.assertEqual(text_out, "Hello world!")
+                self.assertEqual(chunks[0]["colony"]["colony_id"], "arc_gsm")
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_12_system1_semantic_encoder_certainty_and_background_abstention(self):
+        """Verify System 1 calibrated certainty, zero-lexical-overlap semantic generalization, and OOD abstention."""
+        # Synthetic semantic encoder with 3 orthogonal semantic axes + isotropic baseline shift (like real LLM embeds!)
+        base_bias = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.5, 0.5])
+
+        def _sem_enc(text: str) -> torch.Tensor:
+            t = text.lower()
+            v = base_bias.clone()
+            if any(w in t for w in ("math", "clips", "dollars", "sum", "algebra", "budget", "apples")):
+                v += torch.tensor([2.5, -0.3, -0.3, 0.0, 0.2, 0.0])
+            if any(w in t for w in ("cell", "plant", "planet", "gravity", "biology", "mitochondria", "chloroplast")):
+                v += torch.tensor([-0.3, 2.5, -0.3, 0.0, 0.0, 0.2])
+            if any(w in t for w in ("poem", "haiku", "weather", "hello", "greeting", "dinner")):
+                v += torch.tensor([-0.3, -0.3, 2.5, 0.0, 0.0, 0.0])
+            if "ambiguous_mix" in t:
+                v += torch.tensor([1.1, 1.1, 0.0, 0.0, 0.0, 0.0])
+            return v
+
+        router = ColonyRouter(min_certainty=0.50, min_ood_sim=0.15, semantic_weight=0.70, encoder=_sem_enc)
+        router.fit_domain("gsm8k_v1", [
+            "Natalia sold 48 clips in April. How many clips?",
+            "Calculate the total dollars for 5 apples.",
+            "Solve this math sum problem.",
+        ], f_scale=0.9)
+        router.fit_domain("arc_v1", [
+            "Which cell organelle is in a plant? Chloroplast.",
+            "Which planet has strongest gravity?",
+            "Explain plant cell chloroplast structure.",
+        ], f_scale=1.0)
+        router.fit_background([
+            "Hello there, nice greeting today.",
+            "Write a short poem about weather.",
+            "What should I cook for dinner tonight?",
+        ])
+
+        # 1. Zero lexical overlap with training prompts ("algebra budget" vs "clips/apples"), caught semantically!
+        d_math = router.route("Compute my algebra budget", colony_id="auto")
+        self.assertEqual(d_math.colony_id, "gsm8k_v1")
+        self.assertGreater(d_math.certainty, 0.55)
+        self.assertLess(d_math.entropy_norm, 0.5)
+        self.assertEqual(d_math.decision_reason, "high_certainty")
+
+        # 2. Zero lexical overlap biology prompt -> arc_v1
+        d_bio = router.route("Function of mitochondria in biology", colony_id="auto")
+        self.assertEqual(d_bio.colony_id, "arc_v1")
+        self.assertGreater(d_bio.certainty, 0.55)
+
+        # 3. Background / clean-host prompt -> abstains cleanly to None (0 damage!)
+        d_bg = router.route("Compose a haiku about rainy weather", colony_id="auto")
+        self.assertIsNone(d_bg.colony_id)
+        self.assertEqual(d_bg.f_scale, 0.0)
+        self.assertEqual(d_bg.mode, "auto_fallback")
+
+        # 4. Ambiguous prompt sitting right between gsm8k and arc -> higher entropy & lower certainty!
+        d_amb = router.route("ambiguous_mix", colony_id="auto")
+        self.assertGreater(d_amb.entropy_norm, d_math.entropy_norm)
+        self.assertLess(d_amb.certainty, d_math.certainty)
+
+    def test_13_multiturn_context_shift_and_short_followup_carry(self):
+        """Verify multi-turn `route_messages` carries short follow-ups and immediately switches on topic shift."""
+        router = ColonyRouter(min_confidence=0.18, min_margin=0.03, short_followup_words=6)
+        router.fit_domain("gsm8k_v1", [
+            "Natalia sold 48 clips in April and half as many in May. How many clips altogether?",
+            "A store has 120 apples and sells 35% of them. How many apples remain?",
+            "Calculate the total cost of 7 notebooks at $4 each plus $12 shipping.",
+        ], f_scale=0.9)
+        router.fit_domain("arc_v1", [
+            "Which organelle performs photosynthesis in plant cells? A) Nucleus B) Chloroplast",
+            "What causes tectonic plates to move in Earth's mantle? A) Convection B) Erosion",
+            "How does chlorophyll absorb light energy during photosynthesis in plants?",
+        ], f_scale=1.0)
+
+        # Turn 1: Science -> arc_v1
+        m1 = [{"role": "user", "content": "Which organelle performs photosynthesis in plant cells? A) Nucleus B) Chloroplast"}]
+        d1 = router.route_messages(m1, colony_id="auto")
+        self.assertEqual(d1.colony_id, "arc_v1")
+        self.assertFalse(d1.context_shift)
+
+        # Turn 2: Short anaphoric follow-up -> carries arc_v1 without flickering!
+        m2 = m1 + [
+            {"role": "assistant", "content": "Answer: B"},
+            {"role": "user", "content": "Why not A?"},
+        ]
+        d2 = router.route_messages(m2, colony_id="auto", prev_colony_id=d1.colony_id)
+        self.assertEqual(d2.colony_id, "arc_v1")
+        self.assertEqual(d2.mode, "auto_context_carry")
+        self.assertFalse(d2.context_shift)
+
+        # Turn 3: Sudden topic shift to math word problem -> switches immediately to gsm8k_v1!
+        m3 = m2 + [
+            {"role": "assistant", "content": "Nucleus stores DNA."},
+            {"role": "user", "content": "Now calculate the total cost of 9 notebooks at $4 each plus $12 shipping. How many dollars?"},
+        ]
+        d3 = router.route_messages(m3, colony_id="auto", prev_colony_id=d2.colony_id)
+        self.assertEqual(d3.colony_id, "gsm8k_v1")
+        self.assertTrue(d3.context_shift)
+
+        # Turn 4: Substantive shift to general creative writing -> falls back cleanly to base host (None)!
+        m4 = m3 + [
+            {"role": "assistant", "content": "Answer: 48"},
+            {"role": "user", "content": "Thanks! Now write a melancholic autumn poem about rain falling gently over Kyoto gardens."},
+        ]
+        d4 = router.route_messages(m4, colony_id="auto", prev_colony_id=d3.colony_id)
+        self.assertIsNone(d4.colony_id)
+        self.assertTrue(d4.context_shift)
+        self.assertEqual(d4.f_scale, 0.0)
+
+    def test_14_http_route_messages_and_background_endpoint(self):
+        """Verify `POST /v1/colonies/background` and multi-turn `POST /v1/colonies/route` diagnostics."""
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+        reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+        rtr = ColonyRouter(min_confidence=0.15)
+        srv = ColonyHTTPServer(("127.0.0.1", 0), reg, rtr, engine=None, model_id="qwen05")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        def _post(path: str, payload: dict):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                b1 = export_colony_bundle(Path(td) / "m.colony", "math_v1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases)
+                _post("/v1/colonies/load", {
+                    "bundle_dir": str(b1),
+                    "domain_examples": ["How many apples remain after selling 10 apples?", "Total cost of 5 books at $3 each"],
+                })
+                bg = _post("/v1/colonies/background", {
+                    "examples": ["Write a short poem about the ocean waves", "Hello how are you doing today?"],
+                })
+                self.assertEqual(bg["background_count"], 2)
+
+                r_mt = _post("/v1/colonies/route", {
+                    "colony_id": "auto",
+                    "prev_colony_id": "math_v1",
+                    "messages": [
+                        {"role": "user", "content": "Total cost of 8 books at $3 each?"},
+                        {"role": "assistant", "content": "24"},
+                        {"role": "user", "content": "Write a short poem about the ocean waves under moonlight."},
+                    ],
+                })
+                self.assertIsNone(r_mt["colony_id"])
+                self.assertTrue(r_mt["context_shift"])
+                self.assertIn("certainty", r_mt)
+                self.assertIn("entropy_norm", r_mt)
+                self.assertIn("decision_reason", r_mt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_15_zero_friction_embedded_bundle_signature_routing(self):
+        """Hot-loading `.colony` bundles with embedded `routing_proto` auto-routes with ZERO `fit_domain` calls!"""
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+
+        proto_math = torch.zeros(d_model)
+        proto_math[0] = 1.0
+        proto_sci = torch.zeros(d_model)
+        proto_sci[1] = 1.0
+
+        def _mock_mid_enc(text: str) -> torch.Tensor:
+            t = text.lower()
+            v = torch.zeros(d_model)
+            if "ecuacion" in t or "croissants" in t:
+                v[0] = 0.95
+                v[2] = 0.31
+            elif "fotosintesis" in t or "chloroplast" in t:
+                v[1] = 0.95
+                v[2] = 0.31
+            else:
+                v[3] = 1.0  # Orthogonal OOD direction!
+            return v
+
+        with tempfile.TemporaryDirectory() as td:
+            d_m = export_colony_bundle(
+                Path(td) / "math.colony", "math_v1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                pca_bases=pca_bases, f_scale=0.8,
+                routing_signature=dict(proto=proto_math, layer=2, sim_mean=0.90, sim_p10=0.70, neu_p95=0.25, ood_floor=0.35),
+            )
+            d_s = export_colony_bundle(
+                Path(td) / "sci.colony", "sci_v1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                pca_bases=pca_bases, f_scale=0.9,
+                routing_signature=dict(proto=proto_sci, layer=2, sim_mean=0.90, sim_p10=0.70, neu_p95=0.25, ood_floor=0.35),
+            )
+
+            reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+            rtr = ColonyRouter(min_certainty=0.45, encoder=_mock_mid_enc)
+            reg.bind_router(rtr)
+
+            # ZERO fit_domain / ZERO training examples — just register the `.colony` bundles!
+            reg.register(d_m)
+            reg.register(d_s)
+
+            dm = rtr.route("Una panaderia hornea croissants, ecuacion", colony_id="auto", registry=reg)
+            self.assertEqual(dm.colony_id, "math_v1")
+            self.assertEqual(dm.mode, "auto_signature")
+            self.assertGreater(dm.certainty, 0.85)
+            self.assertEqual(dm.f_scale, 0.8)
+
+            ds = rtr.route("Como funciona la fotosintesis?", colony_id="auto", registry=reg)
+            self.assertEqual(ds.colony_id, "sci_v1")
+            self.assertEqual(ds.mode, "auto_signature")
+
+            dood = rtr.route("Escribe un poema sobre el atardecer en Valencia", colony_id="auto", registry=reg)
+            self.assertIsNone(dood.colony_id)
+            self.assertEqual(dood.decision_reason, "ood_fallback")
+            self.assertEqual(dood.f_scale, 0.0)
+
+            # Hot-unload `math_v1` -> automatically disappears from router!
+            reg.unregister("math_v1")
+            dm_after = rtr.route("croissants", colony_id="auto", registry=reg)
+            self.assertIsNone(dm_after.colony_id)
 
 
 if __name__ == "__main__":

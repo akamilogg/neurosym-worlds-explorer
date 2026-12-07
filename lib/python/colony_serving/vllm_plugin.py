@@ -22,7 +22,7 @@ import torch.nn as nn
 
 from .registry import ColonyRegistry
 from .router import ColonyRouter, RouteDecision
-from .runtime import ColonyBatchMetadata
+from .runtime import ColonyBatchMetadata, ColonyRuntimeOp, ColonyTokenGroup
 
 log = logging.getLogger("colony_serving.vllm_plugin")
 
@@ -36,12 +36,22 @@ _THREAD_CTX = threading.local()
 
 @dataclass
 class DenseBatchPlan:
-    """Auto-adapting dense `(B, T)` plan for HF `model.generate` (prefill T>=1 -> decode T==1)."""
+    """Auto-adapting dense `(B, T)` plan for HF `model.generate` (prefill T>=1 -> decode T==1).
+
+    Caches invariant decode metadata & token groups across all T==1 decode steps and short-circuits
+    clean base-host batches (`all_none=True`) at zero GPU/CPU cost.
+    """
     colony_ids: List[Optional[str]]
     req_ids: List[str]
     f_scales: List[float]
     start_per_row: List[int]
     step_idx: int = 0
+    all_none: bool = field(init=False, default=False)
+    _cached_decode_meta: Optional[ColonyBatchMetadata] = field(init=False, default=None, repr=False)
+    _cached_decode_groups: Optional[Dict[str, ColonyTokenGroup]] = field(init=False, default=None, repr=False)
+
+    def __post_init__(self):
+        self.all_none = all(c is None for c in self.colony_ids)
 
 
 @dataclass
@@ -49,8 +59,11 @@ class ColonyExecutionContext:
     registry: ColonyRegistry
     meta: Optional[ColonyBatchMetadata] = None
     dense_plan: Optional[DenseBatchPlan] = None
-    colony_groups: Dict[str, torch.Tensor] = field(default_factory=dict)
+    colony_groups: Dict[str, ColonyTokenGroup] = field(default_factory=dict)
+    active_ops: Dict[str, ColonyRuntimeOp] = field(default_factory=dict)
     step_scratches: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    _req_states_ref: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    _single_full_group: Optional[Tuple[str, ColonyTokenGroup, ColonyRuntimeOp, Dict[str, Any]]] = None
     _current_step_token_count: int = -1
 
     def begin_forward_if_layer0(self, layer_i: int, x: torch.Tensor) -> None:
@@ -61,53 +74,87 @@ class ColonyExecutionContext:
         if self._current_step_token_count >= 0:
             return
 
-        if self.dense_plan is not None:
+        dp = self.dense_plan
+        groups: Optional[Dict[str, ColonyTokenGroup]] = None
+        if dp is not None:
+            if dp.all_none:
+                # Zero-allocation fast-path for clean base-host batches!
+                self.colony_groups = {}
+                self.active_ops = {}
+                self.step_scratches = {}
+                self._single_full_group = None
+                self._current_step_token_count = 0
+                dp.step_idx += 1
+                return
+
             if x.dim() == 3:
                 B, T, _ = x.shape
             else:
-                B = len(self.dense_plan.req_ids)
+                B = len(dp.req_ids)
                 T = x.shape[0] // max(B, 1)
-            dp = self.dense_plan
             is_decode = (dp.step_idx > 0 and T == 1)
-            tok_cids: List[Optional[str]] = []
-            tok_rids: List[str] = []
-            act_list: List[bool] = []
-            fsc_list: List[float] = []
-            req_is_decode: Dict[str, bool] = {}
-            req_last_idx: Dict[str, int] = {}
-            for b in range(B):
-                cid = dp.colony_ids[b]
-                rid = dp.req_ids[b]
-                fs = float(dp.f_scales[b])
-                st = int(dp.start_per_row[b])
-                req_is_decode[rid] = is_decode
-                req_last_idx[rid] = b * T + (T - 1)
-                for t in range(T):
-                    tok_cids.append(cid)
-                    tok_rids.append(rid)
-                    act_list.append(is_decode or (t >= st))
-                    fsc_list.append(fs)
-            self.meta = ColonyBatchMetadata(
-                token_colony_ids=tok_cids,
-                token_req_ids=tok_rids,
-                token_active=torch.tensor(act_list, dtype=torch.bool, device=x.device),
-                token_f_scales=torch.tensor(fsc_list, dtype=torch.float32, device=x.device),
-                req_is_decode=req_is_decode,
-                req_last_tok_idx=req_last_idx,
-            )
             dp.step_idx += 1
+
+            if is_decode and dp._cached_decode_meta is not None:
+                self.meta = dp._cached_decode_meta
+                groups = dp._cached_decode_groups
+            else:
+                self.meta = ColonyBatchMetadata.from_dense_batch(
+                    B, T, dp.colony_ids, dp.req_ids, dp.f_scales, dp.start_per_row,
+                    device=x.device, is_decode=is_decode,
+                )
+                groups = self.meta.build_token_groups(x.device)
+                if is_decode:
+                    dp._cached_decode_meta = self.meta
+                    dp._cached_decode_groups = groups
 
         if self.meta is None:
             self.colony_groups = {}
+            self.active_ops = {}
             self.step_scratches = {}
+            self._single_full_group = None
             self._current_step_token_count = 0
             return
 
-        self.colony_groups = self.meta.group_tokens_by_colony(x.device)
-        self.step_scratches = {}
-        for cid, tok_idx in self.colony_groups.items():
-            op = self.registry.get_op(cid)
-            self.step_scratches[cid] = op.begin_step(len(tok_idx))
+        if groups is None:
+            groups = self.meta.build_token_groups(x.device)
+        self.colony_groups = groups
+        if not groups:
+            self.active_ops = {}
+            self.step_scratches = {}
+            self._single_full_group = None
+            self._current_step_token_count = 0
+            return
+
+        req_states = self.registry.get_all_request_states()
+        self._req_states_ref = req_states
+        ops: Dict[str, ColonyRuntimeOp] = {}
+        scratches: Dict[str, Dict[str, Any]] = {}
+        for cid, grp in groups.items():
+            # Fetch op ONCE per forward pass instead of 48 times across layers!
+            op = self.active_ops.get(cid)
+            if op is None:
+                op = self.registry.get_op(cid)
+            ops[cid] = op
+            try:
+                scratches[cid] = op.begin_step(
+                    len(grp.tok_indices_cpu),
+                    group=grp,
+                    meta=self.meta,
+                    req_states=req_states,
+                )
+            except TypeError:
+                scratches[cid] = op.begin_step(len(grp.tok_indices_cpu))
+        self.active_ops = ops
+        self.step_scratches = scratches
+        if len(groups) == 1:
+            cid0, grp0 = next(iter(groups.items()))
+            if grp0.is_full_batch:
+                self._single_full_group = (cid0, grp0, ops[cid0], scratches[cid0])
+            else:
+                self._single_full_group = None
+        else:
+            self._single_full_group = None
         self._current_step_token_count = len(self.meta.token_colony_ids)
 
     def end_forward_if_last_layer(self, layer_i: int) -> None:
@@ -188,20 +235,37 @@ class ColonyDownProjWrapper(nn.Module):
         if ctx is None:
             return self._inner(x, *args, **kwargs)
 
-        ctx.begin_forward_if_layer0(self.layer_idx, x)
+        if self.layer_idx == 0:
+            ctx.begin_forward_if_layer0(0, x)
         if not ctx.colony_groups:
             ctx.end_forward_if_last_layer(self.layer_idx)
             return self._inner(x, *args, **kwargs)
 
         orig_shape = x.shape
         x_flat = x.reshape(-1, orig_shape[-1])
-        y_flat: Optional[torch.Tensor] = None
-        req_states = ctx.registry.get_all_request_states()
+        req_states = ctx._req_states_ref
 
-        for cid, tok_idx in ctx.colony_groups.items():
-            op = ctx.registry.get_op(cid)
+        # Fast-path: single homogeneous colony covers 100% of tokens (zero index_select / index_copy_!)
+        sf = ctx._single_full_group
+        if sf is not None:
+            _, _, op, scratch = sf
+            res = op.on_mlp_down_proj_pre(
+                self.layer_idx, x_flat, slice(None), ctx.meta, scratch, req_states
+            )
+            ctx.end_forward_if_last_layer(self.layer_idx)
+            if res is not None:
+                u_neu_loc, delta_u = res
+                y_flat = x_flat.index_add(1, u_neu_loc, delta_u)
+                return self._inner(y_flat.view(orig_shape), *args, **kwargs)
+            return self._inner(x, *args, **kwargs)
+
+        # General heterogeneous continuous-batching path (mixes Colony A + Colony B + clean base host None)
+        y_flat: Optional[torch.Tensor] = None
+        for cid, grp in ctx.colony_groups.items():
+            op = ctx.active_ops[cid]
             scratch = ctx.step_scratches[cid]
-            x_sub = x_flat.index_select(0, tok_idx)
+            tok_idx = grp.tok_indices
+            x_sub = x_flat if tok_idx is None else x_flat.index_select(0, tok_idx)
             res = op.on_mlp_down_proj_pre(
                 self.layer_idx,
                 x_sub,
@@ -214,11 +278,12 @@ class ColonyDownProjWrapper(nn.Module):
                 u_neu_loc, delta_u = res
                 if y_flat is None:
                     y_flat = x_flat.clone()
-                # Scatter sparse perturbation ONLY onto this colony's token rows & occupied neurons!
-                # Base host tokens (`colony_id=None`) and other colonies' tokens remain bit-exact!
-                row_view = y_flat.index_select(0, tok_idx)
-                row_view.index_add_(1, u_neu_loc, delta_u)
-                y_flat.index_copy_(0, tok_idx, row_view)
+                if tok_idx is None:
+                    y_flat.index_add_(1, u_neu_loc, delta_u)
+                else:
+                    row_view = y_flat.index_select(0, tok_idx)
+                    row_view.index_add_(1, u_neu_loc, delta_u)
+                    y_flat.index_copy_(0, tok_idx, row_view)
 
         ctx.end_forward_if_last_layer(self.layer_idx)
         x_out = y_flat.view(orig_shape) if y_flat is not None else x
@@ -285,14 +350,21 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
             h_in = _extract_layer_hidden(inputs)
             if h_in is None:
                 return None
-            ctx.begin_forward_if_layer0(layer_i, h_in)
+            if layer_i == 0:
+                ctx.begin_forward_if_layer0(0, h_in)
             if not ctx.colony_groups:
                 return None
             h_flat = h_in.reshape(-1, h_in.shape[-1])
-            for cid, tok_idx in ctx.colony_groups.items():
-                op = ctx.registry.get_op(cid)
+            sf = ctx._single_full_group
+            if sf is not None:
+                _, _, op, scratch = sf
+                op.on_layer_pre(layer_i, h_flat, scratch)
+                return None
+            for cid, grp in ctx.colony_groups.items():
+                op = ctx.active_ops[cid]
                 scratch = ctx.step_scratches[cid]
-                op.on_layer_pre(layer_i, h_flat.index_select(0, tok_idx), scratch)
+                h_sub = h_flat if grp.tok_indices is None else h_flat.index_select(0, grp.tok_indices)
+                op.on_layer_pre(layer_i, h_sub, scratch)
             return None
 
         handles.append(layer.register_forward_pre_hook(_pre_hook))
@@ -347,6 +419,7 @@ class ColonyHFEngine:
         *,
         model_id: str = "host",
         device: Optional[torch.device] = None,
+        attach_host_encoder: bool = True,
     ):
         self.model = model
         self.tok = tokenizer
@@ -356,6 +429,21 @@ class ColonyHFEngine:
         self.device = device if device is not None else next(model.parameters()).device
         self._gen_lock = threading.Lock()
         patch_model_for_colonies(self.model)
+
+        self.registry.bind_router(self.router)
+        if attach_host_encoder and self.router._encoder is None and hasattr(self.model, "get_input_embeddings"):
+            try:
+                # If any registered colony embeds a mid-layer routing signature, attach HostMidLayerEncoder automatically!
+                mid_layers = [
+                    int(s["layer"]) for s in self.router._bundle_sigs.values()
+                    if s.get("layer", 0) > 0
+                ]
+                if mid_layers and hasattr(self.model, "model") and hasattr(self.model.model, "layers"):
+                    self.router.attach_mid_layer_encoder(self.model, self.tok, target_layer=mid_layers[0])
+                else:
+                    self.router.attach_host_encoder(self.model, self.tok)
+            except Exception as e:
+                log.debug("colony_serving: could not attach host encoder: %s", e)
 
         self.tok.padding_side = "left"
         self.pad_id = (
@@ -420,14 +508,30 @@ class ColonyHFEngine:
                 ids = list(self.tok.encode(route_text, add_special_tokens=False))
                 st = int(req.get("start_pos", 0))
 
-            dec = self.router.route(
-                route_text,
-                model=req.get("model"),
-                colony_id=req.get("colony_id"),
-                f_scale=req.get("f_scale"),
-                req_id=rid,
-                registry=self.registry,
-            )
+            cid_req = req.get("colony_id")
+            if cid_req is None and req.get("colony_ids"):
+                cids_list = [str(c).strip() for c in req["colony_ids"] if str(c).strip()]
+                cid_req = "+".join(cids_list) if cids_list else None
+
+            if "messages" in req and "input_ids" not in req:
+                dec = self.router.route_messages(
+                    req["messages"],
+                    model=req.get("model"),
+                    colony_id=cid_req,
+                    f_scale=req.get("f_scale"),
+                    req_id=rid,
+                    prev_colony_id=req.get("prev_colony_id"),
+                    registry=self.registry,
+                )
+            else:
+                dec = self.router.route(
+                    route_text,
+                    model=req.get("model"),
+                    colony_id=cid_req,
+                    f_scale=req.get("f_scale"),
+                    req_id=rid,
+                    registry=self.registry,
+                )
             encoded.append(ids)
             starts_rel.append(st)
             routes.append(dec)
@@ -493,6 +597,109 @@ class ColonyHFEngine:
                 elapsed_ms=dt_ms,
             ))
         return results
+
+    def generate_stream(
+        self,
+        request: Dict[str, Any],
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+    ):
+        """Stream incremental text chunks token-by-token under live `colony_forward_context` (OpenAI SSE)."""
+        t0 = time.perf_counter()
+        rid = str(request.get("req_id") or f"req-{uuid.uuid4().hex[:10]}")
+        if "input_ids" in request:
+            ids = list(request["input_ids"])
+            st = int(request.get("start_pos", 0))
+            route_text = str(request.get("prompt", ""))
+        elif "messages" in request:
+            ids, st = self._format_chat(request["messages"])
+            route_text = " ".join(m.get("content", "") for m in request["messages"] if m.get("role") == "user")
+        else:
+            route_text = str(request.get("prompt", ""))
+            ids = list(self.tok.encode(route_text, add_special_tokens=False))
+            st = int(request.get("start_pos", 0))
+
+        cid_req = request.get("colony_id")
+        if cid_req is None and request.get("colony_ids"):
+            cids_list = [str(c).strip() for c in request["colony_ids"] if str(c).strip()]
+            cid_req = "+".join(cids_list) if cids_list else None
+
+        if "messages" in request and "input_ids" not in request:
+            dec = self.router.route_messages(
+                request["messages"],
+                model=request.get("model"),
+                colony_id=cid_req,
+                f_scale=request.get("f_scale"),
+                req_id=rid,
+                prev_colony_id=request.get("prev_colony_id"),
+                registry=self.registry,
+            )
+        else:
+            dec = self.router.route(
+                route_text,
+                model=request.get("model"),
+                colony_id=cid_req,
+                f_scale=request.get("f_scale"),
+                req_id=rid,
+                registry=self.registry,
+            )
+        self.registry.alloc_request(rid, dec.colony_id)
+        inp = torch.tensor([ids], dtype=torch.long, device=self.device)
+        plan = DenseBatchPlan([dec.colony_id], [rid], [dec.f_scale], [st])
+
+        generated_ids: List[int] = []
+        prev_text = ""
+        finish_reason = "length"
+        temp = float(temperature or 0.0)
+
+        try:
+            with self._gen_lock:
+                with torch.no_grad(), colony_forward_context(self.registry, dense_plan=plan):
+                    out = self.model(input_ids=inp, use_cache=True)
+                    pkv = out.past_key_values
+                    logits = out.logits[:, -1, :].float()
+
+                    for step in range(int(max_new_tokens)):
+                        if temp > 0.0:
+                            probs = torch.softmax(logits / temp, dim=-1)
+                            next_tok = torch.multinomial(probs, num_samples=1)
+                        else:
+                            next_tok = logits.argmax(dim=-1, keepdim=True)
+                        tid = int(next_tok.item())
+                        if tid == self.eos_id or (self.tok.eos_token_id is not None and tid == self.tok.eos_token_id):
+                            finish_reason = "stop"
+                            break
+                        generated_ids.append(tid)
+                        full_text = self.tok.decode(generated_ids, skip_special_tokens=True)
+                        delta = full_text[len(prev_text):]
+                        prev_text = full_text
+                        if delta:
+                            yield dict(
+                                req_id=rid,
+                                delta=delta,
+                                token_id=tid,
+                                step=step,
+                                route=dec,
+                                done=False,
+                            )
+                        if step + 1 < int(max_new_tokens):
+                            out = self.model(input_ids=next_tok, past_key_values=pkv, use_cache=True)
+                            pkv = out.past_key_values
+                            logits = out.logits[:, -1, :].float()
+        finally:
+            self.registry.free_request(rid)
+
+        yield dict(
+            req_id=rid,
+            delta="",
+            done=True,
+            finish_reason=finish_reason,
+            prompt_tokens=len(ids),
+            completion_tokens=len(generated_ids),
+            route=dec,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
 
 
 # ---------------------------------------------------------------------------

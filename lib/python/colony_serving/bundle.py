@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 from safetensors.torch import load_file as st_load_file
@@ -15,6 +16,17 @@ from safetensors.torch import save_file as st_save_file
 
 BUNDLE_SCHEMA_VERSION = 1
 ARCH_V2_SPARSE_MLP_BUS = "v2_sparse_mlp_bus"
+
+
+def strip_format_instructions(text: str) -> str:
+    """Remove benchmark prompt wrappers/instructions so routing captures the TASK, never the prompt template."""
+    s = re.sub(r"^\s*(Problem|Question)\s*:\s*", "", str(text), flags=re.IGNORECASE)
+    s = re.sub(r"Be concise\b.*?$", "", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"Think briefly\b.*?$", "", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"Answer with the number only\.?", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"End with ['\"]?Answer:.*?$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\n\s*[A-E]\)\s.*$", "", s, flags=re.DOTALL)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _compute_host_signature(L: int, H: int, d_model: int, base_model_id: str = "") -> str:
@@ -36,6 +48,7 @@ def export_colony_bundle(
     base_model_id: str = "qwen05",
     domain_tags: Optional[List[str]] = None,
     metrics: Optional[Dict[str, Any]] = None,
+    routing_signature: Optional[Dict[str, Any]] = None,
     dtype: torch.dtype = torch.float16,
 ) -> Path:
     """Export a champion world from either a `round*_champion.pt` checkpoint or live `ColonyNet` into `.colony`.
@@ -137,6 +150,18 @@ def export_colony_bundle(
         tensors["pca_B"] = torch.stack([b["B"].float().cpu() for b in pca_bases]).to(dtype).contiguous()
         tensors["pca_sd"] = torch.stack([b["sd"].float().clamp_min(1e-6).cpu() for b in pca_bases]).to(dtype).contiguous()
 
+    routing_meta: Optional[Dict[str, Any]] = None
+    if routing_signature is not None and "proto" in routing_signature:
+        tensors["routing_proto"] = routing_signature["proto"].detach().float().to(dtype).cpu().contiguous()
+        routing_meta = dict(
+            encoder=str(routing_signature.get("encoder", "host_mid_layer")),
+            layer=int(routing_signature.get("layer", L // 2)),
+            sim_mean=float(routing_signature.get("sim_mean", 0.70)),
+            sim_p10=float(routing_signature.get("sim_p10", 0.45)),
+            neu_p95=float(routing_signature.get("neu_p95", 0.30)),
+            ood_floor=float(routing_signature.get("ood_floor", 0.36)),
+        )
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     weights_file = out_path / "weights.safetensors"
@@ -168,6 +193,7 @@ def export_colony_bundle(
         "weights_bytes": int(size_bytes),
         "domain_tags": list(domain_tags or []),
         "metrics": dict(metrics or {}),
+        "routing": routing_meta,
     }
     with open(out_path / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
