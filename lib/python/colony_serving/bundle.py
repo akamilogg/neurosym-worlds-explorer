@@ -1,0 +1,242 @@
+"""Versioned compact `.colony` bundle format (`manifest.json` + `weights.safetensors`).
+
+Folds species/code/evolution buffers into a static per-agent deployable representation (~300-900 KB),
+completely decoupling inference from `ColonyNet` training internals.
+"""
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import torch
+from safetensors.torch import load_file as st_load_file
+from safetensors.torch import save_file as st_save_file
+
+BUNDLE_SCHEMA_VERSION = 1
+ARCH_V2_SPARSE_MLP_BUS = "v2_sparse_mlp_bus"
+
+
+def _compute_host_signature(L: int, H: int, d_model: int, base_model_id: str = "") -> str:
+    return f"L{L}_H{H}_D{d_model}" + (f"_{Path(base_model_id).name}" if base_model_id else "")
+
+
+def export_colony_bundle(
+    out_dir: Path,
+    colony_id: str,
+    *,
+    checkpoint_path: Optional[Path] = None,
+    colony=None,
+    world_j: Optional[int] = None,
+    mu_x: Optional[torch.Tensor] = None,
+    sd_x: Optional[torch.Tensor] = None,
+    pca_bases: Optional[List[Dict[str, torch.Tensor]]] = None,
+    f_scale: Optional[float] = None,
+    beta: float = 0.04,
+    base_model_id: str = "qwen05",
+    domain_tags: Optional[List[str]] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Export a champion world from either a `round*_champion.pt` checkpoint or live `ColonyNet` into `.colony`.
+
+    Strips W parallel worlds, dead slots, species tables, and non-occupied normalization entries (50x smaller!).
+    """
+    from colony_world.colony_net import ColonyNet
+
+    if checkpoint_path is not None:
+        ck = torch.load(checkpoint_path, map_location="cpu")
+        if "colony_state" in ck:
+            colony = ColonyNet.from_state_dict(ck["colony_state"], device="cpu")
+            world_j = int(ck["world_j"]) if world_j is None else int(world_j)
+            f_scale = float(ck.get("f_scale", 1.0)) if f_scale is None else float(f_scale)
+            mu_x = ck["mu_x"] if mu_x is None else mu_x
+            sd_x = ck["sd_x"] if sd_x is None else sd_x
+            pca_bases = ck.get("pca_bases") if pca_bases is None else pca_bases
+            if domain_tags is None and ck.get("benchmark"):
+                domain_tags = [str(ck["benchmark"])]
+        else:
+            # Direct `colony.pt` state dict (requires mu_x/sd_x/world_j passed in)
+            colony = ColonyNet.from_state_dict(ck, device="cpu")
+
+    if colony is None or world_j is None or mu_x is None or sd_x is None:
+        raise ValueError("Must supply either a `round*_champion.pt` checkpoint_path or (colony, world_j, mu_x, sd_x).")
+
+    dev = colony.dev
+    L, H, C = int(colony.L), int(colony.H), int(colony.C)
+    f_sc = float(1.0 if f_scale is None else f_scale)
+    mu_lh = mu_x.float().to(dev).view(L, H)
+    sd_lh = sd_x.float().to(dev).view(L, H).clamp_min(1e-6)
+    Kg = int(colony.Kg) if (pca_bases is not None and colony.Kg > 0) else 0
+    d_model = int(pca_bases[0]["mu"].shape[0]) if (Kg > 0 and pca_bases) else 0
+
+    s = slice(world_j * colony.N, (world_j + 1) * colony.N)
+    al = colony.alive[s]
+    idx = torch.arange(world_j * colony.N, (world_j + 1) * colony.N, device=dev)[al]
+    n_alive = int(len(idx))
+    if n_alive == 0:
+        raise ValueError(f"World {world_j} has 0 living agents; cannot export empty colony.")
+
+    nd = colony.node[idx]
+    lay = nd // H
+    neu = nd % H
+
+    # Fold species map + code + static internal state ONCE at export time!
+    We = colony._effective_weights(colony.spc[idx], colony.code[idx])  # (n, p_out, p_in)
+    f_stat = torch.stack([
+        torch.ones(n_alive, device=dev),
+        colony.E[idx] / colony.cfg.threshold,
+        colony.age[idx] / 50.0,
+        lay.float() / float(L),
+    ], dim=1)
+    o_stat = torch.einsum("nop,np->no", We[:, :, :4], f_stat)
+    wx = We[:, :, 4]
+    wz = We[:, :, 5:5 + Kg] if Kg > 0 else None
+
+    # Sort agents strictly by (layer, neuron) into CSR layout for cache-friendly runtime slicing
+    sort_key = lay * H + neu
+    order = torch.argsort(sort_key)
+    lay_s = lay[order]
+    neu_s = neu[order]
+    o_s = o_stat[order]
+    wx_s = wx[order]
+    wz_s = wz[order] if wz is not None else None
+
+    layer_ptr = torch.zeros(L + 1, dtype=torch.int32)
+    counts = torch.bincount(lay_s.cpu(), minlength=L)
+    layer_ptr[1:] = counts.cumsum(0).to(torch.int32)
+
+    alpha = torch.tanh(o_s[:, 0])
+    p_emit = torch.sigmoid(o_s[:, 2])
+    if colony.cfg.diagnostic_split >= 0:
+        alpha = torch.where(lay_s < colony.cfg.diagnostic_split, torch.zeros_like(alpha), alpha)
+        p_emit = torch.where(lay_s >= colony.cfg.diagnostic_split, torch.zeros_like(p_emit), p_emit)
+
+    mu_sparse = mu_lh[lay_s, neu_s]
+    sd_sparse = sd_lh[lay_s, neu_s]
+    pre_global = 1.0 / math.sqrt(max(n_alive / float(L), 1.0))
+
+    tensors: Dict[str, torch.Tensor] = {
+        "layer_ptr": layer_ptr.contiguous(),
+        "neu": neu_s.to(torch.int32).cpu().contiguous(),
+        "mu_x_sparse": mu_sparse.to(dtype).cpu().contiguous(),
+        "sd_x_sparse": sd_sparse.to(dtype).cpu().contiguous(),
+        "alpha": alpha.to(dtype).cpu().contiguous(),
+        "gamma0": (o_s[:, 1] + colony.cfg.gate_bias).to(dtype).cpu().contiguous(),
+        "wx_g": wx_s[:, 1].to(dtype).cpu().contiguous(),
+        "p_emit": p_emit.to(dtype).cpu().contiguous(),
+        "u_read": o_s[:, 4:4 + C].to(dtype).cpu().contiguous(),
+        "e0": o_s[:, 4 + C:4 + 2 * C].to(dtype).cpu().contiguous(),
+        "wx_e": wx_s[:, 4 + C:4 + 2 * C].to(dtype).cpu().contiguous(),
+        "relay": torch.tanh(o_s[:, 4 + 2 * C:4 + 3 * C]).to(dtype).cpu().contiguous(),
+    }
+    if Kg > 0 and wz_s is not None and pca_bases is not None:
+        tensors["wz_g"] = wz_s[:, 1].to(dtype).cpu().contiguous()
+        tensors["wz_e"] = wz_s[:, 4 + C:4 + 2 * C].to(dtype).cpu().contiguous()
+        tensors["pca_mu"] = torch.stack([b["mu"].float().cpu() for b in pca_bases]).to(dtype).contiguous()
+        tensors["pca_B"] = torch.stack([b["B"].float().cpu() for b in pca_bases]).to(dtype).contiguous()
+        tensors["pca_sd"] = torch.stack([b["sd"].float().clamp_min(1e-6).cpu() for b in pca_bases]).to(dtype).contiguous()
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    weights_file = out_path / "weights.safetensors"
+    st_save_file(tensors, str(weights_file))
+    size_bytes = weights_file.stat().st_size
+
+    manifest = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "arch": ARCH_V2_SPARSE_MLP_BUS,
+        "colony_id": str(colony_id),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "base_model_id": str(base_model_id),
+        "host_signature": _compute_host_signature(L, H, d_model, base_model_id),
+        "L": L,
+        "H": H,
+        "d_model": d_model,
+        "n_alive": n_alive,
+        "bus_dim": C,
+        "pca_dim": Kg,
+        "beta": float(beta),
+        "default_f_scale": f_sc,
+        "pre_global": float(pre_global),
+        "layer_cap": float(colony.cfg.layer_cap),
+        "n_hops": int(colony.cfg.n_hops),
+        "step_decay": float(colony.cfg.step_decay),
+        "top_down": bool(getattr(colony.cfg, "top_down", False)),
+        "channel_mode": str(colony.cfg.channel_mode),
+        "weights_dtype": str(dtype).split(".")[-1],
+        "weights_bytes": int(size_bytes),
+        "domain_tags": list(domain_tags or []),
+        "metrics": dict(metrics or {}),
+    }
+    with open(out_path / "manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    return out_path
+
+
+def load_colony_manifest(bundle_dir: Path) -> Dict[str, Any]:
+    p = Path(bundle_dir) / "manifest.json"
+    if not p.exists():
+        raise FileNotFoundError(f"Missing colony manifest: {p}")
+    with open(p, encoding="utf-8") as f:
+        m = json.load(f)
+    if int(m.get("schema_version", 0)) > BUNDLE_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported bundle schema_version={m.get('schema_version')} (max supported={BUNDLE_SCHEMA_VERSION})"
+        )
+    return m
+
+
+def load_colony_tensors(bundle_dir: Path, device="cpu") -> Dict[str, torch.Tensor]:
+    p = Path(bundle_dir) / "weights.safetensors"
+    if not p.exists():
+        raise FileNotFoundError(f"Missing colony weights: {p}")
+    return st_load_file(str(p), device=str(device))
+
+
+def _cli():
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Export or inspect compact `.colony` serving bundles")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pe = sub.add_parser("export", help="Export a `round*_champion.pt` checkpoint into a `.colony` bundle")
+    pe.add_argument("checkpoint", type=Path)
+    pe.add_argument("out_dir", type=Path)
+    pe.add_argument("--colony-id", required=True)
+    pe.add_argument("--base-model", default="qwen05")
+    pe.add_argument("--beta", type=float, default=0.04)
+    pe.add_argument("--f-scale", type=float, default=None)
+    pe.add_argument("--dtype", default="float16", choices=("float16", "bfloat16", "float32"))
+    pe.add_argument("--tag", action="append", default=[])
+
+    pi = sub.add_parser("inspect", help="Inspect an existing `.colony` bundle manifest & tensor shapes")
+    pi.add_argument("bundle_dir", type=Path)
+
+    a = ap.parse_args()
+    if a.cmd == "export":
+        dt = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[a.dtype]
+        out = export_colony_bundle(
+            a.out_dir,
+            a.colony_id,
+            checkpoint_path=a.checkpoint,
+            beta=a.beta,
+            f_scale=a.f_scale,
+            base_model_id=a.base_model,
+            domain_tags=a.tag or None,
+            dtype=dt,
+        )
+        m = load_colony_manifest(out)
+        print(
+            f"Exported {m['colony_id']} -> {out} | arch={m['arch']} | host={m['host_signature']} "
+            f"| alive={m['n_alive']} | top_down={m['top_down']} | size={m['weights_bytes'] / 1024:.1f} KB"
+        )
+    elif a.cmd == "inspect":
+        m = load_colony_manifest(a.bundle_dir)
+        ts = load_colony_tensors(a.bundle_dir)
+        print(json.dumps(m, indent=2))
+        print("Tensors:", {k: (list(v.shape), str(v.dtype)) for k, v in ts.items()})
+
+
+if __name__ == "__main__":
+    _cli()

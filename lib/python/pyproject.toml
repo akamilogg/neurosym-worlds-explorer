@@ -11,5 +11,8 @@ dependencies = ["torch>=2.5,<2.6", "transformers>=4.46,<4.47", "numpy>=1.24"]
 [project.optional-dependencies]
 gpu = ["triton-windows==3.2.0.post21; sys_platform == 'win32'", "triton==3.1.0; sys_platform == 'linux'"]
 
+[project.entry-points."vllm.general_plugins"]
+colony_serving = "colony_serving.vllm_plugin:register_vllm_colony_plugin"
+
 [tool.setuptools]
-packages = ["symbiont_runtime"]
+packages = ["symbiont_runtime", "colony_serving"]
