@@ -579,9 +579,10 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
         Sg = seq_idx[qs_t]
         okg = Sg >= 0
         flat_s = Sg[okg]
+        step_q_g = torch.arange(len(q_ix), device=dev)[:, None].expand_as(Sg)[okg]
         xs = X_gpu[flat_s][:, nd].float().T
         zs = Z_gpu[flat_s][:, lay, :].float().transpose(0, 1) if (Z_gpu is not None and colony.Kg > 0) else None
-        a_q, _ = colony.forward_steps(idx, xs, zs, return_cache=False)
+        a_q, _ = colony.forward_steps(idx, xs, zs, step_q_idx=step_q_g, return_cache=False)
         sc, _, _ = density_preserving_scales(
             a_q, nd, wi, W, L, H, colony.cfg.node_cap,
             colony.cfg.budget_mode, colony.cfg.layer_cap, colony.cfg.global_cap,
@@ -643,6 +644,8 @@ def main():
     ap.add_argument("--ticks", type=int, default=2500)
     ap.add_argument("--batch", type=int, default=24)
     ap.add_argument("--step-decay", type=float, default=0.5)
+    ap.add_argument("--no-top-down", dest="top_down", action="store_false", default=True,
+                    help="disable default top-down cross-token feedback loop L0..L-1(t-1) -> L0..L-1(t)")
     ap.add_argument("--step-credit", type=float, default=0.35)
     ap.add_argument("--anneal-credit", action="store_true",
                     help="linearly anneal step_credit -> 0 over the last 25%% of sleep ticks")
@@ -702,7 +705,7 @@ def main():
     nbr, cw = graph(0, L, H, dev) if os.path.exists(sub_path) else (None, None)
 
     log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, 24L, W={a.worlds}, ticks={a.ticks}, "
-        f"rounds={round_list}, always={always_list}, sc={a.step_credit}, learn={a.learn}) ===")
+        f"rounds={round_list}, always={always_list}, sc={a.step_credit}, td={a.top_down}, learn={a.learn}) ===")
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
@@ -802,7 +805,7 @@ def main():
 
         cfg = ColonyConfig(
             L=L, H=H, W=a.worlds, n_max=4096, n0=2048, bus_dim=8, pca_dim=a.pca_k,
-            n_hops=2, step_decay=a.step_decay, budget_mode="global",
+            n_hops=2, step_decay=a.step_decay, top_down=a.top_down, budget_mode="global",
             layer_cap=1.0, global_cap=1.0, gate_bias=1.5,
             channel_credit=a.channel_credit, channel_mode=a.mode, kappa=120.0,
             step_credit=a.step_credit, prefix_credit=a.prefix_credit,

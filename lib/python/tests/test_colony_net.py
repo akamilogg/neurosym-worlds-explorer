@@ -517,6 +517,114 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             {"arc_challenge": "../../runs/.models/qwen15", "gsm8k": "../../runs/.models/phi35"},
         )
 
+    def test_top_down_backward_credit_matches_autograd(self):
+        """Prove top-down backward credit matches exact autograd, wakes up L0 listener & L_{L-1} emitter."""
+        from colony_world.colony_net import _apply_top_down_recurrence
+        torch.manual_seed(7)
+        W, B_s, L, C = 2, 5, 4, 3
+        rho = 0.5
+        # 2 questions: [q0_t0, q0_t1, q0_t2, q1_t0, q1_t1]
+        step_q = torch.tensor([0, 0, 0, 1, 1])
+        same_q = (step_q[1:] == step_q[:-1]).tolist()
+        n = W * L * 2
+        wi = torch.arange(W).repeat_interleave(L * 2)
+        lay = torch.arange(L).repeat_interleave(2).repeat(W)
+        emit = torch.randn(n, B_s, C, requires_grad=True)
+        gate = torch.rand(n) * 0.8 + 0.1
+        delta_bus = torch.randn(W, B_s, L, C)
+
+        S_in_loc, denom, S_end, denom_all = causal_bus_forward(
+            emit, gate, wi, lay, W, B_s, L, mode="live", return_end=True,
+        )
+        S_in = _apply_top_down_recurrence(S_in_loc, S_end, same_q, rho)
+
+        # Layer 0 MUST now read non-zero top-down bus at t=1,2 (same q) and 0 at t=0,3 (question starts)
+        self.assertEqual(float(S_in[:, 0, 0, :].abs().max()), 0.0)
+        self.assertEqual(float(S_in[:, 3, 0, :].abs().max()), 0.0)
+        self.assertGreater(float(S_in[:, 1, 0, :].abs().max()), 1e-4)
+
+        # Exact autograd w.r.t. emit vs our closed-form reverse-time adjoint
+        J = (S_in * delta_bus).sum()
+        g_auto = torch.autograd.grad(J, emit)[0]
+        delta_emit = causal_bus_backward_credit(
+            delta_bus, denom, top_down_rho=rho, denom_all=denom_all, same_q=same_q,
+        )
+        # Last layer L-1 MUST now receive non-zero backward credit on steps that have a successor (t=0,1,3)!
+        self.assertGreater(float(delta_emit[:, 0, L - 1, :].abs().max()), 1e-4)
+        self.assertEqual(float(delta_emit[:, 2, L - 1, :].abs().max()), 0.0)  # end of q0
+        self.assertEqual(float(delta_emit[:, 4, L - 1, :].abs().max()), 0.0)  # end of q1
+
+        # Compare per-parasite gradient: dJ/d(emit_i) = gate_i * delta_emit[wi, :, lay, :]
+        g_closed = delta_emit[wi, :, lay, :] * gate[:, None, None]
+        self.assertLess(float((g_auto - g_closed).abs().max()), 1e-5)
+
+    def test_top_down_live_hook_parity_and_cross_token_flow(self):
+        """Prove SinglePassColonyHook == MultiColonySinglePassHook with top_down=True and L_{L-1}(t-1) -> L0(t)."""
+        from colony_world.dual_surrogate import MultiColonySinglePassHook, SinglePassColonyHook
+
+        class _DummyLayer(torch.nn.Module):
+            def __init__(self, H):
+                super().__init__()
+                self.mlp = torch.nn.Module()
+                self.mlp.down_proj = torch.nn.Linear(H, H, bias=False)
+                torch.nn.init.eye_(self.mlp.down_proj.weight)
+
+            def forward(self, x):
+                return self.mlp.down_proj(x)
+
+        class _DummyHost(torch.nn.Module):
+            def __init__(self, L, H):
+                super().__init__()
+                self.config = type("Cfg", (), {"num_hidden_layers": L, "intermediate_size": H})()
+                self.model = torch.nn.Module()
+                self.model.layers = torch.nn.ModuleList([_DummyLayer(H) for _ in range(L)])
+
+            def forward(self, x):
+                for ly in self.model.layers:
+                    x = ly(x)
+                return x
+
+        L, H = 4, 8
+        cfg = ColonyConfig(L=L, H=H, W=1, n_max=32, n0=16, bus_dim=4, pca_dim=0,
+                           n_hops=2, step_decay=0.5, top_down=True, channel_mode="live")
+        col = ColonyNet(cfg, device="cpu", seed=11)
+        # Ensure L0 reads bus strongly (bump u_read) and L_{L-1} emits strongly
+        col.W0[:, 4:4 + col.C, :] *= 10.0
+        mu_x = torch.zeros(L * H)
+        sd_x = torch.ones(L * H)
+
+        m1, m2 = _DummyHost(L, H), _DummyHost(L, H)
+        h_single = SinglePassColonyHook(m1, col, 0, mu_x, sd_x, beta=0.04, f_scale=1.0, layers=list(range(L)))
+        h_multi = MultiColonySinglePassHook(
+            m2, [dict(colony=col, world_j=0, f_scale=1.0, mu_x=mu_x, sd_x=sd_x, pca_bases=None)],
+            beta=0.04, layers=list(range(L)),
+        )
+        try:
+            x_pre = torch.randn(2, 3, H)
+            x_d1 = torch.randn(2, 1, H)
+            x_d2 = torch.randn(2, 1, H)
+            h_single.arm(start=0)
+            h_multi.arm(start=0)
+            y_s0, y_m0 = m1(x_pre), m2(x_pre)
+            y_s1, y_m1 = m1(x_d1), m2(x_d1)
+            y_s2, y_m2 = m1(x_d2), m2(x_d2)
+            self.assertLess(float((y_s0 - y_m0).abs().max()), 1e-5)
+            self.assertLess(float((y_s1 - y_m1).abs().max()), 1e-5)
+            self.assertLess(float((y_s2 - y_m2).abs().max()), 1e-5)
+            # Confirm top-down state was latched after prefill and evolved on decode
+            self.assertIsNotNone(h_single._td_state)
+            self.assertGreater(float(h_single._td_state.abs().max()), 1e-4)
+
+            # Now compare L0's write at step d1 WITH td_state vs with td_state zeroed -> MUST differ!
+            h_single._td_state = torch.ones(2, 1, col.C) * 2.0
+            out_l0_with_td = m1.model.layers[0](x_d1)
+            h_single._td_state = torch.zeros(2, 1, col.C)
+            out_l0_no_td = m1.model.layers[0](x_d1)
+            self.assertGreater(float((out_l0_with_td - out_l0_no_td).abs().max()), 1e-5)
+        finally:
+            h_single.close()
+            h_multi.close()
+
 
 if __name__ == "__main__":
     unittest.main()

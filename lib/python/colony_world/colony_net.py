@@ -44,6 +44,7 @@ class ColonyConfig:
     pca_dim: int = 8                # unsupervised per-layer residual PCA dims (0 to disable)
     n_hops: int = 2                 # 1 = emit -> read; 2 = emit -> nonlinear relay -> read
     step_decay: float = 0.0         # temporal recurrence across multi-step answers (0..1)
+    top_down: bool = True           # default ON (active when step_decay > 0): L0..L-1(t-1) -> L0..L-1(t) top-down loop!
     # Norm budget & physics
     budget_mode: str = "global"     # "global" (density-preserving) or "per_layer" (legacy ablation)
     layer_cap: float = 1.0          # max L2 norm per layer (safety ceiling)
@@ -117,19 +118,26 @@ def compute_seq_verdict_and_credit_weights(mk, shk, ok):
     return v, step_w, M_old, M_new
 
 
-def causal_bus_forward(emit_vec, emit_gate, wi, lay, W, B_s, L, mode="live", gen=None):
+def causal_bus_forward(emit_vec, emit_gate, wi, lay, W, B_s, L, mode="live", gen=None, return_end=False):
     """Aggregate per-parasite emissions into a strictly causal layer-prefix bus S_in (W, B_s, L, C).
 
     Every parasite at layer l reads ONLY emissions from strictly earlier layers l' < l (so layer 0 reads 0,
     layer l reads cumsum_{l'<l} emit / sqrt(cumsum_{l'<l} gate + 1)).
     1-hop skip connections across ANY layers l1 -> l2 (l1 < l2) in O(W * B_s * L * C) time!
     Computes scatter in native dtype (fp16 on CUDA for 2x bandwidth) and prefix-sum in fp32 for precision.
+    When `return_end=True`, also returns `(S_end, denom_all)` representing the complete L0..L-1 bus summary
+    at the end of each step (used by top-down cross-token recurrence `L_{0..L-1}(t-1) -> L_{0..L-1}(t)`).
     """
     dev = emit_vec.device
     C = emit_vec.shape[2]
     if mode == "cut":
-        return (torch.zeros(W, B_s, L, C, device=dev, dtype=torch.float32),
-                torch.ones(W, L, 1, device=dev, dtype=torch.float32))
+        z_in = torch.zeros(W, B_s, L, C, device=dev, dtype=torch.float32)
+        o_den = torch.ones(W, L, 1, device=dev, dtype=torch.float32)
+        if return_end:
+            return (z_in, o_den,
+                    torch.zeros(W, B_s, C, device=dev, dtype=torch.float32),
+                    torch.ones(W, 1, 1, device=dev, dtype=torch.float32))
+        return z_in, o_den
 
     wl = wi * L + lay  # (n,)
     weighted = emit_vec * emit_gate.to(emit_vec.dtype)[:, None, None]  # (n, B_s, C)
@@ -151,17 +159,38 @@ def causal_bus_forward(emit_vec, emit_gate, wi, lay, W, B_s, L, mode="live", gen
     denom = (cum_cnt + 1.0).sqrt().unsqueeze(2)                            # (W, L, 1)
     S_in = cum_pub / denom.unsqueeze(1)                                    # (W, B_s, L, C)
 
+    total_pub = cum_pub[:, :, -1, :] + pub[:, :, -1, :]                    # (W, B_s, C)
+    denom_all = (cnt.sum(dim=1) + 1.0).sqrt().view(W, 1, 1)                # (W, 1, 1)
+    S_end = total_pub / denom_all                                          # (W, B_s, C)
+
     if mode == "shuffle" and B_s > 1:
         perm = torch.randperm(B_s, device=dev, generator=gen)
         S_in = S_in[:, perm, :, :]
+        S_end = S_end[:, perm, :]
+    if return_end:
+        return S_in, denom, S_end, denom_all
     return S_in, denom
 
 
-def causal_bus_backward_credit(delta_bus, denom):
+def _apply_top_down_recurrence(S_in, S_end, same_q, rho):
+    """Add exact top-down cross-step bus state `h_td(t) = rho * (h_td(t-1) + S_end(t-1))` to all layers at step t."""
+    W, B_s, _, C = S_in.shape
+    h_td = torch.zeros(W, B_s, C, device=S_in.device, dtype=S_in.dtype)
+    for t, is_same in enumerate(same_q, start=1):
+        if is_same:
+            h_td[:, t] = rho * (h_td[:, t - 1] + S_end[:, t - 1])
+    return S_in + h_td.unsqueeze(2)
+
+
+def causal_bus_backward_credit(delta_bus, denom, top_down_rho=0.0, denom_all=None, same_q=None):
     """Exact reverse prefix-sum propagating signed bus credit from downstream layers l > l_i to upstream layer l_i.
 
     Given delta_bus (W, B_s, L, C) = d(objective) / d(S_in[:, :, l, :]),
     returns delta_emit (W, B_s, L, C) = d(objective) / d(pub[:, :, l_i, :]).
+
+    When `top_down_rho > 0` with `denom_all` (W, 1, 1) and `same_q` (list of B_s - 1 bools), also propagates
+    EXACT cross-step top-down credit backward in time from ALL listening layers at step t (including L0!)
+    to ALL emitting layers at step t-1 (including L_{L-1}!).
     """
     # S_in[:, :, l, :] = (1 / denom[:, l]) * sum_{l' < l} pub[:, :, l', :]
     # Therefore dJ/d(pub[l']) = sum_{l > l'} (delta_bus[l] / denom[l]).
@@ -169,7 +198,26 @@ def causal_bus_backward_credit(delta_bus, denom):
     # Reverse exclusive cumsum over dim=2 (layers)
     rev = scaled[:, :, 1:, :].flip(dims=[2]).cumsum(dim=2).flip(dims=[2])
     zero_last = torch.zeros_like(scaled[:, :, :1, :])
-    return torch.cat([rev, zero_last], dim=2)  # (W, B_s, L, C)
+    delta_emit = torch.cat([rev, zero_last], dim=2)  # (W, B_s, L, C)
+
+    if top_down_rho > 0.0 and denom_all is not None and same_q is not None and delta_bus.shape[1] > 1:
+        # Exact reverse-time adjoint through h_td(t) = rho * (h_td(t-1) + S_end(t-1)):
+        # g_td(t) = sum_l delta_bus[:, t, l, :];  adj(t) = g_td(t) + rho * adj(t+1) if same_q[t+1] else g_td(t)
+        # dJ/d(pub[t, l']) += (rho * adj(t+1)) / denom_all  for ALL l' in [0..L-1]!
+        g_td = delta_bus.sum(dim=2)  # (W, B_s, C)
+        B_s = delta_bus.shape[1]
+        td_grad = torch.zeros_like(g_td)
+        adj = g_td[:, B_s - 1]
+        inv_d = 1.0 / denom_all.squeeze(1)  # (W, 1)
+        for t in range(B_s - 2, -1, -1):
+            if same_q[t]:
+                td_grad[:, t] = (top_down_rho * adj) * inv_d
+                adj = g_td[:, t] + top_down_rho * adj
+            else:
+                adj = g_td[:, t]
+        delta_emit = delta_emit + td_grad.unsqueeze(2)
+
+    return delta_emit  # (W, B_s, L, C)
 
 
 def density_preserving_scales(aq, nd, wi, W, L, H, node_cap, budget_mode="global", layer_cap=1.0, global_cap=1.0):
@@ -368,29 +416,44 @@ class ColonyNet:
             p_emit = p_emit * is_emit_l
             alpha = alpha * is_act_l
 
+        # Precompute consecutive-step mask once for temporal / top-down recurrence
+        same_q = None
+        if cfg.step_decay > 0.0 and step_q_idx is not None and B_s > 1 and mode != "cut":
+            same_q = (step_q_idx[1:] == step_q_idx[:-1]).tolist()
+
         # ---- Hop 1: Local Qwen perception -> Causal Colony Bus ----
         emit1 = torch.tanh(emit_lin)  # (n, B_s, C) in ft
-        S_in1, denom1 = causal_bus_forward(emit1, p_emit, wi, lay, self.W, B_s, self.L, mode=mode, gen=self.gen)
+        S_in1, denom1, S_end1, denom_all1 = causal_bus_forward(
+            emit1, p_emit, wi, lay, self.W, B_s, self.L, mode=mode, gen=self.gen, return_end=True,
+        )
+        if cfg.top_down and same_q is not None:
+            S_in1 = _apply_top_down_recurrence(S_in1, S_end1, same_q, cfg.step_decay)
 
         # ---- Hop 2 (optional): Nonlinear relay combining local perception * incoming bus ----
         if cfg.n_hops >= 2 and mode != "cut":
             S_wl1 = S_in1.permute(0, 2, 1, 3).contiguous().view(self.W * self.L, B_s, C).to(ft)
             s_i1 = S_wl1[wl]  # (n, B_s, C) fast 1D row gather
             emit2 = torch.tanh(emit_lin + relay_m.unsqueeze(1) * (x_f.unsqueeze(2) * s_i1 + s_i1))
-            S_in, denom = causal_bus_forward(emit2, p_emit, wi, lay, self.W, B_s, self.L, mode=mode, gen=self.gen)
+            S_in, denom, S_end, denom_all = causal_bus_forward(
+                emit2, p_emit, wi, lay, self.W, B_s, self.L, mode=mode, gen=self.gen, return_end=True,
+            )
             emit_final = emit2
         else:
-            S_in, denom, emit_final = S_in1, denom1, emit1
+            S_in, denom, S_end, denom_all, emit_final = S_in1, denom1, S_end1, denom_all1, emit1
 
-        # Optional temporal recurrence across sequential answer steps of the same question (zero GPU->CPU sync!)
-        if cfg.step_decay > 0.0 and step_q_idx is not None and B_s > 1 and mode != "cut":
-            rho = cfg.step_decay
-            same_q = (step_q_idx[1:] == step_q_idx[:-1]).tolist()
-            S_rec = S_in.clone()
-            for t, is_same in enumerate(same_q, start=1):
-                if is_same:
-                    S_rec[:, t] = rho * S_rec[:, t - 1] + S_rec[:, t]
-            S_in = S_rec
+        # Optional temporal recurrence across sequential answer steps of the same question:
+        #   - `top_down=True`: true cross-token top-down loop `L_{0..L-1}(t-1) -> L_{0..L-1}(t)` (L0 hears L23!)
+        #   - `top_down=False`: legacy per-layer recurrence `S_in(t, l) = rho * S_in(t-1, l) + S_in_local(t, l)`
+        if same_q is not None:
+            if cfg.top_down:
+                S_in = _apply_top_down_recurrence(S_in, S_end, same_q, cfg.step_decay)
+            else:
+                rho = cfg.step_decay
+                S_rec = S_in.clone()
+                for t, is_same in enumerate(same_q, start=1):
+                    if is_same:
+                        S_rec[:, t] = rho * S_rec[:, t - 1] + S_rec[:, t]
+                S_in = S_rec
 
         # ---- Actuator modulation (multiplicative open-gate) ----
         S_wl = S_in.permute(0, 2, 1, 3).contiguous().view(self.W * self.L, B_s, C).to(ft)
@@ -406,7 +469,8 @@ class ColonyNet:
             wi=wi, nd=nd, lay=lay, wl=wl, sp=sp, cd=cd, f_stat=f_stat,
             alpha=alpha, p_emit=p_emit, u_read=u_read, gate=gate,
             gamma_q=gamma_q, bus_dot=bus_dot,
-            emit_final=emit_final, S_in=S_in, denom=denom, s_read=s_read,
+            emit_final=emit_final, S_in=S_in, denom=denom, denom_all=denom_all,
+            same_q=same_q, s_read=s_read,
             x_step=x_step, z_step=z_step,
         )
         return aq, pmove, cache
@@ -584,7 +648,12 @@ class ColonyNet:
             delta_bus = torch.zeros(self.W * self.L, B_s * self.C, device=dev, dtype=ft)
             delta_bus.index_add_(0, cache["wl"], d_sread.reshape(n, B_s * self.C))
             delta_bus = delta_bus.float().view(self.W, self.L, B_s, self.C).permute(0, 2, 1, 3)  # (W, B_s, L, C)
-            delta_emit = causal_bus_backward_credit(delta_bus, cache["denom"])                   # (W, B_s, L, C)
+            delta_emit = causal_bus_backward_credit(
+                delta_bus, cache["denom"],
+                top_down_rho=(cfg.step_decay if cfg.top_down else 0.0),
+                denom_all=cache.get("denom_all"),
+                same_q=cache.get("same_q"),
+            )  # (W, B_s, L, C)
 
             # Each emitter's signed directional alignment with downstream credit (1D gather on W*L)
             de_wl = delta_emit.permute(0, 2, 1, 3).contiguous().view(self.W * self.L, B_s, self.C).to(ft)
@@ -867,7 +936,10 @@ class ColonyNet:
 
     @classmethod
     def from_state_dict(cls, sd, device, nbr=None, cw=None):
-        cfg = ColonyConfig(**sd["cfg"])
+        cfg_d = dict(sd["cfg"])
+        # Preserve exact behavior of legacy checkpoints saved before top_down existed
+        cfg_d.setdefault("top_down", False)
+        cfg = ColonyConfig(**cfg_d)
         obj = cls(cfg, device=device, nbr=nbr, cw=cw)
         obj.tick = int(sd.get("tick", 0))
         for k in ("alive", "node", "spc", "code", "E", "age", "W0", "U", "V"):

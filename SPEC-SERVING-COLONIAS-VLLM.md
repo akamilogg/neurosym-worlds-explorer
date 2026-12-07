@@ -102,7 +102,7 @@ En vLLM, un *step* mezcla en un tensor aplanado `(N_tokens, H)` tokens de *prefi
 
 ### Reto 2 · Estado recurrente por secuencia y compatibilidad con Prefix Caching (APC)
 A diferencia de LoRA (sin estado entre tokens), una colonia con `step_decay > 0` mantiene un bus temporal entre pasos de generación:
-- **Coste de memoria despreciable:** el estado por petición es `(L, C)` en `fp16` (`24 × 8 × 2 B = 384 bytes` por petición activa; para `1,000` peticiones simultáneas son sólo **`384 KB`** de VRAM, frente a gigabytes de KV-cache).
+- **Coste de memoria despreciable:** con el modo `top_down = True` (activado por defecto tras validar M1), el estado recurrente por petición se reduce a un único vector `(C,)` en `fp16` (`8 × 2 B = 16 bytes` por petición activa; `16 KB` para `1,000` peticiones simultáneas, frente a gigabytes de KV-cache; el modo legado por capa ocupaba `384 bytes`).
 - **Ciclo de vida ligado al Scheduler de vLLM:**
   - `on_request_add(req_id)` → asigna `req_slot` y limpia `bus_state[req_slot] = 0`.
   - `on_step_end` → actualiza `bus_state[req_slot, l]` con el `s_in` del último token generado de cada petición.
@@ -141,8 +141,12 @@ Antes de invertir en el plugin de vLLM y el kernel Triton, deben cerrarse dos va
 1. **Hito M0 · Router + Colonias Especialistas vs Stack Compartido:**
    - Entrenar colonias especialistas dedicadas (cada una con su 100 % de `layer_cap=1.0`, siempre con salvaguarda `C`) para `linear_cot`, `arc_challenge` (con `Qwen-1.5B`) y `gsm8k` (con `Phi-3.5` proyectado) y poner un router ligero delante.
    - **Criterio de éxito:** superar simultáneamente en el juez reservado al mejor stack compartido actual (`linear_cot ≥ 78%`, `arc_challenge ≥ 51.3%`, `gsm8k ≥ 25%`, `C ≥ 75%`) con latencia de router `< 2 ms`.
-2. **Hito M1 · Puente Top-Down entre tokens (`L_{L-1}(t-1) → L_0(t)`):**
-   - Evaluar en `ColonyNet` / `SinglePassColonyHook` si inyectar el bus final de la capa `L-1` del token `t-1` en la entrada de la capa `0` del token `t` mejora tareas de razonamiento largo (`gsm8k`) frente al bus puramente *feed-forward* + `step_decay` local.
+2. **Hito M1 · Puente Top-Down entre tokens (`L_{L-1}(t-1) → L_0(t)`) — ✅ VALIDADO Y ACTIVADO POR DEFECTO (07/12/2026):**
+   - Implementado con adjunto exacto en tiempo inverso (`causal_bus_backward_credit`) y paridad exacta en `SinglePassColonyHook`, `MultiColonySinglePassHook` y `SurgicalColonyHook` (`49/49` tests).
+   - Validación A/B pareada (`W = 8` mundos, mismos pools y semillas, `runs/v2-ab-top-down`):
+     - **`linear_cot + C`**: media 8 mundos `d_lin` `2.8×` (`+8.88 → +24.62`, `7/8` mundos positivos, pico `82.7%`), campeón holdout `66.7% → 78.7%` (`TOT +74 → +94`), crédito en `L23` `2.6×`.
+     - **`gsm8k + C` (`Phi-3.5` proyectado)**: media 8 mundos `d_TOT` `1.7×` (`+6.00 → +10.25`), campeón holdout `4×` (`TOT +5 → +20`, `gsm8k +2`, `C +18`), crédito en `L23` `+38%`.
+   - Además reduce el estado recurrente por petición para vLLM de `384 B` a **`16 B`**. Queda como método por defecto (`ColonyConfig.top_down = True`, desactivable con `--no-top-down`).
 3. **Hito M2 · Validación de escala en modelo mayor (`Qwen2.5-1.5B` o `3B` como huésped):**
    - Confirmar que el mismo pipeline sin cambios arquitectónicos transfiere la especialización a un huésped *open-weights* de tamaño de producción (`1.5B–7B`) donde las colonias operan sobre una base más fuerte.
 

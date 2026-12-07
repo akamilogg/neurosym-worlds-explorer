@@ -291,6 +291,7 @@ class SurgicalColonyHook:
             self._bus_cnt = torch.zeros(1, device=x.device, dtype=torch.float32)
             if T > 1:
                 self._prev_s_in = [None] * self.L
+                self._td_state = None
             if self.record_telemetry:
                 self._cur_step_data = dict(
                     bus=torch.zeros(self.L, self.C),
@@ -331,16 +332,29 @@ class SurgicalColonyHook:
             s_in = s_in + stim_bus[None, None, :]
 
         rho = self.colony.cfg.step_decay
+        top_down = bool(getattr(self.colony.cfg, "top_down", False))
         if rho > 0.0 and not cut_all:
-            if T == 1 and self._prev_s_in[l_i] is not None and self._prev_s_in[l_i].shape[0] == B:
-                s_in = rho * self._prev_s_in[l_i] + s_in
-            self._prev_s_in[l_i] = s_in[:, -1:, :].detach()
+            if top_down:
+                if T == 1 and getattr(self, "_td_state", None) is not None and self._td_state.shape[0] == B:
+                    s_in = s_in + self._td_state
+            else:
+                if T == 1 and self._prev_s_in[l_i] is not None and self._prev_s_in[l_i].shape[0] == B:
+                    s_in = rho * self._prev_s_in[l_i] + s_in
+                self._prev_s_in[l_i] = s_in[:, -1:, :].detach()
 
         if self.record_telemetry:
             self._cur_step_data["bus"][l_i] = s_in[0, -1].detach().cpu()
             self._cur_step_data["denom"][l_i] = float(denom_l.item())
 
         if spec is None:
+            if l_i == self.L - 1 and top_down and rho > 0.0 and not cut_all:
+                s_end_last = (self._bus_sum[:, -1:, :] / (self._bus_cnt + 1.0).sqrt()).detach()
+                if T == 1 and getattr(self, "_td_state", None) is not None and self._td_state.shape[0] == B:
+                    self._td_state = rho * (self._td_state + s_end_last)
+                else:
+                    self._td_state = rho * s_end_last
+            if l_i == self.L - 1 and self.record_telemetry:
+                self.steps_telemetry.append(self._cur_step_data)
             return (x_in,) if x_in is not x else None
 
         neu = spec["neu"]
@@ -396,6 +410,13 @@ class SurgicalColonyHook:
             if l_i == self.L - 1:
                 self.steps_telemetry.append(self._cur_step_data)
 
+        if l_i == self.L - 1 and top_down and rho > 0.0 and not cut_all:
+            s_end_last = (self._bus_sum[:, -1:, :] / (self._bus_cnt + 1.0).sqrt()).detach()
+            if T == 1 and getattr(self, "_td_state", None) is not None and self._td_state.shape[0] == B:
+                self._td_state = rho * (self._td_state + s_end_last)
+            else:
+                self._td_state = rho * s_end_last
+
         # Inject colony write into Qwen's down_proj input
         if f_scale == 0.0:
             return (x_in,) if x_in is not x else None
@@ -413,6 +434,7 @@ class SurgicalColonyHook:
         self.armed = True
         self.record_telemetry = bool(record)
         self._prev_s_in = [None] * self.L
+        self._td_state = None
         self.steps_telemetry = []
 
     def disarm(self):

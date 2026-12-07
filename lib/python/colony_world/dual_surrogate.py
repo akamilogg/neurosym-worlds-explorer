@@ -467,6 +467,7 @@ class SinglePassColonyHook:
         self._bus_sum = None
         self._bus_cnt = None
         self._prev_s_in = [None] * self.L
+        self._td_state = None
         self._layer_z = [None] * self.L
         self.handles = []
         self.armed = False
@@ -491,79 +492,94 @@ class SinglePassColonyHook:
     def _layer_forward(self, l_i, x):
         # x: (B, T, H)
         B, T, H = x.shape
+        rho = self.colony.cfg.step_decay
+        top_down = bool(getattr(self.colony.cfg, "top_down", False))
+        cut = (self.colony.cfg.channel_mode == "cut")
         if l_i == 0:
             self._bus_sum = torch.zeros(B, T, self.C, device=x.device, dtype=torch.float32)
             self._bus_cnt = torch.zeros(1, device=x.device, dtype=torch.float32)
             if T > 1:
                 self._prev_s_in = [None] * self.L
+                self._td_state = None
 
         spec = self.by_layer[l_i]
-        if spec is None:
-            return None
+        out_val = None
+        if spec is not None:
+            h = x.float()
+            # Standardize live activations at occupied neurons: (B, T, n_l)
+            neu = spec["neu"]
+            x_l = ((h[:, :, neu] - self.mu_x[l_i, neu]) / self.sd_x[l_i, neu]).clamp(-3.0, 3.0)
+            z_l = self._layer_z[l_i] if self.Kg > 0 else None
 
-        h = x.float()
-        # Standardize live activations at occupied neurons: (B, T, n_l)
-        neu = spec["neu"]
-        x_l = ((h[:, :, neu] - self.mu_x[l_i, neu]) / self.sd_x[l_i, neu]).clamp(-3.0, 3.0)
-        z_l = self._layer_z[l_i] if self.Kg > 0 else None
+            # 1. Read incoming causal bus from layers 0..l_i-1: (B, T, C) + temporal / top-down recurrence
+            s_in = torch.zeros_like(self._bus_sum) if cut else (self._bus_sum / (self._bus_cnt + 1.0).sqrt())
+            if rho > 0.0 and not cut:
+                if top_down:
+                    if T == 1 and self._td_state is not None and self._td_state.shape[0] == B:
+                        s_in = s_in + self._td_state
+                else:
+                    if T == 1 and self._prev_s_in[l_i] is not None and self._prev_s_in[l_i].shape[0] == B:
+                        s_in = rho * self._prev_s_in[l_i] + s_in
+                    self._prev_s_in[l_i] = s_in[:, -1:, :].detach()
 
-        # 1. Read incoming causal bus from layers 0..l_i-1: (B, T, C) + optional temporal step_decay
-        s_in = self._bus_sum / (self._bus_cnt + 1.0).sqrt()
-        rho = self.colony.cfg.step_decay
-        if rho > 0.0 and self.colony.cfg.channel_mode != "cut":
-            if T == 1 and self._prev_s_in[l_i] is not None and self._prev_s_in[l_i].shape[0] == B:
-                s_in = rho * self._prev_s_in[l_i] + s_in
-            self._prev_s_in[l_i] = s_in[:, -1:, :].detach()
+            # 2. Compute actuator write a: (B, T, n_l)
+            bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
+            gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
+            if z_l is not None and spec["wz_g"] is not None:
+                gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
+            gate = torch.sigmoid(gamma_t)
+            a = spec["alpha"][None, None, :] * gate  # (B, T, n_l)
 
-        # 2. Compute actuator write a: (B, T, n_l)
-        bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
-        gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
-        if z_l is not None and spec["wz_g"] is not None:
-            gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
-        gate = torch.sigmoid(gamma_t)
-        a = spec["alpha"][None, None, :] * gate  # (B, T, n_l)
+            # 3. Publish layer-l emissions into the running causal bus for layers > l_i (and next token top-down!)
+            if not cut:
+                e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]
+                if z_l is not None and spec["wz_e"] is not None:
+                    e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
+                if self.colony.cfg.n_hops >= 2:
+                    e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
+                else:
+                    e_vec = torch.tanh(e_base)
+                self._bus_sum = self._bus_sum + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
+                self._bus_cnt = self._bus_cnt + spec["p_emit"].sum()
 
-        # 3. Publish layer-l emissions into the running causal bus for layers > l_i
-        # spec["e0"]: (n_l, C), x_l: (B, T, n_l)
-        e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]  # (B, T, n_l, C)
-        if z_l is not None and spec["wz_e"] is not None:
-            e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
-        if self.colony.cfg.n_hops >= 2 and self.colony.cfg.channel_mode != "cut":
-            e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
-        else:
-            e_vec = torch.tanh(e_base)
-        if self.colony.cfg.channel_mode != "cut":
-            self._bus_sum = self._bus_sum + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
-            self._bus_cnt = self._bus_cnt + spec["p_emit"].sum()
+            # 4. Scatter layer write into (B, T, H) with density-preserving scaling + per-layer safety cap
+            D_l = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
+            D_l.index_add_(2, neu, a * self.pre_global)
+            nrm_l = D_l.norm(dim=2, keepdim=True)
+            cap = self.colony.cfg.layer_cap
+            D_l = D_l * torch.where(nrm_l > cap, cap / nrm_l.clamp_min(1e-12), torch.ones_like(nrm_l))
 
-        # 4. Scatter layer write into (B, T, H) with density-preserving scaling + per-layer safety cap
-        D_l = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
-        D_l.index_add_(2, neu, a * self.pre_global)
-        nrm_l = D_l.norm(dim=2, keepdim=True)
-        cap = self.colony.cfg.layer_cap
-        D_l = D_l * torch.where(nrm_l > cap, cap / nrm_l.clamp_min(1e-12), torch.ones_like(nrm_l))
+            # Apply only on positions >= start (for 1-token decoding steps, T == 1 is always past start)
+            if T == 1 or (isinstance(self.start, int) and self.start == 0):
+                delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l
+                out_val = (x + delta.to(x.dtype),)
+            elif isinstance(self.start, int):
+                y = x.clone()
+                if self.start < T:
+                    delta = (self.f_scale * self.beta * h[:, self.start:].norm(dim=2, keepdim=True)) * D_l[:, self.start:]
+                    y[:, self.start:] = y[:, self.start:] + delta.to(x.dtype)
+                out_val = (y,)
+            else:
+                pos_t = torch.arange(T, device=x.device)[None, :]
+                mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
+                delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l * mask
+                out_val = (x + delta.to(x.dtype),)
 
-        # Apply only on positions >= start (for 1-token decoding steps, T == 1 is always past start)
-        if T == 1 or (isinstance(self.start, int) and self.start == 0):
-            delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l
-            return (x + delta.to(x.dtype),)
-        y = x.clone()
-        if isinstance(self.start, int):
-            if self.start < T:
-                delta = (self.f_scale * self.beta * h[:, self.start:].norm(dim=2, keepdim=True)) * D_l[:, self.start:]
-                y[:, self.start:] = y[:, self.start:] + delta.to(x.dtype)
-        else:
-            # Per-row start tensor (B,) for left-padded batched generation!
-            pos_t = torch.arange(T, device=x.device)[None, :]
-            mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
-            delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l * mask
-            y = y + delta.to(x.dtype)
-        return (y,)
+        # End of last layer: latch complete L0..L-1 bus summary for next token's top-down input (`L_{L-1}(t-1) -> L0(t)`)
+        if l_i == self.L - 1 and top_down and rho > 0.0 and not cut:
+            s_end_last = (self._bus_sum[:, -1:, :] / (self._bus_cnt + 1.0).sqrt()).detach()
+            if T == 1 and self._td_state is not None and self._td_state.shape[0] == B:
+                self._td_state = rho * (self._td_state + s_end_last)
+            else:
+                self._td_state = rho * s_end_last
+
+        return out_val
 
     def arm(self, start=0):
         self.start = start if isinstance(start, torch.Tensor) else int(start)
         self.armed = True
         self._prev_s_in = [None] * self.L
+        self._td_state = None
 
     def disarm(self):
         self.armed = False
@@ -678,9 +694,10 @@ class MultiColonySinglePassHook:
             self.packed.append(dict(
                 C=col.C, Kg=Kg, f_scale=f_sc, pre_g=pre_g,
                 n_hops=col.cfg.n_hops, step_decay=col.cfg.step_decay,
+                top_down=bool(getattr(col.cfg, "top_down", False)),
                 cut=(col.cfg.channel_mode == "cut"),
                 mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases, by_layer=by_layer,
-                bus_sum=None, bus_cnt=None, prev_s_in=[None] * self.L, layer_z=[None] * self.L,
+                bus_sum=None, bus_cnt=None, prev_s_in=[None] * self.L, td_state=None, layer_z=[None] * self.L,
             ))
 
         need_z = any(p["Kg"] > 0 for p in self.packed)
@@ -714,41 +731,52 @@ class MultiColonySinglePassHook:
                 p["bus_cnt"] = torch.zeros(1, device=x.device, dtype=torch.float32)
                 if T > 1:
                     p["prev_s_in"] = [None] * self.L
+                    p["td_state"] = None
             spec = p["by_layer"][l_i]
-            if spec is None:
-                continue
-            neu = spec["neu"]
-            x_l = ((h[:, :, neu] - p["mu_x"][l_i, neu]) / p["sd_x"][l_i, neu]).clamp(-3.0, 3.0)
-            z_l = p["layer_z"][l_i] if p["Kg"] > 0 else None
+            if spec is not None:
+                neu = spec["neu"]
+                x_l = ((h[:, :, neu] - p["mu_x"][l_i, neu]) / p["sd_x"][l_i, neu]).clamp(-3.0, 3.0)
+                z_l = p["layer_z"][l_i] if p["Kg"] > 0 else None
 
-            s_in = torch.zeros_like(p["bus_sum"]) if p["cut"] else (p["bus_sum"] / (p["bus_cnt"] + 1.0).sqrt())
-            if p["step_decay"] > 0.0 and not p["cut"]:
-                if T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
-                    s_in = p["step_decay"] * p["prev_s_in"][l_i] + s_in
-                p["prev_s_in"][l_i] = s_in[:, -1:, :].detach()
+                s_in = torch.zeros_like(p["bus_sum"]) if p["cut"] else (p["bus_sum"] / (p["bus_cnt"] + 1.0).sqrt())
+                if p["step_decay"] > 0.0 and not p["cut"]:
+                    if p["top_down"]:
+                        if T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
+                            s_in = s_in + p["td_state"]
+                    else:
+                        if T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
+                            s_in = p["step_decay"] * p["prev_s_in"][l_i] + s_in
+                        p["prev_s_in"][l_i] = s_in[:, -1:, :].detach()
 
-            bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
-            gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
-            if z_l is not None and spec["wz_g"] is not None:
-                gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
-            a = spec["alpha"][None, None, :] * torch.sigmoid(gamma_t)
+                bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
+                gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
+                if z_l is not None and spec["wz_g"] is not None:
+                    gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
+                a = spec["alpha"][None, None, :] * torch.sigmoid(gamma_t)
 
-            if not p["cut"]:
-                e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]
-                if z_l is not None and spec["wz_e"] is not None:
-                    e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
-                if p["n_hops"] >= 2:
-                    e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
+                if not p["cut"]:
+                    e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]
+                    if z_l is not None and spec["wz_e"] is not None:
+                        e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
+                    if p["n_hops"] >= 2:
+                        e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
+                    else:
+                        e_vec = torch.tanh(e_base)
+                    p["bus_sum"] = p["bus_sum"] + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
+                    p["bus_cnt"] = p["bus_cnt"] + spec["p_emit"].sum()
+
+                D_m = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
+                D_m.index_add_(2, neu, a * p["pre_g"])
+                nrm_m = D_m.norm(dim=2, keepdim=True)
+                D_m = D_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
+                D_tot = D_tot + p["f_scale"] * D_m
+
+            if l_i == self.L - 1 and p["top_down"] and p["step_decay"] > 0.0 and not p["cut"]:
+                s_end_last = (p["bus_sum"][:, -1:, :] / (p["bus_cnt"] + 1.0).sqrt()).detach()
+                if T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
+                    p["td_state"] = p["step_decay"] * (p["td_state"] + s_end_last)
                 else:
-                    e_vec = torch.tanh(e_base)
-                p["bus_sum"] = p["bus_sum"] + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
-                p["bus_cnt"] = p["bus_cnt"] + spec["p_emit"].sum()
-
-            D_m = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
-            D_m.index_add_(2, neu, a * p["pre_g"])
-            nrm_m = D_m.norm(dim=2, keepdim=True)
-            D_m = D_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
-            D_tot = D_tot + p["f_scale"] * D_m
+                    p["td_state"] = p["step_decay"] * s_end_last
 
         # Combined post-H1 homeostasis cap across the entire stacked write!
         nrm_t = D_tot.norm(dim=2, keepdim=True)
@@ -780,6 +808,7 @@ class MultiColonySinglePassHook:
         self.armed = True
         for p in self.packed:
             p["prev_s_in"] = [None] * self.L
+            p["td_state"] = None
 
     def disarm(self):
         self.armed = False
