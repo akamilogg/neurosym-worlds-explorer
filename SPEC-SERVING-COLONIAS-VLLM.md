@@ -183,6 +183,14 @@ python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-gsm8k-3n \
 ```
 *Nota: antes de iniciar el run con `bf16` en el entorno nuevo de la 3080 Ti, comprobar que `Round 0 · Qwen Base` saque **`~38–42%`** en `gsm8k` (si saliese `< 20%`, añadir `--host-dtype fp32`).*
 
+**Resultado ejecutado en RTX 3080 Ti (12 GB, Windows `torch 2.5.1+cu124`, `bf16 + SDPA`, `E:/neurosym-runs/v2-m2-qwen15-gsm8k-3n`, 07/12/2026):**
+- **Base (R0):** `gsm8k` reservado `59/150 (39.33%, avg_len 48.5)` | holdout `29/80 (36.25%)` | `C` `250/250 (100.0%)`.
+- **Noche 1 (`w*=12, s*=0.8`, aceptada):** `life` greedy `173/400 (43.3%)` → `kept 354/400`; `gsm8k` holdout **`36.25% → 48.75% (+12.50 pts)`**; `gsm8k` reservado **`61/150 (40.67%, +2, avg_len 55.2)`**; `C` **`250/250 (100.0%)`**.
+- **Noche 2 (`w*=10, s*=0.8`, aceptada, `5/6` abortos):** `life` greedy saltó a **`199/400 (49.8%, +26)`**; `gsm8k` holdout `48.75% → 51.25% (+2.50 pts)`; `gsm8k` reservado **`57/150 (38.00%, −2, avg_len 57.4)`**; `C` **`250/250 (100.0%)`**.
+- **Noche 3 (rechazada, `8/8` abortos):** `life` greedy `200/400 (50.0%)`; `gsm8k` holdout `51.25%`; reservado sin cambio (`57/150`, `C 250/250`).
+- **Lectura:** cero olvido en `C` (`100%`) y ganancia real en Noche 1, pero apilar una 2ª/3ª colonia sobre el **mismo benchmark** y las **mismas 400 preguntas `life`** bajo el mismo techo `layer_cap=1.0` satura (`norm 0.48 → 0.31–0.33`) y sufre *selection overfitting* al reutilizar las mismas 80 preguntas de holdout. Para escalar más allá de Noche 1 hace falta o atacar dominios distintos (Experimento 2 / M0), o renovar el slice `life` por noche / exigir margen mínimo en holdout.
+- **Arreglos de infraestructura incluidos en `benchmark_loop.py`:** deduplicación de `round_list` en `ensure_teacher_traces`, `screen_top_worlds_surrogate` por chunks de 32 preguntas reutilizando tensores GPU (corrige OOM en 12 GB), y perfil 12 GB sin paginación WDDM (`teacher_bs=12`, `eval_bs=32`, `margin_bs=16`, `day_q_chunk=4`, `proj_chunk=8`, `offload_sleep=True`) con logs de progreso.
+
 #### Experimento 2 · Ciclo multi-benchmark completo en `Qwen-1.5B` (`linear_cot → arc_challenge → gsm8k + C`)
 Verifica escalado simultáneo multi-tarea en `1.5B` ya con el arreglo de refresco de `cur_hold_scores` + `repetition_penalty=1.0` + `margin_tau=1.0`:
 ```bash

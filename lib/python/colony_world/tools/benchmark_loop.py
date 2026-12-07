@@ -59,9 +59,12 @@ def _gpu_profile(dev, model_params_b: float = 0.5, is_fp32: bool = False):
                     margin_bs=48 if model_params_b < 2.0 else 24, day_q_chunk=16 if model_params_b < 2.0 else 8,
                     proj_chunk=32 if model_params_b < 2.0 else 16, teacher_bs=64, offload_3b=False, offload_sleep=False)
     if vram_gb >= 11.0:  # RTX 3080 Ti / 3060 12GB / 4070+
-        return dict(vram_gb=vram_gb, eval_bs=64 if model_params_b < 2.0 else 32, exact_bs=128,
-                    margin_bs=32 if model_params_b < 2.0 else 16, day_q_chunk=12 if model_params_b < 2.0 else 6,
-                    proj_chunk=24 if model_params_b < 2.0 else 12, teacher_bs=40, offload_3b=False, offload_sleep=(model_params_b >= 2.5 or is_fp32))
+        # Keep peak VRAM < 8 GB on 12 GB cards (Qwen2.5 152k vocab prefill logits + Windows WDDM headroom)
+        is_mid = (model_params_b >= 1.2)
+        return dict(vram_gb=vram_gb, eval_bs=32 if is_mid else 64, exact_bs=128,
+                    margin_bs=16 if is_mid else 32, day_q_chunk=4 if is_mid else 12,
+                    proj_chunk=8 if is_mid else 24, teacher_bs=12, offload_3b=False,
+                    offload_sleep=(is_mid or is_fp32))
     # 8 GB class (RTX 4060 Laptop / 3070)
     if model_params_b >= 1.2 and is_fp32:  # Qwen-1.5B fp32 = 6.2 GB weights -> keep KV batches compact
         return dict(vram_gb=vram_gb, eval_bs=16, exact_bs=32, margin_bs=6, day_q_chunk=3,
@@ -227,9 +230,9 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
     if not teacher_spec:
         return {}
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Group benchmarks by teacher model path so each teacher loads at most once
+    # Group unique benchmarks by teacher model path so each teacher loads at most once
     by_model = {}
-    for b_name in round_list:
+    for b_name in dict.fromkeys(round_list):
         t_path = teacher_spec.get(b_name) or teacher_spec.get("*")
         if t_path:
             by_model.setdefault(t_path, []).append(b_name)
@@ -349,10 +352,13 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                     msgs = [{"role": "user", "content": t["prompt"]}]
                     txt_p = tok_t.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
                     prompts.append(tok_t.encode(txt_p, add_special_tokens=False))
-                rows = []
+                # Length-bucket prompts to avoid padding short problems to the longest outlier
+                order = sorted(range(len(tasks)), key=lambda i: len(prompts[i]))
+                rows = [None] * len(tasks)
                 n_ok = 0
-                for i0 in range(0, len(tasks), bs):
-                    b = prompts[i0:i0 + bs]
+                for b_idx, i0 in enumerate(range(0, len(tasks), bs)):
+                    idxs = order[i0:i0 + bs]
+                    b = [prompts[i] for i in idxs]
                     mx = max(len(x) for x in b)
                     inp = torch.full((len(b), mx), tok_t.pad_token_id, dtype=torch.long, device=dev0)
                     attn = torch.zeros_like(inp)
@@ -365,8 +371,7 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                             do_sample=False, repetition_penalty=1.0,
                             eos_token_id=tok_t.eos_token_id, pad_token_id=tok_t.pad_token_id,
                         )
-                    for j in range(len(b)):
-                        qi = i0 + j
+                    for j, qi in enumerate(idxs):
                         seq = out[j, mx:].tolist()
                         hit_eos = tok_t.eos_token_id in seq
                         if hit_eos:
@@ -374,7 +379,11 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                         txt = tok_t.decode(seq, skip_special_tokens=True).strip()
                         ok = hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"])
                         n_ok += int(ok)
-                        rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
+                        rows[qi] = dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt)
+                    done_n = i0 + len(b)
+                    if (b_idx + 1) % 5 == 0 or done_n == len(tasks):
+                        log(f"    [Teacher {m_tag} {b_name}] {done_n}/{len(tasks)} "
+                            f"({n_ok} ok, {time.time()-tb:.1f}s)")
                 json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
                 log(f"  [Teacher gen] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
                     f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
@@ -509,7 +518,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                     hits_by_q[qi] = n_hits_clean
             else:
                 q_chunk = max(4, prof["day_q_chunk"])
-                for i0 in range(0, len(fail_qs), q_chunk):
+                ts0 = time.time()
+                for c_idx, i0 in enumerate(range(0, len(fail_qs), q_chunk)):
                     chunk_q = fail_qs[i0:i0 + q_chunk]
                     b = [enc[qi] for qi in chunk_q]
                     st_b = [starts_rel[qi] for qi in chunk_q]
@@ -554,6 +564,9 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     seen_s.add(key)
                                     verified_onpolicy.append((qi, seq))
                         hits_by_q[qi] = n_hits_clean
+                    done_q = i0 + len(chunk_q)
+                    if log is not None and ((c_idx + 1) % 10 == 0 or done_q == len(fail_qs)):
+                        log(f"    [Day sample] {done_q}/{len(fail_qs)} failed qs ({len(verified_onpolicy)} cands, {time.time()-ts0:.1f}s)")
 
         # 3. Teacher rescue + task-agnostic student dialect projection!
         # Note: if in-process vLLM is resident, generate teacher projections BEFORE shutting down vLLM,
@@ -659,7 +672,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     cand_pool_teacher.append((qi, seq, "proj"))
                     else:
                         p_chunk = prof["proj_chunk"]
-                        for i0 in range(0, len(rem_qs), p_chunk):
+                        tp0 = time.time()
+                        for c_idx, i0 in enumerate(range(0, len(rem_qs), p_chunk)):
                             chunk_q = rem_qs[i0:i0 + p_chunk]
                             b = [rew_enc[qi] for qi in chunk_q]
                             mx = max(len(x) for x in b)
@@ -707,6 +721,9 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     txt = tok.decode(seq, skip_special_tokens=True)
                                     if verify_answer(txt, t["answer"], t["verifier"]):
                                         cand_pool_teacher.append((qi, seq, "proj"))
+                            done_p = i0 + len(chunk_q)
+                            if log is not None and ((c_idx + 1) % 5 == 0 or done_p == len(rem_qs)):
+                                log(f"    [Day proj] {done_p}/{len(rem_qs)} teacher qs ({len(cand_pool_teacher)} cands, {time.time()-tp0:.1f}s)")
 
         # Shut down in-process vLLM & bring PyTorch student back to GPU for exact batched margin scoring
         if vllm_sess is not None:
@@ -908,8 +925,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
 
 @torch.no_grad()
 def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: list, top_k: int = 3,
-                                safeguard_groups=()):
-    """Rank all W worlds in <0.2s using balanced surrogate net across active groups (5x faster Consolidate!).
+                                safeguard_groups=(), preloaded=None, q_chunk: int = 32):
+    """Rank all W worlds in <0.3s (<0.5GB peak VRAM) using chunked balanced surrogate net across active groups.
 
     When `safeguard_groups` (e.g. `('C',)`) is specified, positive rescues on safeguard groups do NOT boost
     world rank — only negative damages on safeguard groups are penalized (2x), keeping selection focused on
@@ -922,45 +939,57 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
         return list(range(min(top_k, W))), [0.0] * W
     nd, wi = colony.node[idx], colony.wid[idx]
     lay = nd // H
-    seq_idx = rpool["seq_idx"].to(dev)
-    G_gpu = rpool["G"].view(rpool["G"].shape[0], L * H).to(dev)
-    X_gpu = rpool["X"].to(dev)
-    Z_gpu = rpool["Z"].to(dev) if rpool.get("Z") is not None else None
-    m0_gpu = rpool["m0"].to(dev)
+    if preloaded is not None:
+        seq_idx, G_gpu, X_gpu, Z_gpu, m0_gpu = preloaded
+    else:
+        seq_idx = rpool["seq_idx"].to(dev)
+        G_gpu = rpool["G"].view(rpool["G"].shape[0], L * H).to(dev)
+        X_gpu = rpool["X"].to(dev)
+        Z_gpu = rpool["Z"].to(dev) if rpool.get("Z") is not None else None
+        m0_gpu = rpool["m0"].to(dev)
 
     sg_set = set(safeguard_groups or ())
     score_w = torch.zeros(W, device=dev)
     n_g = 0
+    Kmax = seq_idx.shape[1]
     for g in active_groups:
         q_ix = rpool["group_idx"].get(g, [])
         if not q_ix:
             continue
-        qs_t = torch.tensor(q_ix, dtype=torch.long, device=dev)
-        Sg = seq_idx[qs_t]
-        okg = Sg >= 0
-        flat_s = Sg[okg]
-        step_q_g = torch.arange(len(q_ix), device=dev)[:, None].expand_as(Sg)[okg]
-        xs = X_gpu[flat_s][:, nd].float().T
-        zs = Z_gpu[flat_s][:, lay, :].float().transpose(0, 1) if (Z_gpu is not None and colony.Kg > 0) else None
-        a_q, _ = colony.forward_steps(idx, xs, zs, step_q_idx=step_q_g, return_cache=False)
-        sc, _, _ = density_preserving_scales(
-            a_q, nd, wi, W, L, H, colony.cfg.node_cap,
-            colony.cfg.budget_mode, colony.cfg.layer_cap, colony.cfg.global_cap,
-        )
-        Gs = G_gpu[flat_s][:, nd].float().T
-        sh_f = torch.zeros(W, len(flat_s), device=dev).index_add_(0, wi, colony.cfg.f_scale * a_q * sc * Gs)
-        shk = torch.zeros(W, len(q_ix), Sg.shape[1], device=dev)
-        shk[:, okg] = sh_f
-        mk = m0_gpu[Sg.clamp_min(0)].unsqueeze(0).expand(W, -1, -1)
-        v, _, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, okg.unsqueeze(0).expand(W, -1, -1))
-        part = (((mk + shk) > 0).float() - (mk > 0).float()).masked_fill(~okg[None], 0.0).mean(dim=(1, 2))
+        v_sum = torch.zeros(W, device=dev)
+        dam_sum = torch.zeros(W, device=dev)
+        part_sum = torch.zeros(W, device=dev)
+        for q0 in range(0, len(q_ix), q_chunk):
+            sub_q = q_ix[q0:q0 + q_chunk]
+            qs_t = torch.tensor(sub_q, dtype=torch.long, device=dev)
+            Sg = seq_idx[qs_t]
+            okg = Sg >= 0
+            flat_s = Sg[okg]
+            if len(flat_s) == 0:
+                continue
+            step_q_g = torch.arange(len(sub_q), device=dev)[:, None].expand_as(Sg)[okg]
+            xs = X_gpu[flat_s][:, nd].float().T
+            zs = Z_gpu[flat_s][:, lay, :].float().transpose(0, 1) if (Z_gpu is not None and colony.Kg > 0) else None
+            a_q, _ = colony.forward_steps(idx, xs, zs, step_q_idx=step_q_g, return_cache=False)
+            sc, _, _ = density_preserving_scales(
+                a_q, nd, wi, W, L, H, colony.cfg.node_cap,
+                colony.cfg.budget_mode, colony.cfg.layer_cap, colony.cfg.global_cap,
+            )
+            Gs = G_gpu[flat_s][:, nd].float().T
+            sh_f = torch.zeros(W, len(flat_s), device=dev).index_add_(0, wi, colony.cfg.f_scale * a_q * sc * Gs)
+            shk = torch.zeros(W, len(sub_q), Kmax, device=dev)
+            shk[:, okg] = sh_f
+            mk = m0_gpu[Sg.clamp_min(0)].unsqueeze(0).expand(W, -1, -1)
+            v, _, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, okg.unsqueeze(0).expand(W, -1, -1))
+            v_sum += v.sum(dim=1)
+            dam_sum += v.clamp_max(0.0).sum(dim=1)
+            part_sum += (((mk + shk) > 0).float() - (mk > 0).float()).masked_fill(~okg[None], 0.0).sum(dim=(1, 2))
         if g in sg_set:
             # Penalty-only safeguard: penalize damages (< 0), ignore positive rescues on C!
-            dam_only = v.clamp_max(0.0).mean(dim=1)
-            score_w += 2.0 * dam_only
+            score_w += 2.0 * (dam_sum / len(q_ix))
         else:
             n_g += 1
-            score_w += v.mean(dim=1) + 0.25 * part
+            score_w += (v_sum / len(q_ix)) + 0.25 * (part_sum / (len(q_ix) * Kmax))
 
     scores = (score_w / max(n_g, 1)).cpu().tolist()
     ranked = sorted(range(W), key=lambda w: scores[w], reverse=True)
@@ -1304,9 +1333,10 @@ def main():
                     f"alive={stats['alive']:.0f} net={stats['net']:+.2f} "
                     f"norm={stats['mean_layer_norm']:.2f} bus={stats['bus_credit_abs']:.2f}")
 
-        # Fast surrogate pre-screen (<0.2s) to select top-K candidate worlds before exact holdout verify!
+        # Fast chunked surrogate pre-screen (<0.3s, reuses GPU pool tensors with zero duplication)
         top_ws, sur_scores = screen_top_worlds_surrogate(
             colony, rpool, active_groups, top_k=a.top_k_verify, safeguard_groups=sg_grps,
+            preloaded=(seq_idx, G_gpu, X_gpu, Z_gpu, seq_m[0]),
         )
 
         del seq_idx, G_gpu, X_gpu, Z_gpu, seq_m
