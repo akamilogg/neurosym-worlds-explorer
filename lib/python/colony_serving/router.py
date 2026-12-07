@@ -175,9 +175,10 @@ class HostMidLayerEncoder:
         pos_emb = self.rotary_emb(h, pos_ids) if self.rotary_emb is not None else None
         for layer in self.layers:
             if pos_emb is not None:
-                h = layer(h, attention_mask=mask, position_ids=pos_ids, position_embeddings=pos_emb)[0]
+                out = layer(h, attention_mask=mask, position_ids=pos_ids, position_embeddings=pos_emb)
             else:
-                h = layer(h, attention_mask=mask, position_ids=pos_ids)[0]
+                out = layer(h, attention_mask=mask, position_ids=pos_ids)
+            h = out[0] if isinstance(out, tuple) else out
 
         m_f = attention_mask.float().unsqueeze(-1)
         mean_h = (h.float() * m_f).sum(dim=1) / m_f.sum(dim=1).clamp_min(1.0)

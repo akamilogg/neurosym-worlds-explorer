@@ -9,13 +9,16 @@ Linux vLLM workers when registered via `[project.entry-points."vllm.general_plug
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
+import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -703,37 +706,306 @@ class ColonyHFEngine:
 
 
 # ---------------------------------------------------------------------------
+# Multiprocess vLLM Request-ID Routing Protocol (`X-Request-Id` over ZMQ!)
+# ---------------------------------------------------------------------------
+
+_REQ_ID_RE = re.compile(r"col\|([^|]*)\|([^|]*)\|([^|]*)\|([A-Za-z0-9_-]+)")
+
+
+def encode_colony_request_id(
+    colony_id: Optional[str],
+    f_scale: float = 1.0,
+    start_pos: int = 0,
+    req_uid: Optional[str] = None,
+) -> str:
+    """Encode routing decision into a vLLM-safe `X-Request-Id` propagated intact through ZMQ to workers."""
+    cid = "none" if colony_id is None else str(colony_id)
+    uid = req_uid or uuid.uuid4().hex[:10]
+    return f"col|{cid}|{float(f_scale):.4g}|{int(start_pos)}|{uid}"
+
+
+def parse_colony_request_id(req_id: str) -> Optional[Tuple[Optional[str], float, int]]:
+    """Extract `(colony_id, f_scale, start_pos)` from any vLLM `request_id` (including `chatcmpl-col|...`)."""
+    m = _REQ_ID_RE.search(str(req_id))
+    if not m:
+        return None
+    raw_cid, raw_fs, raw_st, _ = m.groups()
+    cid_low = raw_cid.strip().lower()
+    cid: Optional[str] = None if cid_low in ("", "none", "base", "clean") else raw_cid.strip()
+    try:
+        fs = float(raw_fs)
+    except ValueError:
+        fs = 0.0 if cid is None else 1.0
+    try:
+        st = int(raw_st)
+    except ValueError:
+        st = 0
+    return (cid, fs, st)
+
+
+class VLLMHTTPProxyEngine:
+    """OpenAI proxy engine that runs our System 1 Router & admin API in front of a real `vllm serve` process.
+
+    Propagates per-request routing decisions to vLLM's GPU worker via the standard `X-Request-Id` header
+    (zero vLLM fork required!), supports both non-streaming and real-time SSE `stream=true` passthrough,
+    and always enforces `repetition_penalty=1.0` for exact parity!
+    """
+
+    def __init__(
+        self,
+        vllm_base_url: str,
+        registry: ColonyRegistry,
+        router: ColonyRouter,
+        *,
+        vllm_model: str,
+        timeout_s: float = 120.0,
+        tokenizer: Optional[Any] = None,
+    ):
+        self.base_url = str(vllm_base_url).rstrip("/")
+        self.registry = registry
+        self.router = router
+        self.vllm_model = str(vllm_model)
+        self.timeout_s = float(timeout_s)
+        self.tok = tokenizer
+
+    def _compute_start_pos(self, req: Dict[str, Any]) -> int:
+        if "start_pos" in req:
+            return int(req["start_pos"])
+        msgs = req.get("messages")
+        if msgs and msgs[0].get("role") == "system" and self.tok is not None and hasattr(self.tok, "apply_chat_template"):
+            try:
+                sys_ids = self.tok.apply_chat_template([msgs[0]], tokenize=True, add_generation_prompt=False)
+                return len(sys_ids)
+            except Exception:
+                return 0
+        return 0
+
+    def _route_req(self, req: Dict[str, Any]) -> Tuple[RouteDecision, str, int]:
+        cid_req = req.get("colony_id")
+        if cid_req is None and req.get("colony_ids"):
+            cids_list = [str(c).strip() for c in req["colony_ids"] if str(c).strip()]
+            cid_req = "+".join(cids_list) if cids_list else None
+
+        if "messages" in req:
+            dec = self.router.route_messages(
+                req["messages"],
+                model=req.get("model"),
+                colony_id=cid_req,
+                f_scale=req.get("f_scale"),
+                req_id=req.get("req_id"),
+                prev_colony_id=req.get("prev_colony_id"),
+                registry=self.registry,
+            )
+        else:
+            dec = self.router.route(
+                str(req.get("prompt", "")),
+                model=req.get("model"),
+                colony_id=cid_req,
+                f_scale=req.get("f_scale"),
+                req_id=req.get("req_id"),
+                registry=self.registry,
+            )
+        st_pos = self._compute_start_pos(req)
+        x_req_id = encode_colony_request_id(dec.colony_id, dec.f_scale, st_pos, req.get("req_id"))
+        return dec, x_req_id, st_pos
+
+    def _build_payload(self, req: Dict[str, Any], *, max_new_tokens: int, temperature: float, stream: bool,
+                       x_req_id: Optional[str] = None) -> Dict[str, Any]:
+        msgs = req.get("messages")
+        if not msgs:
+            msgs = [{"role": "user", "content": str(req.get("prompt", ""))}]
+        payload: Dict[str, Any] = {
+            "model": self.vllm_model,
+            "messages": msgs,
+            "max_tokens": int(max_new_tokens),
+            "temperature": float(temperature),
+            "repetition_penalty": 1.0,
+            "stream": bool(stream),
+        }
+        if x_req_id is not None:
+            payload["request_id"] = x_req_id
+        return payload
+
+    def _call_one(self, req: Dict[str, Any], *, max_new_tokens: int, temperature: float) -> GenerationResult:
+        t0 = time.perf_counter()
+        dec, x_req_id, _ = self._route_req(req)
+        payload = self._build_payload(req, max_new_tokens=max_new_tokens, temperature=temperature,
+                                      stream=False, x_req_id=x_req_id)
+        http_req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Request-Id": x_req_id},
+            method="POST",
+        )
+        with urllib.request.urlopen(http_req, timeout=self.timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        return GenerationResult(
+            req_id=x_req_id,
+            text=text,
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            route=dec,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    def generate_batch(
+        self,
+        requests: Sequence[Dict[str, Any]],
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> List[GenerationResult]:
+        """Dispatch a batch concurrently to `vllm serve` (vLLM's own continuous batcher coalesces them on GPU!)."""
+        if not requests:
+            return []
+        if len(requests) == 1:
+            return [self._call_one(requests[0], max_new_tokens=max_new_tokens, temperature=temperature)]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(requests)) as ex:
+            futs = [
+                ex.submit(self._call_one, r, max_new_tokens=max_new_tokens, temperature=temperature)
+                for r in requests
+            ]
+            return [f.result() for f in futs]
+
+    def generate_stream(
+        self,
+        request: Dict[str, Any],
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> Iterator[Dict[str, Any]]:
+        """Passthrough real-time SSE token streaming from `vllm serve` with `X-Request-Id` colony header."""
+        t0 = time.perf_counter()
+        dec, x_req_id, _ = self._route_req(request)
+        payload = self._build_payload(request, max_new_tokens=max_new_tokens, temperature=temperature,
+                                      stream=True, x_req_id=x_req_id)
+        http_req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Request-Id": x_req_id},
+            method="POST",
+        )
+        n_comp = 0
+        finish_reason = "stop"
+        with urllib.request.urlopen(http_req, timeout=self.timeout_s) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("data: "):
+                    continue
+                body_s = line[6:].strip()
+                if body_s == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(body_s)
+                except Exception:
+                    continue
+                ch0 = (ev.get("choices") or [{}])[0]
+                delta = (ch0.get("delta") or {}).get("content")
+                if ch0.get("finish_reason"):
+                    finish_reason = str(ch0["finish_reason"])
+                if delta:
+                    n_comp += 1
+                    yield dict(req_id=x_req_id, delta=delta, token_id=-1, step=n_comp - 1, route=dec, done=False)
+        yield dict(
+            req_id=x_req_id,
+            delta="",
+            done=True,
+            finish_reason=finish_reason,
+            prompt_tokens=0,
+            completion_tokens=n_comp,
+            route=dec,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Native vLLM General Plugin Entrypoint (`[project.entry-points."vllm.general_plugins"]`)
 # ---------------------------------------------------------------------------
 
 class ColonyVLLMBridge:
     """Process-global bridge holding the worker's `ColonyRegistry` and per-request colony routing map.
 
-    Inside a vLLM worker process on Linux (RTX 3080 Ti / 3090):
-      1. `register_vllm_colony_plugin()` installs a post-load hook on vLLM's model loader that calls
-         `patch_model_for_colonies(model)` and builds a TP-aware `ColonyRegistry`.
-      2. If `VLLM_COLONY_DIR` is set in the environment, all `.colony` subdirectories are auto-registered.
-      3. Per-step `ModelRunner` execution activates `colony_forward_context(registry, meta=...)` using
-         per-request `colony_id` assignments mapped from `req_id -> (colony_id, f_scale, start_pos)`.
+    Inside a vLLM worker process on Linux (RTX 3080 Ti / 3090 / WSL2):
+      1. `register_vllm_colony_plugin()` hooks `model_loader.get_model` -> calls `patch_model_for_colonies(model)`
+         and builds a TP-aware `ColonyRegistry` preloading bundles from `VLLM_COLONY_DIR`.
+      2. Supports BOTH:
+         - In-process routing via `bind_request(req_id, colony_id, ...)` / `VLLM_DEFAULT_COLONY`, AND
+         - Multiprocess `vllm serve` routing via structured `X-Request-Id` (`col|<cid>|<f_scale>|<start>|<uid>`)
+           propagated automatically by vLLM through ZMQ to `GPUModelRunner.execute_model`!
+      3. Handles **chunked prefill** and **Automatic Prefix Caching (APC)** accurately by tracking per-request
+         `(prompt_len, num_computed_tokens)` so intermediate prefill chunks never latch prematurely or trigger
+         decode recurrence!
+      4. Supports lazy hot-load from `VLLM_COLONY_DIR` if a newly deployed `.colony` arrives in `X-Request-Id`.
     """
 
     def __init__(self):
         self.registry: Optional[ColonyRegistry] = None
         self.req_routes: Dict[str, Tuple[Optional[str], float, int]] = {}
+        self.req_prompt_lens: Dict[str, int] = {}
+        self.req_computed_tokens: Dict[str, int] = {}
         self.default_colony_id: Optional[str] = os.environ.get("VLLM_DEFAULT_COLONY") or None
         self.default_f_scale: float = float(os.environ.get("VLLM_DEFAULT_F_SCALE", "1.0"))
+        self.colony_root_dir: Optional[Path] = (
+            Path(os.environ["VLLM_COLONY_DIR"].strip())
+            if os.environ.get("VLLM_COLONY_DIR", "").strip()
+            else None
+        )
         self._installed = False
+
+    def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
+        """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
+        if colony_id is None or self.registry is None or self.registry.has(colony_id):
+            return colony_id
+        if self.colony_root_dir is None or not self.colony_root_dir.is_dir():
+            return colony_id
+        # Handle inline stacks (`c1+c2`) by loading any missing members first
+        parts = [p.split("@", 1)[0].strip() for p in colony_id.split("+") if p.strip()]
+        for part in parts:
+            if self.registry.has(part):
+                continue
+            for cand in (self.colony_root_dir / part, self.colony_root_dir / f"{part}.colony"):
+                if cand.is_dir() and (cand / "manifest.json").exists():
+                    try:
+                        self.registry.register(cand, colony_id=part)
+                        log.info("colony_serving: lazy hot-loaded %r from %s", part, cand)
+                        break
+                    except Exception as e:
+                        log.warning("colony_serving: failed lazy hot-load of %s: %s", cand, e)
+        return colony_id
+
+    def resolve_request_route(self, req_id: str) -> Tuple[Optional[str], float, int]:
+        """Resolve `(colony_id, f_scale, start_pos)` from explicit binding, `X-Request-Id` protocol, or default."""
+        rid = str(req_id)
+        if rid in self.req_routes:
+            return self.req_routes[rid]
+        parsed = parse_colony_request_id(rid)
+        if parsed is not None:
+            cid, fs, st = parsed
+            self._maybe_lazy_load_colony(cid)
+            if cid is not None and self.registry is not None and not self.registry.has(cid):
+                log.warning("colony_serving: unknown colony %r in req_id=%s -> clean host fallback", cid, rid)
+                cid, fs = None, 0.0
+            self.req_routes[rid] = (cid, fs, st)
+            return (cid, fs, st)
+        return (self.default_colony_id, self.default_f_scale, 0)
 
     def bind_request(self, req_id: str, colony_id: Optional[str], f_scale: Optional[float] = None, start_pos: int = 0):
         fs = self.default_f_scale if f_scale is None else float(f_scale)
+        self._maybe_lazy_load_colony(colony_id)
         self.req_routes[str(req_id)] = (colony_id, fs, int(start_pos))
         if self.registry is not None:
             self.registry.alloc_request(str(req_id), colony_id)
 
     def release_request(self, req_id: str):
-        self.req_routes.pop(str(req_id), None)
+        rid = str(req_id)
+        self.req_routes.pop(rid, None)
+        self.req_prompt_lens.pop(rid, None)
+        self.req_computed_tokens.pop(rid, None)
         if self.registry is not None:
-            self.registry.free_request(str(req_id))
+            self.registry.free_request(rid)
 
     def init_for_model(self, model: nn.Module, *, tp_rank: int = 0, tp_size: int = 1) -> ColonyRegistry:
         L, H, d_model = infer_host_dimensions(model)
@@ -752,6 +1024,7 @@ class ColonyVLLMBridge:
         colony_dir = os.environ.get("VLLM_COLONY_DIR", "").strip()
         if colony_dir:
             root = Path(colony_dir)
+            self.colony_root_dir = root
             if (root / "manifest.json").exists():
                 reg.register(root)
             elif root.is_dir():
@@ -766,27 +1039,59 @@ class ColonyVLLMBridge:
 
     def build_step_metadata(
         self,
-        req_token_spans: Sequence[Tuple[str, int, bool]],
+        req_token_spans: Sequence[Tuple[Any, ...]],
         device: torch.device,
     ) -> ColonyBatchMetadata:
-        """Build flat ragged `ColonyBatchMetadata` from a vLLM step's `(req_id, num_scheduled_tokens, is_decode)`."""
+        """Build flat ragged `ColonyBatchMetadata` supporting BOTH simple 3-tuples and chunked-prefill 5-tuples!
+
+        Accepted span formats:
+          - 3-tuple: `(req_id, num_scheduled_tokens, is_decode)`
+          - 5-tuple: `(req_id, num_scheduled_tokens, num_computed_before, prompt_len, is_decode)`
+            Correctly computes absolute token positions `pos0 + j >= start_pos` across chunked prefill & APC,
+            and sets `req_last_tok_idx` ONLY when the step reaches the end of the prompt or is a decode step!
+        """
         tok_cids: List[Optional[str]] = []
         tok_rids: List[str] = []
         act_list: List[bool] = []
         fsc_list: List[float] = []
         req_is_decode: Dict[str, bool] = {}
         req_last_idx: Dict[str, int] = {}
+        all_act = True
         offset = 0
-        for rid, n_tok, is_dec in req_token_spans:
-            cid, fs, st = self.req_routes.get(rid, (self.default_colony_id, self.default_f_scale, 0))
-            req_is_decode[rid] = bool(is_dec)
-            req_last_idx[rid] = offset + n_tok - 1
+
+        for span in req_token_spans:
+            if len(span) == 3:
+                rid, n_tok, is_dec = str(span[0]), int(span[1]), bool(span[2])
+                pos0 = 0
+                should_latch = True
+            else:
+                rid = str(span[0])
+                n_tok = int(span[1])
+                pos0 = int(span[2])
+                prompt_len = int(span[3])
+                is_dec = bool(span[4])
+                # Latch recurrent top_down bus ONLY at the final prefill chunk or during decode!
+                should_latch = is_dec or (prompt_len <= 0) or ((pos0 + n_tok) >= prompt_len)
+
+            cid, fs, st = self.resolve_request_route(rid)
+            if self.registry is not None and rid not in self.registry._req_states:
+                self.registry.alloc_request(rid, cid)
+
+            req_is_decode[rid] = is_dec
+            if should_latch:
+                req_last_idx[rid] = offset + n_tok - 1
+
             for t in range(n_tok):
+                abs_pos = pos0 + t
+                is_act = is_dec or (abs_pos >= st)
+                if not is_act:
+                    all_act = False
                 tok_cids.append(cid)
                 tok_rids.append(rid)
-                act_list.append(bool(is_dec) or (t >= st))
+                act_list.append(is_act)
                 fsc_list.append(float(fs))
             offset += n_tok
+
         return ColonyBatchMetadata(
             token_colony_ids=tok_cids,
             token_req_ids=tok_rids,
@@ -794,7 +1099,75 @@ class ColonyVLLMBridge:
             token_f_scales=torch.tensor(fsc_list, dtype=torch.float32, device=device),
             req_is_decode=req_is_decode,
             req_last_tok_idx=req_last_idx,
+            all_active=all_act,
         )
+
+    def extract_v1_step_spans(self, runner: Any, scheduler_output: Any) -> List[Tuple[str, int, int, int, bool]]:
+        """Extract exact `(req_id, n_tok, pos0, prompt_len, is_decode)` from vLLM V1 `scheduler_output` + `input_batch`.
+
+        Handles chunked prefill, Automatic Prefix Caching (APC), and finished-request cleanup safely across vLLM V1.
+        """
+        # 1. Record prompt lengths & initial computed offsets for newly arrived requests
+        for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            rid = str(getattr(nr, "req_id", ""))
+            if not rid:
+                continue
+            ptoks = getattr(nr, "prompt_token_ids", None)
+            if ptoks is not None:
+                self.req_prompt_lens[rid] = len(ptoks)
+            self.req_computed_tokens[rid] = int(getattr(nr, "num_computed_tokens", 0))
+
+        # 2. Update cached requests' computed offsets if provided by scheduler_output
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            if isinstance(cached, (list, tuple)):
+                for cr in cached:
+                    rid = str(getattr(cr, "req_id", ""))
+                    if rid and hasattr(cr, "num_computed_tokens"):
+                        self.req_computed_tokens[rid] = int(getattr(cr, "num_computed_tokens", 0))
+            else:
+                # vLLM v0.8+ CachedRequestData stores parallel lists `req_ids` and `num_computed_tokens`
+                c_rids = getattr(cached, "req_ids", None) or ()
+                c_comp = getattr(cached, "num_computed_tokens", None) or ()
+                for rid, ncomp in zip(c_rids, c_comp):
+                    self.req_computed_tokens[str(rid)] = int(ncomp)
+
+        # 3. Free finished requests
+        for fin_rid in getattr(scheduler_output, "finished_req_ids", ()) or ():
+            self.release_request(str(fin_rid))
+
+        # 4. Build ordered token spans matching vLLM's flat input tensor layout
+        num_sched = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+        input_batch = getattr(runner, "input_batch", None)
+        req_ids_order = list(getattr(input_batch, "req_ids", None) or num_sched.keys())
+        # Optional direct arrays on input_batch (if present, authoritative!)
+        ib_prompt_lens = getattr(input_batch, "num_prompt_tokens", None)
+        ib_computed = getattr(input_batch, "num_computed_tokens_cpu", None)
+        ib_id_to_idx = getattr(input_batch, "req_id_to_index", None) or {}
+
+        spans: List[Tuple[str, int, int, int, bool]] = []
+        for rid_raw in req_ids_order:
+            rid = str(rid_raw)
+            ntok = int(num_sched.get(rid_raw, num_sched.get(rid, 0)))
+            if ntok <= 0:
+                continue
+            ib_i = ib_id_to_idx.get(rid_raw, ib_id_to_idx.get(rid))
+            plen = self.req_prompt_lens.get(rid, 0)
+            pos0 = self.req_computed_tokens.get(rid, 0)
+            if ib_i is not None:
+                if ib_prompt_lens is not None and ib_i < len(ib_prompt_lens):
+                    plen = int(ib_prompt_lens[ib_i])
+                    self.req_prompt_lens[rid] = plen
+                if ib_computed is not None and ib_i < len(ib_computed):
+                    pos0 = int(ib_computed[ib_i])
+            if plen > 0:
+                is_dec = (pos0 >= plen)
+            else:
+                is_dec = (ntok == 1 and pos0 > 0)
+            spans.append((rid, ntok, pos0, plen, is_dec))
+            # Advance local computed counter for next step in case scheduler omits cached update
+            self.req_computed_tokens[rid] = pos0 + ntok
+        return spans
 
 
 GLOBAL_VLLM_BRIDGE = ColonyVLLMBridge()
@@ -804,7 +1177,7 @@ def register_vllm_colony_plugin() -> bool:
     """Entrypoint registered under `[project.entry-points."vllm.general_plugins"]`.
 
     Automatically discovered by vLLM on startup when `colony_serving` is installed (`pip install -e lib/python`).
-    Patches vLLM's model initialization safely (both V0 and V1 engines) without requiring any fork of vLLM.
+    Patches vLLM's model initialization and V1 GPUModelRunner safely without requiring any fork of vLLM.
     """
     if os.environ.get("VLLM_COLONY_ENABLED", "1") in ("0", "false", "False"):
         return False
@@ -842,45 +1215,72 @@ def register_vllm_colony_plugin() -> bool:
     except Exception as e:
         log.debug("colony_serving: vLLM model_loader hook skipped: %s", e)
 
-    # Hook vLLM V1 GPUModelRunner.execute_model (per-request heterogeneous continuous batching!)
+    # Hook vLLM V1 GPUModelRunner.load_model + execute_model (vLLM 0.8–0.14+ V1 engine!)
     try:
         from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+        orig_load_model = GPUModelRunner.load_model
         orig_exec = GPUModelRunner.execute_model
+
+        def _wrapped_load_model(self, *args, **kwargs):
+            ret = orig_load_model(self, *args, **kwargs)
+            tp_rank, tp_size = 0, 1
+            try:
+                from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+                tp_rank = int(get_tensor_model_parallel_rank())
+                tp_size = int(get_tensor_model_parallel_world_size())
+            except Exception:
+                pass
+            try:
+                model_obj = getattr(self, "model", None)
+                if model_obj is not None:
+                    reg = GLOBAL_VLLM_BRIDGE.init_for_model(model_obj, tp_rank=tp_rank, tp_size=tp_size)
+                    log.info(
+                        "colony_serving: patched vLLM V1 model %s (L=%d, H=%d, d=%d, tp=%d/%d, colonies=%d)",
+                        type(model_obj).__name__, reg.host_L, reg.host_H, reg.host_d_model,
+                        tp_rank, tp_size, len(reg.list_colonies()),
+                    )
+            except Exception as e:
+                log.warning("colony_serving: could not patch V1 model: %s", e)
+            return ret
+
+        _logged_active_cids: set = set()
 
         def _wrapped_execute_model(self, scheduler_output, *args, **kwargs):
             bridge = GLOBAL_VLLM_BRIDGE
             reg = bridge.registry
-            if reg is None or (not bridge.req_routes and bridge.default_colony_id is None):
+            if reg is None:
                 return orig_exec(self, scheduler_output, *args, **kwargs)
 
-            spans: List[Tuple[str, int, bool]] = []
+            spans: List[Tuple[str, int, int, int, bool]] = []
             try:
-                num_sched = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
-                req_ids_order = list(getattr(getattr(self, "input_batch", None), "req_ids", None) or num_sched.keys())
-                for rid in req_ids_order:
-                    ntok = int(num_sched.get(rid, 0))
-                    if ntok > 0:
-                        # In vLLM V1 continuous batching, decode steps schedule 1 token after prefill
-                        is_dec = (ntok == 1 and rid in reg._req_states)
-                        if rid not in reg._req_states:
-                            cid_r = bridge.req_routes.get(rid, (bridge.default_colony_id, bridge.default_f_scale, 0))[0]
-                            reg.alloc_request(rid, cid_r)
-                        spans.append((str(rid), ntok, is_dec))
-                # Free finished requests reported by scheduler_output
-                for fin_rid in getattr(scheduler_output, "finished_req_ids", ()) or ():
-                    bridge.release_request(str(fin_rid))
+                spans = bridge.extract_v1_step_spans(self, scheduler_output)
             except Exception as e:
                 log.debug("colony_serving: could not parse vLLM V1 scheduler_output: %s", e)
 
             if not spans:
                 return orig_exec(self, scheduler_output, *args, **kwargs)
+
+            # Check if ANY request in this step actually uses a colony (fast-path zero overhead when all None!)
             meta = bridge.build_step_metadata(spans, device=reg.device)
+            active_cids = {c for c in meta.token_colony_ids if c is not None}
+            if not active_cids:
+                return orig_exec(self, scheduler_output, *args, **kwargs)
+
+            new_cids = active_cids - _logged_active_cids
+            if new_cids:
+                _logged_active_cids.update(new_cids)
+                log.info(
+                    "colony_serving: ACTIVE GPU injection in vLLM V1 step (colonies=%s, n_tokens=%d, spans=%d)",
+                    sorted(new_cids), len(meta.token_colony_ids), len(spans),
+                )
+
             with colony_forward_context(reg, meta=meta):
                 return orig_exec(self, scheduler_output, *args, **kwargs)
 
+        GPUModelRunner.load_model = _wrapped_load_model
         GPUModelRunner.execute_model = _wrapped_execute_model
         patched_any = True
-        log.info("colony_serving: hooked vLLM V1 GPUModelRunner.execute_model")
+        log.info("colony_serving: hooked vLLM V1 GPUModelRunner.load_model & execute_model")
     except Exception as e:
         log.debug("colony_serving: vLLM V1 GPUModelRunner hook skipped: %s", e)
 

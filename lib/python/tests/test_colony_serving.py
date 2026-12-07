@@ -29,8 +29,11 @@ from colony_serving.vllm_plugin import (
     ColonyDownProjWrapper,
     ColonyVLLMBridge,
     DenseBatchPlan,
+    VLLMHTTPProxyEngine,
     colony_forward_context,
+    encode_colony_request_id,
     infer_host_dimensions,
+    parse_colony_request_id,
     patch_model_for_colonies,
     unpatch_model_for_colonies,
 )
@@ -1045,6 +1048,216 @@ class TestColonyServing(unittest.TestCase):
             reg.unregister("math_v1")
             dm_after = rtr.route("croissants", colony_id="auto", registry=reg)
             self.assertIsNone(dm_after.colony_id)
+
+    def test_16_multiprocess_request_id_protocol_and_lazy_hot_load(self):
+        """Verify `X-Request-Id` roundtrip (with vLLM `chatcmpl-` prefix) and lazy hot-load in worker bridge."""
+        rid_single = encode_colony_request_id("gsm8k_q15", f_scale=0.8, start_pos=12, req_uid="abc123")
+        self.assertEqual(parse_colony_request_id(rid_single), ("gsm8k_q15", 0.8, 12))
+        self.assertEqual(parse_colony_request_id(f"chatcmpl-{rid_single}"), ("gsm8k_q15", 0.8, 12))
+
+        rid_stack = encode_colony_request_id("arc_q05+gsm8k_q05", f_scale=1.0, start_pos=0, req_uid="stk99")
+        self.assertEqual(parse_colony_request_id(f"cmpl-{rid_stack}"), ("arc_q05+gsm8k_q05", 1.0, 0))
+
+        rid_clean = encode_colony_request_id(None, f_scale=0.0, start_pos=0, req_uid="cln00")
+        self.assertEqual(parse_colony_request_id(f"chatcmpl-{rid_clean}"), (None, 0.0, 0))
+        self.assertIsNone(parse_colony_request_id("chatcmpl-normal-uuid-without-colony"))
+
+        # Test lazy hot-load from VLLM_COLONY_DIR when a brand-new `.colony` arrives via X-Request-Id
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            export_colony_bundle(root / "fresh_v1.colony", "fresh_v1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases)
+            reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+            bridge = ColonyVLLMBridge()
+            bridge.registry = reg
+            bridge.colony_root_dir = root
+            self.assertFalse(reg.has("fresh_v1"))
+
+            vllm_rid = f"chatcmpl-{encode_colony_request_id('fresh_v1', 0.75, 4, 'z1')}"
+            cid, fs, st = bridge.resolve_request_route(vllm_rid)
+            self.assertEqual((cid, fs, st), ("fresh_v1", 0.75, 4))
+            self.assertTrue(reg.has("fresh_v1"))
+
+    def test_17_vllm_v1_chunked_prefill_apc_and_decode_exact_state(self):
+        """Verify chunked prefill (2 chunks) + APC `start_pos` + decode latch in `ColonyVLLMBridge`."""
+        from types import SimpleNamespace
+
+        L, H, d_model = 4, 32, 16
+        model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=91)
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=True, step_decay=0.5, seed=92)
+        with tempfile.TemporaryDirectory() as td:
+            bdir = export_colony_bundle(
+                Path(td) / "c1.colony", "c1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                pca_bases=pca_bases, f_scale=1.0, beta=0.04, dtype=torch.float32,
+            )
+            reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+            reg.register(bdir)
+            bridge = ColonyVLLMBridge()
+            bridge.registry = reg
+            patch_model_for_colonies(model)
+
+            rid = f"chatcmpl-{encode_colony_request_id('c1', 1.0, 2, 'chk1')}"
+            runner = SimpleNamespace(input_batch=SimpleNamespace(req_ids=[rid]))
+
+            try:
+                # Step 1: Prefill chunk 1 (tokens 0..2 of a 6-token prompt, start_pos=2 -> active=[F, F, T], NO latch!)
+                sched1 = SimpleNamespace(
+                    scheduled_new_reqs=[SimpleNamespace(req_id=rid, prompt_token_ids=[1, 2, 3, 4, 5, 6], num_computed_tokens=0)],
+                    scheduled_cached_reqs=None,
+                    num_scheduled_tokens={rid: 3},
+                    finished_req_ids=[],
+                )
+                spans1 = bridge.extract_v1_step_spans(runner, sched1)
+                self.assertEqual(spans1, [(rid, 3, 0, 6, False)])
+                meta1 = bridge.build_step_metadata(spans1, torch.device("cpu"))
+                self.assertEqual(meta1.token_active.tolist(), [False, False, True])
+                self.assertFalse(meta1.req_is_decode[rid])
+                self.assertNotIn(rid, meta1.req_last_tok_idx)  # Intermediate chunk MUST NOT latch td_state!
+                with torch.no_grad(), colony_forward_context(reg, meta=meta1):
+                    _ = model(torch.randn(3, d_model))
+                self.assertIsNone(reg.get_request_state(rid)["td_state"])
+
+                # Step 2: Prefill chunk 2 (tokens 3..5 -> active=[T, T, T], final chunk -> MUST latch td_state!)
+                sched2 = SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[rid], num_computed_tokens=[3]),
+                    num_scheduled_tokens={rid: 3},
+                    finished_req_ids=[],
+                )
+                spans2 = bridge.extract_v1_step_spans(runner, sched2)
+                self.assertEqual(spans2, [(rid, 3, 3, 6, False)])
+                meta2 = bridge.build_step_metadata(spans2, torch.device("cpu"))
+                self.assertEqual(meta2.token_active.tolist(), [True, True, True])
+                self.assertEqual(meta2.req_last_tok_idx[rid], 2)
+                with torch.no_grad(), colony_forward_context(reg, meta=meta2):
+                    _ = model(torch.randn(3, d_model))
+                td_after_prefill = reg.get_request_state(rid)["td_state"]
+                self.assertIsNotNone(td_after_prefill)
+
+                # Step 3: Decode token (pos 6 >= prompt_len 6 -> is_decode=True, updates td_state!)
+                sched3 = SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[rid], num_computed_tokens=[6]),
+                    num_scheduled_tokens={rid: 1},
+                    finished_req_ids=[],
+                )
+                spans3 = bridge.extract_v1_step_spans(runner, sched3)
+                self.assertEqual(spans3, [(rid, 1, 6, 6, True)])
+                meta3 = bridge.build_step_metadata(spans3, torch.device("cpu"))
+                self.assertTrue(meta3.req_is_decode[rid])
+                with torch.no_grad(), colony_forward_context(reg, meta=meta3):
+                    _ = model(torch.randn(1, d_model))
+                td_after_dec = reg.get_request_state(rid)["td_state"]
+                self.assertGreater(float((td_after_dec - td_after_prefill).abs().max()), 1e-6)
+
+                # Step 4: Finished request cleanup
+                sched4 = SimpleNamespace(scheduled_new_reqs=[], scheduled_cached_reqs=None, num_scheduled_tokens={}, finished_req_ids=[rid])
+                bridge.extract_v1_step_spans(runner, sched4)
+                self.assertIsNone(reg.get_request_state(rid))
+            finally:
+                unpatch_model_for_colonies(model)
+
+    def test_18_vllm_http_proxy_engine_and_sse_passthrough(self):
+        """End-to-end test: ColonyHTTPServer -> VLLMHTTPProxyEngine -> mock `vllm serve` (normal + SSE stream)."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        captured_headers = []
+        captured_payloads = []
+
+        class _MockVLLMHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                xrid = self.headers.get("X-Request-Id", "")
+                captured_headers.append(xrid)
+                captured_payloads.append(body)
+                parsed = parse_colony_request_id(f"chatcmpl-{xrid}")
+                cid_seen = parsed[0] if parsed else "MISSING"
+
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for piece in ("vllm:", str(cid_seen)):
+                        ev = {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    resp = {
+                        "id": f"chatcmpl-{xrid}",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": f"vllm:{cid_seen}"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                    }
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        mock_vllm = ThreadingHTTPServer(("127.0.0.1", 0), _MockVLLMHandler)
+        vllm_port = mock_vllm.server_address[1]
+        threading.Thread(target=mock_vllm.serve_forever, daemon=True).start()
+
+        L, H, d_model = 4, 32, 16
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model)
+        reg = ColonyRegistry("cpu", host_L=L, host_H=H, host_d_model=d_model)
+        rtr = ColonyRouter(min_confidence=0.15)
+        proxy = VLLMHTTPProxyEngine(f"http://127.0.0.1:{vllm_port}", reg, rtr, vllm_model="qwen05")
+        gw = ColonyHTTPServer(("127.0.0.1", 0), reg, rtr, engine=proxy, model_id="qwen05", max_batch_size=1, batch_wait_ms=0.0)
+        gw_port = gw.server_address[1]
+        threading.Thread(target=gw.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                bdir = export_colony_bundle(Path(td) / "gsm.colony", "gsm8k_v1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases, f_scale=0.8)
+                reg.register(bdir)
+
+                # 1. Non-streaming proxied call with explicit colony
+                r1 = urllib.request.Request(
+                    f"http://127.0.0.1:{gw_port}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "qwen05:gsm8k_v1",
+                        "messages": [{"role": "user", "content": "2+2?"}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(r1, timeout=5) as resp:
+                    b1 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(b1["choices"][0]["message"]["content"], "vllm:gsm8k_v1")
+                self.assertEqual(captured_payloads[0]["repetition_penalty"], 1.0)
+                self.assertEqual(parse_colony_request_id(captured_headers[0])[:2], ("gsm8k_v1", 0.8))
+
+                # 2. Streaming SSE passthrough with clean host (`none`)
+                r2 = urllib.request.Request(
+                    f"http://127.0.0.1:{gw_port}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "qwen05",
+                        "colony_id": "none",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(r2, timeout=5) as resp:
+                    raw_sse = resp.read().decode("utf-8")
+                lines = [ln for ln in raw_sse.splitlines() if ln.startswith("data: ")]
+                self.assertEqual(lines[-1], "data: [DONE]")
+                txt = "".join(json.loads(ln[6:])["choices"][0]["delta"].get("content", "") for ln in lines[:-1])
+                self.assertEqual(txt, "vllm:None")
+                self.assertIsNone(parse_colony_request_id(captured_headers[1])[0])
+        finally:
+            gw.shutdown()
+            gw.server_close()
+            mock_vllm.shutdown()
+            mock_vllm.server_close()
 
 
 if __name__ == "__main__":

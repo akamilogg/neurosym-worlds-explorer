@@ -29,7 +29,7 @@ import torch
 
 from .registry import ColonyRegistry
 from .router import ColonyRouter
-from .vllm_plugin import ColonyHFEngine, infer_host_dimensions
+from .vllm_plugin import ColonyHFEngine, VLLMHTTPProxyEngine, infer_host_dimensions
 
 
 @dataclass
@@ -522,6 +522,8 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="Colony Serving OpenAI-compatible HTTP gateway")
     ap.add_argument("--model", required=True, help="HF model path or repo id (e.g. ../../runs/.models/qwen05)")
+    ap.add_argument("--vllm-url", default="", help="Optional upstream `vllm serve` base URL (e.g. http://127.0.0.1:8001)")
+    ap.add_argument("--vllm-model", default="", help="Served model name expected by upstream vLLM (defaults to --model)")
     ap.add_argument("--colonies-dir", default="", help="Optional directory containing `.colony` bundle folders")
     ap.add_argument("--router", default="", help="Optional saved router.json path")
     ap.add_argument("--host", default="127.0.0.1")
@@ -532,48 +534,90 @@ def main():
     ap.add_argument("--dtype", default="auto", choices=("auto", "float32", "bfloat16", "float16"))
     a = ap.parse_args()
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dt_map = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
-    load_dt = dt_map[a.dtype] if a.dtype in dt_map else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
-
-    print(f"[colony_serving] Loading host {a.model} on {dev} ({load_dt})...", flush=True)
-    tok = AutoTokenizer.from_pretrained(a.model)
-    model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=load_dt).to(dev).eval()
-    L, H, d_model = infer_host_dimensions(model)
-
-    registry = ColonyRegistry(
-        device=dev, host_L=L, host_H=H, host_d_model=d_model, max_gpu_colonies=a.max_gpu_colonies
-    )
-    if a.colonies_dir:
-        root = Path(a.colonies_dir)
-        if (root / "manifest.json").exists():
-            m = registry.register(root)
-            print(f"  loaded colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
-        elif root.is_dir():
-            for sub in sorted(root.iterdir()):
-                if sub.is_dir() and (sub / "manifest.json").exists():
-                    m = registry.register(sub)
-                    print(f"  loaded colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     router = ColonyRouter.load(Path(a.router)) if a.router else ColonyRouter()
     model_id = Path(a.model).name
-    engine = ColonyHFEngine(model, tok, registry, router, model_id=model_id, device=dev)
-    srv = ColonyHTTPServer(
-        (a.host, a.port),
-        registry,
-        router,
-        engine=engine,
-        model_id=model_id,
-        max_batch_size=a.max_batch_size,
-        batch_wait_ms=a.batch_wait_ms,
-    )
-    print(
-        f"[colony_serving] Serving {model_id} (L={L}, H={H}, d={d_model}) on http://{a.host}:{a.port} "
-        f"(microbatch max={a.max_batch_size}, wait={a.batch_wait_ms}ms)",
-        flush=True,
-    )
+
+    if a.vllm_url:
+        # Multiprocess vLLM proxy mode: vLLM owns GPU inference; gateway owns System 1 Router & X-Request-Id dispatch!
+        cfg = AutoConfig.from_pretrained(a.model)
+        L = int(getattr(cfg, "num_hidden_layers"))
+        H = int(getattr(cfg, "intermediate_size"))
+        d_model = int(getattr(cfg, "hidden_size"))
+        tok = AutoTokenizer.from_pretrained(a.model)
+        registry = ColonyRegistry(
+            device="cpu", host_L=L, host_H=H, host_d_model=d_model,
+            max_gpu_colonies=a.max_gpu_colonies, preload_cpu=False,
+        )
+        registry.bind_router(router)
+        if a.colonies_dir:
+            root = Path(a.colonies_dir)
+            if (root / "manifest.json").exists():
+                m = registry.register(root)
+                print(f"  indexed colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
+            elif root.is_dir():
+                for sub in sorted(root.iterdir()):
+                    if sub.is_dir() and (sub / "manifest.json").exists():
+                        m = registry.register(sub)
+                        print(f"  indexed colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
+        # If any colony embeds a mid-layer routing signature, load a lightweight CPU copy for mid-layer encoding only if needed
+        mid_layers = [int(s["layer"]) for s in router._bundle_sigs.values() if s.get("layer", 0) > 0]
+        if mid_layers and router._encoder is None:
+            print(f"[colony_serving] Loading lightweight CPU encoder ({a.model}) for mid-layer System 1 routing...", flush=True)
+            enc_model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32).eval()
+            router.attach_mid_layer_encoder(enc_model, tok, target_layer=mid_layers[0])
+        vllm_model = a.vllm_model or a.model
+        engine = VLLMHTTPProxyEngine(a.vllm_url, registry, router, vllm_model=vllm_model, tokenizer=tok)
+        # vLLM itself runs continuous batching -> disable local micro-batch wait (batch_wait_ms=0)
+        srv = ColonyHTTPServer(
+            (a.host, a.port), registry, router, engine=engine, model_id=model_id,
+            max_batch_size=1, batch_wait_ms=0.0,
+        )
+        print(
+            f"[colony_serving] vLLM Proxy Gateway for {vllm_model} -> {a.vllm_url} "
+            f"(L={L}, H={H}, d={d_model}) listening on http://{a.host}:{a.port}",
+            flush=True,
+        )
+    else:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dt_map = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
+        load_dt = dt_map[a.dtype] if a.dtype in dt_map else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
+
+        print(f"[colony_serving] Loading host {a.model} on {dev} ({load_dt})...", flush=True)
+        tok = AutoTokenizer.from_pretrained(a.model)
+        model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=load_dt).to(dev).eval()
+        L, H, d_model = infer_host_dimensions(model)
+
+        registry = ColonyRegistry(
+            device=dev, host_L=L, host_H=H, host_d_model=d_model, max_gpu_colonies=a.max_gpu_colonies
+        )
+        if a.colonies_dir:
+            root = Path(a.colonies_dir)
+            if (root / "manifest.json").exists():
+                m = registry.register(root)
+                print(f"  loaded colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
+            elif root.is_dir():
+                for sub in sorted(root.iterdir()):
+                    if sub.is_dir() and (sub / "manifest.json").exists():
+                        m = registry.register(sub)
+                        print(f"  loaded colony {m['colony_id']} ({m['weights_bytes'] / 1024:.1f} KB)", flush=True)
+
+        engine = ColonyHFEngine(model, tok, registry, router, model_id=model_id, device=dev)
+        srv = ColonyHTTPServer(
+            (a.host, a.port),
+            registry,
+            router,
+            engine=engine,
+            model_id=model_id,
+            max_batch_size=a.max_batch_size,
+            batch_wait_ms=a.batch_wait_ms,
+        )
+        print(
+            f"[colony_serving] Serving {model_id} (L={L}, H={H}, d={d_model}) on http://{a.host}:{a.port} "
+            f"(microbatch max={a.max_batch_size}, wait={a.batch_wait_ms}ms)",
+            flush=True,
+        )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

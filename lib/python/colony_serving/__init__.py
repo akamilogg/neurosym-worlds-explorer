@@ -18,6 +18,11 @@ from .runtime import (
     V2SparseMLPBusOp,
     build_runtime_op,
 )
+from .vllm_plugin import (
+    VLLMHTTPProxyEngine,
+    encode_colony_request_id,
+    parse_colony_request_id,
+)
 
 __all__ = [
     "ARCH_REGISTRY",
@@ -31,8 +36,11 @@ __all__ = [
     "RouteDecision",
     "StackedColonyOp",
     "V2SparseMLPBusOp",
+    "VLLMHTTPProxyEngine",
     "build_runtime_op",
+    "encode_colony_request_id",
     "export_colony_bundle",
     "load_colony_manifest",
+    "parse_colony_request_id",
     "strip_format_instructions",
 ]
