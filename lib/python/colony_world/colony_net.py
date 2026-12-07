@@ -56,6 +56,7 @@ class ColonyConfig:
     channel_mode: str = "live"      # "live" | "cut" | "shuffle" | "no_credit"
     step_credit: float = 0.0        # >0 (e.g. 0.3): bounded partial-step shaping on still-failing multi-token qs
     prefix_credit: bool = False     # if True: causal prefix-gated partial credit (only up to 1st failing step k*)
+    margin_tau: float = 0.0         # >0 (e.g. 1.0): smooth sigmoid boundary shaping for scale-invariant ignition on large H!
     kappa: float = 120.0            # energy per rescue/damage
     basal: float = 2400.0           # basal energy per world per tick
     metabolism: float = 1.0         # energy cost per parasite per tick
@@ -506,7 +507,7 @@ class ColonyNet:
             self.W = old_W
 
     def sleep_tick(self, q_idx, seq_idx, seq_G, seq_m, X_step, Z_step=None, pay_mask=None,
-                   step_credit_override=None):
+                   step_credit_override=None, no_rescue_mask=None):
         """Run ONE ultra-fast vectorized sleep tick over all W worlds on batch `q_idx` (Q,).
 
         Args:
@@ -585,6 +586,11 @@ class ColonyNet:
         v, step_w, M_old, M_new = compute_seq_verdict_and_credit_weights(mk, shk, ok_w)  # (W, Q), (W, Q, Kmax)
         if pay_mask is not None:
             v = v * pay_mask
+        nr_w = None
+        if no_rescue_mask is not None:
+            nr_w = no_rescue_mask.unsqueeze(0).expand(self.W, -1) if no_rescue_mask.dim() == 1 else no_rescue_mask
+            # Penalty-only safeguard: keep 100% of damage penalties (v < 0), pay 0 positive reward for rescues!
+            v = torch.where(nr_w & (v > 0), torch.zeros_like(v), v)
 
         # Map question verdicts & step weights back onto the B_s flattened steps: (W, B_s)
         # Signed effective weight per step = w_s * v_s (in [-1, +1]):
@@ -598,7 +604,11 @@ class ColonyNet:
         sc_eff = cfg.step_credit if step_credit_override is None else float(step_credit_override)
         if sc_eff > 0.0:
             still_fail = (M_old <= 0) & (M_new <= 0)  # (W, Q)
-            v_k = (((mk + shk) > 0).float() - (mk > 0).float()) * ok_w.float()  # (W, Q, Kmax) in {-1, 0, +1}
+            if cfg.margin_tau > 0.0:
+                inv_t = 1.0 / cfg.margin_tau
+                v_k = (torch.sigmoid((mk + shk) * inv_t) - torch.sigmoid(mk * inv_t)) * ok_w.float()
+            else:
+                v_k = (((mk + shk) > 0).float() - (mk > 0).float()) * ok_w.float()  # (W, Q, Kmax) in {-1, 0, +1}
             n_steps_q = ok_w.float().sum(dim=2, keepdim=True).clamp_min(1.0)
             partial = (sc_eff / n_steps_q) * v_k * still_fail.unsqueeze(2).float()
             if cfg.prefix_credit:
@@ -608,6 +618,8 @@ class ColonyNet:
                 partial = partial * (cum_fail <= 1).float()
             if pay_mask is not None:
                 partial = partial * pay_mask.unsqueeze(2)
+            if nr_w is not None:
+                partial = torch.where(nr_w.unsqueeze(2) & (partial > 0), torch.zeros_like(partial), partial)
             eff_w = eff_w + partial
 
         ew_s = eff_w[:, step_q_local, step_k_local]       # (W, B_s) signed weight per step

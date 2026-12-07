@@ -146,6 +146,7 @@ class VLLMResidentSession:
             n=int(n),
             temperature=float(temperature),
             top_p=1.0 if temperature == 0.0 else float(top_p),
+            repetition_penalty=1.0,
             max_tokens=int(max_new_tokens),
             stop_token_ids=[int(eos_token_id)],
             include_stop_str_in_output=False,

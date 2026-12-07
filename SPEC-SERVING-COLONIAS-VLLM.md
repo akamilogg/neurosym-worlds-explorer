@@ -147,8 +147,59 @@ Antes de invertir en el plugin de vLLM y el kernel Triton, deben cerrarse dos va
      - **`linear_cot + C`**: media 8 mundos `d_lin` `2.8×` (`+8.88 → +24.62`, `7/8` mundos positivos, pico `82.7%`), campeón holdout `66.7% → 78.7%` (`TOT +74 → +94`), crédito en `L23` `2.6×`.
      - **`gsm8k + C` (`Phi-3.5` proyectado)**: media 8 mundos `d_TOT` `1.7×` (`+6.00 → +10.25`), campeón holdout `4×` (`TOT +5 → +20`, `gsm8k +2`, `C +18`), crédito en `L23` `+38%`.
    - Además reduce el estado recurrente por petición para vLLM de `384 B` a **`16 B`**. Queda como método por defecto (`ColonyConfig.top_down = True`, desactivable con `--no-top-down`).
-3. **Hito M2 · Validación de escala en modelo mayor (`Qwen2.5-1.5B` o `3B` como huésped):**
-   - Confirmar que el mismo pipeline sin cambios arquitectónicos transfiere la especialización a un huésped *open-weights* de tamaño de producción (`1.5B–7B`) donde las colonias operan sobre una base más fuerte.
+3. **Hito M2 · Validación de escala en modelo mayor (`Qwen2.5-1.5B-Instruct`, `28L × 8960`) — ✅ VALIDADO EN 1 NOCHE (07/12/2026):**
+   - Validado en `runs/v2-m2-qwen15-gsm8k-clean` sin ningún cambio estructural (huésped `--host-model ../../runs/.models/qwen15`, `28` capas × `8,960` neuronas MLP, maestro `Phi-3.5` híbrido, `top_down=True`, `--safeguard-only`, `--margin-tau 1.0`, `repetition_penalty=1.0`, `53/53` tests):
+     - **`gsm8k` holdout (`64` qs):** **`40.62% → 53.12% (+12.50 pts, +8)`** (`w*=7, s*=1.0`; 4 de 5 candidatos superaron estrictamente al base).
+     - **`gsm8k` reservado (`150` qs):** **`38.00% → 41.33% (+3.33 pts, +5)`** (`avg_len: 48.5 → 57.8` tokens).
+     - **`C` reservado (`250` qs):** **`250/250 (100.0%) → 250/250 (100.0%)`** (`0.0 %` olvido).
+   - **Tres piezas técnicas descubiertas que habilitan el escalado a `1.5B–7B`:**
+     1. **`repetition_penalty = 1.0` explícito** en todas las llamadas a `model.generate` y `vLLM` (elimina el `1.1` oculto en `generation_config.json` de Qwen2.5, pasando la paridad `greedy == m0 > 0` de `0 %` a **`100 %`** y reduciendo bifurcaciones falsas `2.9×`).
+     2. **Arranque suave invariante a escala (`--margin-tau 1.0`)**: evita la inanición de arranque cuando `H` crece (`4,864 → 8,960 → 14,336+`) usando pendiente sigmoide sobre secuencias aún fallidas que se recoce a `0` al final del sueño (`--anneal-credit`).
+     3. **Salvaguarda solo-castigo (`--safeguard-only`)**: `C` penaliza daños (`-120`) pero paga `0` por rescates, concentrando el `100 %` de la energía positiva en la tarea especialista.
+
+### 5.1. Próximos pasos prácticos para continuar en RTX 3080 Ti (12 GB) / RTX 3090 (24 GB)
+
+La primera noche de `Qwen-1.5B` cerró con `norm = 0.50` (solo la mitad de `layer_cap = 1.0`) y `avg_len = 57.8` tokens frente a un potencial latente de `~65 %` en `gsm8k`. En el entorno con **RTX 3080 Ti (12 GB)** (o **RTX 3090 24 GB**) los siguientes pasos quedan listos para ejecutar directamente:
+
+#### Requisitos recomendados en RTX 3080 Ti (12 GB, Ampere `sm_86`)
+- **Entorno Linux / WSL2 con `torch >= 2.2` + `vllm`:**
+  - Evita el bug de precisión de `bfloat16` detectado en `torch==2.1.0+cu121` sobre Windows para `Qwen-1.5B` (en `torch >= 2.2` Linux, `--host-dtype auto` usa `bf16` + **SDPA FlashAttention** limpio en `3.1 GB` de VRAM; si se ejecuta en Windows con `torch==2.1.0`, forzar `--host-dtype fp32`).
+  - Con `12 GB` de VRAM, `_gpu_profile` detecta automáticamente `offload_3b = False`, cargando incluso `Phi-3.5-mini` (`3.8B` en `bf16`, `~7.6 GB`) **100 % en GPU** (10×–15× más rápido) y activando `--day-backend vllm` con *Continuous Batching*.
+  - Copiar `runs/.models/` (`qwen05`, `qwen15`, `phi35`) y `runs/.teachers/` (`qwen15_arc_challenge_n200.json`, `phi35_gsm8k_n200.json`) para aprovechar las cachés ya generadas.
+
+#### Experimento 1 · Múltiples noches consecutivas en `Qwen-1.5B` sobre `gsm8k` (empujar `41.3% → 50–55%+`)
+Encadena 3 noches de bootstrapping sobre `Qwen-1.5B` con `W = 16` mundos, `400` problemas de vida y `margin_tau = 1.0` (en 3080 Ti con `vllm` + `bf16`, ~`6–10 min`/noche):
+```bash
+cd lib/python
+python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-gsm8k-3n \
+  --host-model ../../runs/.models/qwen15 --host-dtype auto --day-backend auto \
+  --rounds gsm8k,gsm8k,gsm8k --always C --safeguard-only \
+  --teacher-model "gsm8k=../../runs/.models/phi35" --teacher-mode hybrid --proj-samples 3 \
+  --n-life 400 --n-life-c 180 --n-holdout 80 --n-reserved 150 --n-reserved-c 250 \
+  --samples 8 --temperature 0.6 --max-bifs 10 --min-margin -6.0 --max-steps 12 \
+  --worlds 16 --ticks 3500 --verify-scales 0.5,0.8,1.0 --top-k-verify 4 \
+  --step-credit 0.5 --margin-tau 1.0 --anneal-credit --prefix-credit \
+  --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
+```
+*Nota: antes de iniciar el run con `bf16` en el entorno nuevo de la 3080 Ti, comprobar que `Round 0 · Qwen Base` saque **`~38–42%`** en `gsm8k` (si saliese `< 20%`, añadir `--host-dtype fp32`).*
+
+#### Experimento 2 · Ciclo multi-benchmark completo en `Qwen-1.5B` (`linear_cot → arc_challenge → gsm8k + C`)
+Verifica escalado simultáneo multi-tarea en `1.5B` ya con el arreglo de refresco de `cur_hold_scores` + `repetition_penalty=1.0` + `margin_tau=1.0`:
+```bash
+python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-multi-3r \
+  --host-model ../../runs/.models/qwen15 --host-dtype auto --day-backend auto \
+  --rounds linear_cot,arc_challenge,gsm8k --always C --safeguard-only \
+  --teacher-model "arc_challenge=../../runs/.models/phi35,gsm8k=../../runs/.models/phi35" \
+  --teacher-mode hybrid --proj-samples 2 --n-life 240 --n-life-c 180 --n-holdout 80 \
+  --n-reserved 150 --n-reserved-c 250 --worlds 12 --ticks 3500 --top-k-verify 4 \
+  --step-credit 0.5 --margin-tau 1.0 --anneal-credit --prefix-credit --cache-pool --seed 0
+```
+
+#### Experimento 3 · Cerrar Hito M0 (Router + 3 colonias especialistas independientes vs stack compartido)
+Entrenar 3 colonias especialistas separadas (`--rounds linear_cot`, `--rounds arc_challenge`, `--rounds gsm8k`, todas con `--always C --safeguard-only`) sobre el mismo huésped (`Qwen-1.5B`), exportarlas al formato compacto `.colony` (`~350 KB`, Fase 1) y evaluar un clasificador ligero (`< 2 ms`) enrutando cada prompt a su especialista frente al stack compartido del Experimento 2.
+
+#### Experimento 4 · Escalado a `Qwen2.5-3B-Instruct` (`36L`, `~6.2 GB` en `bf16`)
+En la **RTX 3080 Ti (12 GB)** (con `offload_sleep = True` automático) o en la **RTX 3090 (24 GB)** (todo residente en GPU), repetir el Experimento 1 pasando `--host-model <ruta_qwen3b>` para confirmar la ley de escalado `0.5B → 1.5B → 3B` antes de abrir la **Fase 2 (Plugin vLLM)**.
 
 ---
 

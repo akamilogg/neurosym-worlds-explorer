@@ -766,6 +766,67 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             self.assertIsNotNone(res_win)
             self.assertEqual(called, ["gsm8k", "C"])
 
+    def test_no_rescue_mask_blocks_positive_reward_keeps_damage_penalty(self):
+        """Verify safeguard-only `no_rescue_mask` pays 0 for rescues while preserving full -kappa damage penalty."""
+        L, H = 2, 8
+        cfg = ColonyConfig(L=L, H=H, W=1, n_max=16, n0=8, bus_dim=2, pca_dim=0,
+                           n_hops=1, channel_mode="cut", learn_mode="none", kappa=100.0, mortality=0.0)
+        # 2 single-step questions: q0 failing (-0.05 -> rescued), q1 passing (+0.05 -> damaged)
+        seq_idx = torch.tensor([[0], [1]], dtype=torch.long)
+        X = torch.zeros(2, L * H)
+        G = torch.zeros(2, L * H)
+        seq_m = torch.tensor([[-0.05, 0.05]])
+        col = ColonyNet(cfg, device="cpu", seed=3)
+        # Force all living parasites to push q0 positive (rescue) and q1 negative (damage)
+        al = col.alive.nonzero().squeeze(1)
+        nd = col.node[al]
+        # Make alpha > 0 by setting W0[:, 0, 0] = +5
+        col.W0[:, 0, :] = 0.0
+        col.W0[:, 0, 0] = 5.0
+        G[0, nd] = 2.0   # positive shift -> rescues q0
+        G[1, nd] = -2.0  # negative shift -> damages q1
+
+        # Test rescue on q0 with no_rescue_mask=[True] -> net must be 0.0 (no positive reward!)
+        c_res = ColonyNet(cfg, device="cpu", seed=3)
+        c_res.W0.copy_(col.W0)
+        st_nr = c_res.sleep_tick(torch.tensor([0]), seq_idx, G, seq_m.clone(), X,
+                                 no_rescue_mask=torch.tensor([True]))
+        self.assertEqual(st_nr["rescues"], 0.0)
+        self.assertEqual(float(c_res.earned[c_res.alive].sum()), 0.0)
+
+        # Test damage on q1 with no_rescue_mask=[True] -> damage MUST still penalize!
+        c_dam = ColonyNet(cfg, device="cpu", seed=3)
+        c_dam.W0.copy_(col.W0)
+        st_dm = c_dam.sleep_tick(torch.tensor([1]), seq_idx, G, seq_m.clone(), X,
+                                 no_rescue_mask=torch.tensor([True]))
+        self.assertGreater(st_dm["damages"], 0.0)
+        self.assertLess(float(c_dam.earned[c_dam.alive].sum()), 0.0)
+
+    def test_margin_tau_ignites_deep_negative_margins(self):
+        """Verify smooth margin_tau > 0 gives positive credit on deep negative margin progress where binary step is 0."""
+        L, H = 2, 16
+        seq_idx = torch.tensor([[0]], dtype=torch.long)
+        X = torch.zeros(1, L * H)
+        G = torch.ones(1, L * H) * 0.5  # small positive shift (~+0.4) not enough to cross m0=-2.0
+        seq_m = torch.tensor([[-2.0]])
+
+        cfg_bin = ColonyConfig(L=L, H=H, W=1, n_max=16, n0=8, bus_dim=2, pca_dim=0,
+                               n_hops=1, channel_mode="cut", learn_mode="none",
+                               step_credit=0.35, margin_tau=0.0, kappa=100.0, mortality=0.0)
+        c_bin = ColonyNet(cfg_bin, device="cpu", seed=5)
+        c_bin.W0[:, 0, :] = 0.0
+        c_bin.W0[:, 0, 0] = 5.0
+        c_bin.sleep_tick(torch.tensor([0]), seq_idx, G, seq_m.clone(), X)
+        self.assertEqual(float(c_bin.earned[c_bin.alive].sum()), 0.0)
+
+        cfg_sm = ColonyConfig(L=L, H=H, W=1, n_max=16, n0=8, bus_dim=2, pca_dim=0,
+                              n_hops=1, channel_mode="cut", learn_mode="none",
+                              step_credit=0.35, margin_tau=1.0, kappa=100.0, mortality=0.0)
+        c_sm = ColonyNet(cfg_sm, device="cpu", seed=5)
+        c_sm.W0.copy_(c_bin.W0)
+        c_sm.sleep_tick(torch.tensor([0]), seq_idx, G, seq_m.clone(), X)
+        self.assertGreater(float(c_sm.earned[c_sm.alive].sum()), 0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,21 +45,47 @@ from colony_world.tools.colony_sleep import _start_of, load_full_host  # noqa: E
 from colony_world.tools.parasite_ps1 import graph  # noqa: E402
 
 
-def _gpu_profile(dev):
-    """Auto-tune batch sizes & teacher offload cleanly across RTX 3090 (24GB), 3080 Ti (12GB), 4060 (8GB), CPU."""
+def _gpu_profile(dev, model_params_b: float = 0.5, is_fp32: bool = False):
+    """Auto-tune batch sizes & offload cleanly across RTX 3090 (24GB), 3080 Ti (12GB), 4060 (8GB), CPU.
+
+    Scales down batch sizes gracefully when running larger frozen hosts (e.g. 1.5B/3B) on 8 GB GPUs.
+    """
     if dev.type != "cuda":
         return dict(vram_gb=0.0, eval_bs=16, exact_bs=32, margin_bs=8, day_q_chunk=4,
                     proj_chunk=8, teacher_bs=8, offload_3b=True, offload_sleep=False)
     vram_gb = torch.cuda.get_device_properties(dev).total_memory / 1e9
     if vram_gb >= 20.0:  # RTX 3090 / 4090 (24GB+)
-        return dict(vram_gb=vram_gb, eval_bs=128, exact_bs=128, margin_bs=48, day_q_chunk=16,
-                    proj_chunk=32, teacher_bs=64, offload_3b=False, offload_sleep=False)
+        return dict(vram_gb=vram_gb, eval_bs=128 if model_params_b < 2.0 else 64, exact_bs=128,
+                    margin_bs=48 if model_params_b < 2.0 else 24, day_q_chunk=16 if model_params_b < 2.0 else 8,
+                    proj_chunk=32 if model_params_b < 2.0 else 16, teacher_bs=64, offload_3b=False, offload_sleep=False)
     if vram_gb >= 11.0:  # RTX 3080 Ti / 3060 12GB / 4070+
-        return dict(vram_gb=vram_gb, eval_bs=64, exact_bs=128, margin_bs=32, day_q_chunk=12,
-                    proj_chunk=24, teacher_bs=40, offload_3b=False, offload_sleep=False)
-    # 8 GB class (RTX 4060 Laptop / 3070) — bf16 fits eval_bs=64 cleanly, offload 3.8B teacher & sleep
+        return dict(vram_gb=vram_gb, eval_bs=64 if model_params_b < 2.0 else 32, exact_bs=128,
+                    margin_bs=32 if model_params_b < 2.0 else 16, day_q_chunk=12 if model_params_b < 2.0 else 6,
+                    proj_chunk=24 if model_params_b < 2.0 else 12, teacher_bs=40, offload_3b=False, offload_sleep=(model_params_b >= 2.5 or is_fp32))
+    # 8 GB class (RTX 4060 Laptop / 3070)
+    if model_params_b >= 1.2 and is_fp32:  # Qwen-1.5B fp32 = 6.2 GB weights -> keep KV batches compact
+        return dict(vram_gb=vram_gb, eval_bs=16, exact_bs=32, margin_bs=6, day_q_chunk=3,
+                    proj_chunk=6, teacher_bs=24, offload_3b=True, offload_sleep=True)
+    if model_params_b >= 1.2:  # Qwen-1.5B bf16 = 3.1 GB
+        return dict(vram_gb=vram_gb, eval_bs=32, exact_bs=64, margin_bs=12, day_q_chunk=6,
+                    proj_chunk=10, teacher_bs=24, offload_3b=True, offload_sleep=True)
     return dict(vram_gb=vram_gb, eval_bs=64, exact_bs=96, margin_bs=24, day_q_chunk=10,
                 proj_chunk=16, teacher_bs=24, offload_3b=True, offload_sleep=True)
+
+
+def _model_size_b(model) -> float:
+    if model is None:
+        return 0.5
+    return sum(p.numel() for p in model.parameters()) / 1e9
+
+
+def _model_is_fp32(model) -> bool:
+    if model is None:
+        return False
+    try:
+        return next(model.parameters()).dtype == torch.float32
+    except StopIteration:
+        return False
 
 
 def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch_size=64, return_seqs=False):
@@ -96,7 +122,7 @@ def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch
         with torch.no_grad():
             out = model.generate(
                 input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                do_sample=False, eos_token_id=im_end, pad_token_id=pad_id,
+                do_sample=False, repetition_penalty=1.0, eos_token_id=im_end, pad_token_id=pad_id,
             )
         if hook is not None:
             hook.disarm()
@@ -336,7 +362,8 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                     with torch.no_grad():
                         out = model_t.generate(
                             input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                            do_sample=False, eos_token_id=tok_t.eos_token_id, pad_token_id=tok_t.pad_token_id,
+                            do_sample=False, repetition_penalty=1.0,
+                            eos_token_id=tok_t.eos_token_id, pad_token_id=tok_t.pad_token_id,
                         )
                     for j in range(len(b)):
                         qi = i0 + j
@@ -379,7 +406,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         AND offloads unhooked teacher dialect projection on EVERY round (even when stack >= 1)!
       - `day_backend in ("hf", "compile")`: length-bucketed bf16 HF + batched margins (+ torch.compile on Linux).
     """
-    prof = _gpu_profile(dev)
+    prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     tok.padding_side = "left"
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     enc = [plain.encode(t["prompt"]) for t in tasks]
@@ -503,7 +530,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                     with torch.no_grad():
                         out_g = model.generate(
                             input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                            do_sample=True, temperature=temperature, top_p=0.95,
+                            do_sample=True, temperature=temperature, top_p=0.95, repetition_penalty=1.0,
                             eos_token_id=im_end, pad_token_id=pad_id,
                         )
                     if hook is not None:
@@ -644,7 +671,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                             with torch.no_grad():
                                 out_gr = model.generate(
                                     input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                                    do_sample=False, eos_token_id=im_end, pad_token_id=pad_id,
+                                    do_sample=False, repetition_penalty=1.0, eos_token_id=im_end, pad_token_id=pad_id,
                                 )
                             proj_seqs_by_q = {qi: [out_gr[j, mx:].tolist()] for j, qi in enumerate(chunk_q)}
 
@@ -659,7 +686,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                 with torch.no_grad():
                                     out_sp = model.generate(
                                         input_ids=inp_s, attention_mask=attn_s, max_new_tokens=max_nt,
-                                        do_sample=True, temperature=0.6, top_p=0.95,
+                                        do_sample=True, temperature=0.6, top_p=0.95, repetition_penalty=1.0,
                                         eos_token_id=im_end, pad_token_id=pad_id,
                                     )
                                 for j, qi in enumerate(chunk_q):
@@ -832,6 +859,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                     stack_hook.disarm()
                 for h_ in handles:
                     h_.remove()
+                if dev.type == "cuda" and (qi + 1) % 32 == 0:
+                    torch.cuda.empty_cache()
     finally:
         if stack_hook is not None:
             stack_hook.close()
@@ -878,8 +907,14 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
 
 
 @torch.no_grad()
-def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: list, top_k: int = 3):
-    """Rank all W worlds in <0.2s using balanced surrogate net across active groups (5x faster Consolidate!)."""
+def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: list, top_k: int = 3,
+                                safeguard_groups=()):
+    """Rank all W worlds in <0.2s using balanced surrogate net across active groups (5x faster Consolidate!).
+
+    When `safeguard_groups` (e.g. `('C',)`) is specified, positive rescues on safeguard groups do NOT boost
+    world rank — only negative damages on safeguard groups are penalized (2x), keeping selection focused on
+    the specialist target benchmark!
+    """
     dev = colony.dev
     W, L, H = colony.W, colony.L, colony.H
     idx = colony.alive.nonzero().squeeze(1)
@@ -893,13 +928,13 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
     Z_gpu = rpool["Z"].to(dev) if rpool.get("Z") is not None else None
     m0_gpu = rpool["m0"].to(dev)
 
+    sg_set = set(safeguard_groups or ())
     score_w = torch.zeros(W, device=dev)
     n_g = 0
     for g in active_groups:
         q_ix = rpool["group_idx"].get(g, [])
         if not q_ix:
             continue
-        n_g += 1
         qs_t = torch.tensor(q_ix, dtype=torch.long, device=dev)
         Sg = seq_idx[qs_t]
         okg = Sg >= 0
@@ -918,9 +953,14 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
         shk[:, okg] = sh_f
         mk = m0_gpu[Sg.clamp_min(0)].unsqueeze(0).expand(W, -1, -1)
         v, _, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, okg.unsqueeze(0).expand(W, -1, -1))
-        # Balanced per-group accuracy delta + small partial-token flip tie-breaker
         part = (((mk + shk) > 0).float() - (mk > 0).float()).masked_fill(~okg[None], 0.0).mean(dim=(1, 2))
-        score_w += v.mean(dim=1) + 0.15 * part
+        if g in sg_set:
+            # Penalty-only safeguard: penalize damages (< 0), ignore positive rescues on C!
+            dam_only = v.clamp_max(0.0).mean(dim=1)
+            score_w += 2.0 * dam_only
+        else:
+            n_g += 1
+            score_w += v.mean(dim=1) + 0.25 * part
 
     scores = (score_w / max(n_g, 1)).cpu().tolist()
     ranked = sorted(range(W), key=lambda w: scores[w], reverse=True)
@@ -937,7 +977,7 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
         accepts that tie `+0` on the day's benchmark while harvesting cheap points on `C`.
       - `strict=False`: non-regression (`pct >= min_pct - 1e-6`).
     """
-    prof = _gpu_profile(dev)
+    prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
     out = {}
     names = list(bench_map.keys())
@@ -996,6 +1036,8 @@ def main():
     ap.add_argument("--anneal-credit", action="store_true",
                     help="linearly anneal step_credit -> 0 over the last 25%% of sleep ticks")
     ap.add_argument("--prefix-credit", action="store_true")
+    ap.add_argument("--margin-tau", type=float, default=0.0,
+                    help=">0 (e.g. 1.0): smooth sigmoid partial-step shaping to prevent cold-start starvation on large hosts (1.5B+)")
     ap.add_argument("--channel-credit", type=float, default=0.4)
     ap.add_argument("--margin-noise", type=float, default=0.1)
     ap.add_argument("--prio-temp", type=float, default=1.5)
@@ -1018,6 +1060,8 @@ def main():
     ap.add_argument("--vllm-teacher-model", default="", help="model name on --vllm-teacher-url server")
     ap.add_argument("--compile-mode", default="default", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
                     help="torch.compile mode when --day-backend compile is selected")
+    ap.add_argument("--host-model", default="",
+                    help="path to local frozen host model (defaults to runs/.models/qwen05; e.g. ../../runs/.models/qwen15)")
     ap.add_argument("--host-dtype", default="auto", choices=("auto", "bf16", "fp32"),
                     help="host precision: auto uses native bf16 on Ampere/Ada GPUs (RTX 3080Ti/3090/4060)")
     ap.add_argument("--attn", default="auto", choices=("auto", "sdpa", "eager"),
@@ -1026,6 +1070,8 @@ def main():
                     help="disable 2-stage (w*, s*) holdout search and evaluate full top_k x scales grid")
     ap.add_argument("--allow-target-tie", dest="strict_target", action="store_false", default=True,
                     help="allow Consolidate to accept a +0 tie on the day's target benchmark (default requires strict >)")
+    ap.add_argument("--safeguard-only", action="store_true",
+                    help="make --always safeguard (C) penalty-only during Sleep/Consolidate (0 rescue reward, full damage penalty) so 100%% of positive energy targets the day's benchmark")
     ap.add_argument("--cache-pool", action="store_true",
                     help="cache Round-1 (stack=0) Day+Trace pools to runs/.pools/ for instant re-runs")
     ap.add_argument("--beta", type=float, default=0.04)
@@ -1068,25 +1114,26 @@ def main():
         "auto" if a.host_dtype == "auto"
         else (torch.bfloat16 if a.host_dtype == "bf16" else torch.float32)
     )
-    student_model_path = Path(root) / "runs" / ".models" / "qwen05"
-    hs = load_full_host([dict(prompt="What is 10 + 10?", answer="20")], layers=(0, 24), beta=a.beta,
+    student_model_path = Path(a.host_model).resolve() if a.host_model else (Path(root) / "runs" / ".models" / "qwen05")
+    hs = load_full_host([dict(prompt="What is 10 + 10?", answer="20")], layers=None, beta=a.beta,
                         dtype=host_dt, attn_implementation=a.attn, model_path=student_model_path)
     hs["writer"].close()
     dev, model, tok, plain, im_end = hs["dev"], hs["model"], hs["tok"], hs["plain"], hs["im_end"]
     layers, L, H = hs["layers"], hs["L"], hs["H"]
-    prof = _gpu_profile(dev)
+    m_size_b = _model_size_b(model)
+    prof = _gpu_profile(dev, m_size_b, _model_is_fp32(model))
     if day_backend == "compile":
         model, compiled_ok = maybe_compile_host(model, mode=a.compile_mode, log=log)
         if not compiled_ok:
             day_backend = "hf"
 
     sub_path = os.path.join(root, "runs", ".substrates", "qwen05-24L-k8.pt")
-    nbr, cw = graph(0, L, H, dev) if os.path.exists(sub_path) else (None, None)
+    nbr, cw = graph(0, L, H, dev) if (L == 24 and H == 4864 and os.path.exists(sub_path)) else (None, None)
 
-    log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, 24L, W={a.worlds}, ticks={a.ticks}, "
-        f"rounds={round_list}, always={always_list}, sc={a.step_credit}, td={a.top_down}, learn={a.learn}, "
-        f"day_backend={day_backend}, dtype={str(hs['dtype']).split('.')[-1]}, attn={hs['attn_implementation']}, "
-        f"vram={prof['vram_gb']:.1f}GB) ===")
+    log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, host={student_model_path.name} [{m_size_b:.2f}B, {L}L x {H}], "
+        f"W={a.worlds}, ticks={a.ticks}, rounds={round_list}, always={always_list}, sc={a.step_credit}, "
+        f"td={a.top_down}, sg_only={a.safeguard_only}, learn={a.learn}, day_backend={day_backend}, "
+        f"dtype={str(hs['dtype']).split('.')[-1]}, attn={hs['attn_implementation']}, vram={prof['vram_gb']:.1f}GB) ===")
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
@@ -1125,15 +1172,16 @@ def main():
         pool_cache_file = None
         if a.cache_pool and len(stack) == 0:
             key_str = json.dumps(dict(
-                b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
+                host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
                 samples=a.samples, temp=a.temperature, max_bifs=a.max_bifs, min_m=a.min_margin,
                 m_cut=a.margin_cutoff, max_s=a.max_steps, t_mod=teacher_spec.get(b_name, teacher_spec.get("*", "")),
-                t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), seed=a.seed + 1000 * rnd,
+                t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
+                seed=a.seed + 1000 * rnd,
             ), sort_keys=True)
             h_hex = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
             p_dir = Path(root) / "runs" / ".pools"
             p_dir.mkdir(parents=True, exist_ok=True)
-            pool_cache_file = p_dir / f"{b_name}_{h_hex}.pt"
+            pool_cache_file = p_dir / f"{student_model_path.name}_{b_name}_{h_hex}.pt"
 
         if pool_cache_file is not None and pool_cache_file.exists():
             cached_p = torch.load(pool_cache_file, map_location="cpu")
@@ -1202,11 +1250,27 @@ def main():
         gw = torch.zeros(seq_idx.shape[0], device=dev)
         cur_ix = rpool["group_idx"][b_name]
         other_grps = [g for g in seen_earlier if g in rpool["group_idx"]]
+        sg_grps = [g for g in always_list if g != b_name and g in rpool["group_idx"]] if a.safeguard_only else []
+        no_rescue_q = torch.zeros(seq_idx.shape[0], dtype=torch.bool, device=dev)
+        if sg_grps:
+            for g in sg_grps:
+                no_rescue_q[rpool["group_idx"][g]] = True
+
         if other_grps:
-            gw[cur_ix] = 0.5 / len(cur_ix)
+            cur_share = 0.70 if sg_grps else 0.50
+            gw[cur_ix] = cur_share / len(cur_ix)
             for g in other_grps:
                 g_ix = rpool["group_idx"][g]
-                gw[g_ix] = (0.5 / len(other_grps)) / len(g_ix)
+                if g in sg_grps:
+                    # Sample only currently-passing safeguard questions (vulnerable to damage!)
+                    sg_rows = seq_idx[g_ix]
+                    sg_ok = sg_rows >= 0
+                    sg_m = torch.where(sg_ok, seq_m[0, sg_rows.clamp_min(0)], torch.full_like(sg_rows, 1e9, dtype=torch.float32))
+                    pass_ix = [q for q, mp in zip(g_ix, sg_m.min(dim=1).values.tolist()) if mp > 0.0]
+                    use_ix = pass_ix if pass_ix else g_ix
+                    gw[use_ix] = ((1.0 - cur_share) / len(other_grps)) / len(use_ix)
+                else:
+                    gw[g_ix] = ((1.0 - cur_share) / len(other_grps)) / len(g_ix)
         else:
             gw[cur_ix] = 1.0 / len(cur_ix)
         prio_w = prioritized_question_probs(seq_idx, seq_m, prio_temp=a.prio_temp, prio_floor=0.15)
@@ -1218,7 +1282,7 @@ def main():
             n_hops=2, step_decay=a.step_decay, top_down=a.top_down, budget_mode="global",
             layer_cap=1.0, global_cap=1.0, gate_bias=1.5,
             channel_credit=a.channel_credit, channel_mode=a.mode, kappa=120.0,
-            step_credit=a.step_credit, prefix_credit=a.prefix_credit,
+            step_credit=a.step_credit, prefix_credit=a.prefix_credit, margin_tau=a.margin_tau,
             margin_noise=a.margin_noise, prio_temp=a.prio_temp, learn_mode=a.learn,
         )
         colony = ColonyNet(cfg, device=dev, seed=a.seed + 100 * rnd, nbr=nbr, cw=cw)
@@ -1232,14 +1296,18 @@ def main():
                 if tick > t_start:
                     frac = 1.0 - (tick - t_start) / max(1, a.ticks - t_start)
                     sc_ov = a.step_credit * max(0.0, frac)
-            stats = colony.sleep_tick(qb, seq_idx, G_gpu, seq_m, X_gpu, Z_gpu, step_credit_override=sc_ov)
+            nr_b = no_rescue_q[qb] if sg_grps else None
+            stats = colony.sleep_tick(qb, seq_idx, G_gpu, seq_m, X_gpu, Z_gpu,
+                                      step_credit_override=sc_ov, no_rescue_mask=nr_b)
             if tick % 500 == 0 or tick == a.ticks:
                 log(f"    sleep {rnd} tick {tick:4d}/{a.ticks} ({time.time()-st0:5.1f}s) "
                     f"alive={stats['alive']:.0f} net={stats['net']:+.2f} "
                     f"norm={stats['mean_layer_norm']:.2f} bus={stats['bus_credit_abs']:.2f}")
 
         # Fast surrogate pre-screen (<0.2s) to select top-K candidate worlds before exact holdout verify!
-        top_ws, sur_scores = screen_top_worlds_surrogate(colony, rpool, active_groups, top_k=a.top_k_verify)
+        top_ws, sur_scores = screen_top_worlds_surrogate(
+            colony, rpool, active_groups, top_k=a.top_k_verify, safeguard_groups=sg_grps,
+        )
 
         del seq_idx, G_gpu, X_gpu, Z_gpu, seq_m
         gc.collect()
@@ -1253,10 +1321,11 @@ def main():
         base_bal = sum(cur_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
         best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(cur_hold_scores)
         target_floor = cur_hold_scores[b_name]["pct"]
+        best_tgt = target_floor
         n_evals, n_aborts = 0, 0
 
         def _try_cand(w_c, s_c):
-            nonlocal best_w, best_s, best_bal, best_h_detail, n_evals, n_aborts
+            nonlocal best_w, best_s, best_bal, best_tgt, best_h_detail, n_evals, n_aborts
             n_evals += 1
             cand_member = dict(
                 colony=colony, world_j=w_c, f_scale=s_c,
@@ -1271,8 +1340,15 @@ def main():
                 n_aborts += 1
                 return
             bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
-            if bal > best_bal + 1e-6:
-                best_w, best_s, best_bal, best_h_detail = w_c, s_c, bal, h_res
+            if sg_grps:
+                # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on 80 qs)
+                # and maximize target benchmark FIRST (breaking ties by overall hold_bal)!
+                sg_ok = all(h_res[g]["pct"] >= cur_hold_scores[g]["pct"] - 2.5 - 1e-6 for g in sg_grps)
+                tgt_p = h_res[b_name]["pct"]
+                if sg_ok and ((tgt_p > best_tgt + 1e-6) or (abs(tgt_p - best_tgt) <= 1e-6 and bal > best_bal + 1e-6)):
+                    best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, tgt_p, h_res
+            elif bal > best_bal + 1e-6:
+                best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, h_res[b_name]["pct"], h_res
 
         if a.full_consolidate or len(cand_scales) <= 1:
             for w in top_ws:
@@ -1298,6 +1374,13 @@ def main():
             )
             stack.append(champ_member)
             cur_hold_scores.update(best_h_detail)
+            # Refresh holdout scores for not-yet-seen benchmarks on the NEW stack so future rounds
+            # never compare against stale Round-0 baselines!
+            unseen_benches = {g: bench_map[g] for g in bench_map if g not in best_h_detail}
+            if unseen_benches:
+                cur_hold_scores.update(
+                    eval_suite(model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers)
+                )
             torch.save(dict(
                 round=rnd, benchmark=b_name, world_j=best_w, f_scale=best_s,
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],
