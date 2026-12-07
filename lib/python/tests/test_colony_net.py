@@ -625,6 +625,147 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             h_single.close()
             h_multi.close()
 
+    def test_day_backend_detection_http_and_mock_vllm(self):
+        """Test detect_day_backend, real local HTTP /completions client, and VLLMResidentSession EOS handling."""
+        import http.server
+        import json as _json
+        import sys
+        import threading
+        import types as _types
+        from unittest.mock import patch
+        from colony_world.day_backend import (
+            VLLMResidentSession, detect_day_backend, maybe_compile_host, vllm_http_generate,
+        )
+
+        # 1. Backend detection rules
+        self.assertEqual(detect_day_backend("hf"), "hf")
+        self.assertEqual(detect_day_backend("auto", vllm_url="http://127.0.0.1:8000/v1"), "vllm_http")
+        self.assertEqual(detect_day_backend("compile"), "compile")
+
+        # 2. Real local OpenAI-compatible mock /v1/completions server
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                nbytes = int(self.headers.get("Content-Length", 0))
+                req = _json.loads(self.rfile.read(nbytes).decode("utf-8"))
+                n_c = int(req.get("n", 1))
+                choices = [
+                    {"index": i, "text": f" Answer: {40 + i}", "finish_reason": "stop" if i == 0 else "length"}
+                    for i in range(n_c)
+                ]
+                body = _json.dumps({"choices": choices}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        class _DummyTok:
+            def decode(self, ids, skip_special_tokens=False):
+                return "<|im_end|>" if ids == [99] else "tok"
+
+            def encode(self, txt, add_special_tokens=False):
+                return [1, 2, len(txt)]
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            outs = vllm_http_generate(
+                f"http://127.0.0.1:{port}/v1", "qwen05", ["p0", "p1"], _DummyTok(),
+                eos_token_id=99, max_new_tokens=32, n=2, temperature=0.6,
+            )
+            self.assertEqual(len(outs), 2)
+            self.assertEqual(len(outs[0]), 2)
+            # choice 0 hit stop -> eos appended, hit_eos=True; choice 1 hit length -> hit_eos=False
+            self.assertTrue(outs[0][0][1])
+            self.assertEqual(outs[0][0][0][-1], 99)
+            self.assertFalse(outs[0][1][1])
+            self.assertNotEqual(outs[0][1][0][-1], 99)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. Mock in-process vLLM module to verify exact token_id preservation & clean close
+        fake_vllm = _types.ModuleType("vllm")
+
+        class _FakeSamplingParams:
+            def __init__(self, **kw):
+                self.kw = kw
+
+        class _FakeLLM:
+            def __init__(self, **kw):
+                self.kw = kw
+
+            def generate(self, prompts=None, sampling_params=None, prompt_token_ids=None, **kw):
+                n_in = len(prompts) if prompts is not None else len(prompt_token_ids)
+                n_out = sampling_params.kw["n"]
+                res = []
+                for _ in range(n_in):
+                    comps = [
+                        _types.SimpleNamespace(token_ids=[10, 11, 99], finish_reason="stop", text="ok")
+                        for _ in range(n_out)
+                    ]
+                    res.append(_types.SimpleNamespace(outputs=comps))
+                return res
+
+        fake_vllm.LLM = _FakeLLM
+        fake_vllm.SamplingParams = _FakeSamplingParams
+        with patch.dict(sys.modules, {"vllm": fake_vllm}):
+            with VLLMResidentSession("fake/qwen05", dtype="bfloat16") as sess:
+                vouts = sess.generate_from_token_ids([[1, 2], [3, 4, 5]], max_new_tokens=16, eos_token_id=99, n=2)
+                self.assertEqual(len(vouts), 2)
+                self.assertEqual(vouts[0][0], ([10, 11, 99], True, "ok"))
+            self.assertIsNone(sess.llm)
+
+        # 4. maybe_compile_host must never crash even if compile fails or Triton is absent
+        tiny = torch.nn.Module()
+        tiny.model = torch.nn.Linear(4, 4)
+        _, ok_c = maybe_compile_host(tiny, mode="default")
+        self.assertIsInstance(ok_c, bool)
+
+    def test_eval_suite_strict_target_early_abort(self):
+        """Verify eval_suite evaluates target FIRST and aborts on +0 tie when strict=True."""
+        from unittest.mock import patch
+        from colony_world.tools.benchmark_loop import eval_suite
+
+        called = []
+
+        def _fake_greedy(model, tok, plain, ts, im_end, dev, hook=None, batch_size=64, return_seqs=False):
+            name = ts[0]["b"]
+            called.append(name)
+            # Target returns 50.0% (2/4), rehearsal C returns 100.0% (4/4)
+            ok = torch.tensor([True, True, False, False]) if name == "gsm8k" else torch.ones(4, dtype=torch.bool)
+            return ok, ["x"] * 4, [10] * 4
+
+        bmap = {
+            "C": dict(verifier="exact", holdout=[dict(b="C")] * 4),
+            "gsm8k": dict(verifier="number", holdout=[dict(b="gsm8k")] * 4),
+        }
+        with patch("colony_world.tools.benchmark_loop.batched_greedy_bench", side_effect=_fake_greedy):
+            # Strict mode: tie 50.0% <= 50.0% MUST abort immediately without ever evaluating C!
+            res_strict = eval_suite(None, None, None, 0, torch.device("cpu"), bmap, "holdout", [], 0.04, [],
+                                    early_abort_target=("gsm8k", 50.0, True))
+            self.assertIsNone(res_strict)
+            self.assertEqual(called, ["gsm8k"])
+
+            # Non-strict mode: tie 50.0% >= 50.0% passes and evaluates C!
+            called.clear()
+            res_tie = eval_suite(None, None, None, 0, torch.device("cpu"), bmap, "holdout", [], 0.04, [],
+                                 early_abort_target=("gsm8k", 50.0, False))
+            self.assertIsNotNone(res_tie)
+            self.assertEqual(called, ["gsm8k", "C"])
+
+            # Strict mode with strict gain (50.0% > 40.0%) passes and evaluates C!
+            called.clear()
+            res_win = eval_suite(None, None, None, 0, torch.device("cpu"), bmap, "holdout", [], 0.04, [],
+                                 early_abort_target=("gsm8k", 40.0, True))
+            self.assertIsNotNone(res_win)
+            self.assertEqual(called, ["gsm8k", "C"])
+
 
 if __name__ == "__main__":
     unittest.main()

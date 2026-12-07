@@ -450,8 +450,14 @@ class SinglePassColonyHook:
                     alpha = torch.zeros_like(alpha)
                 else:
                     p_emit = torch.zeros_like(p_emit)
+            neu_l = neu[m]
+            u_neu, inv_neu = torch.unique(neu_l, return_inverse=True)
             self.by_layer[l_i] = dict(
-                neu=neu[m],
+                neu=neu_l,
+                u_neu=u_neu,
+                inv_neu=inv_neu,
+                mu_l=self.mu_x[l_i, neu_l],
+                inv_sd_l=1.0 / self.sd_x[l_i, neu_l],
                 alpha=alpha,
                 gamma0=o_stat[m, 1] + colony.cfg.gate_bias,
                 wx_g=wx[m, 1],
@@ -505,10 +511,9 @@ class SinglePassColonyHook:
         spec = self.by_layer[l_i]
         out_val = None
         if spec is not None:
-            h = x.float()
-            # Standardize live activations at occupied neurons: (B, T, n_l)
+            # Standardize live activations ONLY at occupied neurons: (B, T, n_l) — zero dense (B, T, H) fp32 copy!
             neu = spec["neu"]
-            x_l = ((h[:, :, neu] - self.mu_x[l_i, neu]) / self.sd_x[l_i, neu]).clamp(-3.0, 3.0)
+            x_l = ((x[:, :, neu].float() - spec["mu_l"]) * spec["inv_sd_l"]).clamp(-3.0, 3.0)
             z_l = self._layer_z[l_i] if self.Kg > 0 else None
 
             # 1. Read incoming causal bus from layers 0..l_i-1: (B, T, C) + temporal / top-down recurrence
@@ -542,28 +547,36 @@ class SinglePassColonyHook:
                 self._bus_sum = self._bus_sum + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
                 self._bus_cnt = self._bus_cnt + spec["p_emit"].sum()
 
-            # 4. Scatter layer write into (B, T, H) with density-preserving scaling + per-layer safety cap
-            D_l = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
-            D_l.index_add_(2, neu, a * self.pre_global)
-            nrm_l = D_l.norm(dim=2, keepdim=True)
+            # 4. Sparse norm + scatter ONLY on unique occupied neurons (~85 vs 4864: 57x smaller!)
+            u_neu = spec["u_neu"]
+            d_u = torch.zeros(B, T, len(u_neu), device=x.device, dtype=torch.float32)
+            d_u.index_add_(2, spec["inv_neu"], a * self.pre_global)
+            nrm_l = d_u.norm(dim=2, keepdim=True)
             cap = self.colony.cfg.layer_cap
-            D_l = D_l * torch.where(nrm_l > cap, cap / nrm_l.clamp_min(1e-12), torch.ones_like(nrm_l))
+            d_u = d_u * torch.where(nrm_l > cap, cap / nrm_l.clamp_min(1e-12), torch.ones_like(nrm_l))
 
             # Apply only on positions >= start (for 1-token decoding steps, T == 1 is always past start)
             if T == 1 or (isinstance(self.start, int) and self.start == 0):
-                delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l
-                out_val = (x + delta.to(x.dtype),)
+                h_nrm = x.norm(dim=2, keepdim=True).float()
+                delta_u = (self.f_scale * self.beta * h_nrm) * d_u
+                y = x.clone()
+                y.index_add_(2, u_neu, delta_u.to(x.dtype))
+                out_val = (y,)
             elif isinstance(self.start, int):
                 y = x.clone()
                 if self.start < T:
-                    delta = (self.f_scale * self.beta * h[:, self.start:].norm(dim=2, keepdim=True)) * D_l[:, self.start:]
-                    y[:, self.start:] = y[:, self.start:] + delta.to(x.dtype)
+                    h_nrm = x[:, self.start:].norm(dim=2, keepdim=True).float()
+                    delta_u = (self.f_scale * self.beta * h_nrm) * d_u[:, self.start:]
+                    y[:, self.start:].index_add_(2, u_neu, delta_u.to(x.dtype))
                 out_val = (y,)
             else:
                 pos_t = torch.arange(T, device=x.device)[None, :]
                 mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
-                delta = (self.f_scale * self.beta * h.norm(dim=2, keepdim=True)) * D_l * mask
-                out_val = (x + delta.to(x.dtype),)
+                h_nrm = x.norm(dim=2, keepdim=True).float()
+                delta_u = (self.f_scale * self.beta * h_nrm) * d_u * mask
+                y = x.clone()
+                y.index_add_(2, u_neu, delta_u.to(x.dtype))
+                out_val = (y,)
 
         # End of last layer: latch complete L0..L-1 bus summary for next token's top-down input (`L_{L-1}(t-1) -> L0(t)`)
         if l_i == self.L - 1 and top_down and rho > 0.0 and not cut:
@@ -678,8 +691,14 @@ class MultiColonySinglePassHook:
                     continue
                 alpha = torch.tanh(o_stat[ml, 0])
                 p_emit = torch.sigmoid(o_stat[ml, 2])
+                neu_l = neu[ml]
+                u_neu, inv_neu = torch.unique(neu_l, return_inverse=True)
                 by_layer[l_i] = dict(
-                    neu=neu[ml],
+                    neu=neu_l,
+                    u_neu=u_neu,
+                    inv_neu=inv_neu,
+                    mu_l=mu_x[l_i, neu_l],
+                    inv_sd_l=1.0 / sd_x[l_i, neu_l],
                     alpha=alpha,
                     gamma0=o_stat[ml, 1] + col.cfg.gate_bias,
                     wx_g=wx[ml, 1],
@@ -699,6 +718,20 @@ class MultiColonySinglePassHook:
                 mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases, by_layer=by_layer,
                 bus_sum=None, bus_cnt=None, prev_s_in=[None] * self.L, td_state=None, layer_z=[None] * self.L,
             ))
+
+        # Precompute per-layer union of occupied neurons across stacked members (~85-170 vs 4864!)
+        self.layer_union = []
+        for l_i in range(self.L):
+            parts = [p["by_layer"][l_i]["u_neu"] for p in self.packed if p["by_layer"][l_i] is not None]
+            if not parts:
+                self.layer_union.append(None)
+                continue
+            union_neu = torch.unique(torch.cat(parts))
+            self.layer_union.append(union_neu)
+            for p in self.packed:
+                spec = p["by_layer"][l_i]
+                if spec is not None:
+                    spec["union_idx"] = torch.searchsorted(union_neu, spec["u_neu"])
 
         need_z = any(p["Kg"] > 0 for p in self.packed)
         for i, li in enumerate(self.layers):
@@ -721,9 +754,13 @@ class MultiColonySinglePassHook:
             self.handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
 
     def _layer_forward(self, l_i, x):
-        B, T, H = x.shape
-        h = x.detach().float() if self.detach_writes else x.float()
-        D_tot = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
+        B, T, _ = x.shape
+        x_src = x.detach() if self.detach_writes else x
+        union_neu = self.layer_union[l_i]
+        d_tot = (
+            torch.zeros(B, T, len(union_neu), device=x.device, dtype=torch.float32)
+            if union_neu is not None else None
+        )
 
         for p in self.packed:
             if l_i == 0:
@@ -735,7 +772,7 @@ class MultiColonySinglePassHook:
             spec = p["by_layer"][l_i]
             if spec is not None:
                 neu = spec["neu"]
-                x_l = ((h[:, :, neu] - p["mu_x"][l_i, neu]) / p["sd_x"][l_i, neu]).clamp(-3.0, 3.0)
+                x_l = ((x_src[:, :, neu].float() - spec["mu_l"]) * spec["inv_sd_l"]).clamp(-3.0, 3.0)
                 z_l = p["layer_z"][l_i] if p["Kg"] > 0 else None
 
                 s_in = torch.zeros_like(p["bus_sum"]) if p["cut"] else (p["bus_sum"] / (p["bus_cnt"] + 1.0).sqrt())
@@ -765,11 +802,11 @@ class MultiColonySinglePassHook:
                     p["bus_sum"] = p["bus_sum"] + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
                     p["bus_cnt"] = p["bus_cnt"] + spec["p_emit"].sum()
 
-                D_m = torch.zeros(B, T, H, device=x.device, dtype=torch.float32)
-                D_m.index_add_(2, neu, a * p["pre_g"])
-                nrm_m = D_m.norm(dim=2, keepdim=True)
-                D_m = D_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
-                D_tot = D_tot + p["f_scale"] * D_m
+                d_m = torch.zeros(B, T, len(spec["u_neu"]), device=x.device, dtype=torch.float32)
+                d_m.index_add_(2, spec["inv_neu"], a * p["pre_g"])
+                nrm_m = d_m.norm(dim=2, keepdim=True)
+                d_m = d_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
+                d_tot.index_add_(2, spec["union_idx"], p["f_scale"] * d_m)
 
             if l_i == self.L - 1 and p["top_down"] and p["step_decay"] > 0.0 and not p["cut"]:
                 s_end_last = (p["bus_sum"][:, -1:, :] / (p["bus_cnt"] + 1.0).sqrt()).detach()
@@ -778,30 +815,40 @@ class MultiColonySinglePassHook:
                 else:
                     p["td_state"] = p["step_decay"] * s_end_last
 
-        # Combined post-H1 homeostasis cap across the entire stacked write!
-        nrm_t = D_tot.norm(dim=2, keepdim=True)
-        D_tot = D_tot * torch.where(nrm_t > self.layer_cap, self.layer_cap / nrm_t.clamp_min(1e-12), torch.ones_like(nrm_t))
+        if union_neu is None:
+            return None
+
+        # Combined post-H1 homeostasis cap across the sparse union (~85-170 floats vs 4864!)
+        nrm_t = d_tot.norm(dim=2, keepdim=True)
+        d_tot = d_tot * torch.where(nrm_t > self.layer_cap, self.layer_cap / nrm_t.clamp_min(1e-12), torch.ones_like(nrm_t))
 
         if T == 1 or (isinstance(self.start, int) and self.start == 0):
-            delta = (self.beta * h.norm(dim=2, keepdim=True)) * D_tot
+            h_nrm = x_src.norm(dim=2, keepdim=True).float()
+            delta_u = (self.beta * h_nrm) * d_tot
             if self.detach_writes:
-                delta = delta.detach()
-            return (x + delta.to(x.dtype),)
+                delta_u = delta_u.detach()
+            y = x.clone()
+            y.index_add_(2, union_neu, delta_u.to(x.dtype))
+            return (y,)
         if isinstance(self.start, int):
             if self.start < T:
-                delta = (self.beta * h[:, self.start:].norm(dim=2, keepdim=True)) * D_tot[:, self.start:]
+                h_nrm = x_src[:, self.start:].norm(dim=2, keepdim=True).float()
+                delta_u = (self.beta * h_nrm) * d_tot[:, self.start:]
                 if self.detach_writes:
-                    delta = delta.detach()
+                    delta_u = delta_u.detach()
                 y = x.clone()
-                y[:, self.start:] = y[:, self.start:] + delta.to(x.dtype)
+                y[:, self.start:].index_add_(2, union_neu, delta_u.to(x.dtype))
                 return (y,)
             return None
         pos_t = torch.arange(T, device=x.device)[None, :]
         mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
-        delta = (self.beta * h.norm(dim=2, keepdim=True)) * D_tot * mask
+        h_nrm = x_src.norm(dim=2, keepdim=True).float()
+        delta_u = (self.beta * h_nrm) * d_tot * mask
         if self.detach_writes:
-            delta = delta.detach()
-        return (x + delta.to(x.dtype),)
+            delta_u = delta_u.detach()
+        y = x.clone()
+        y.index_add_(2, union_neu, delta_u.to(x.dtype))
+        return (y,)
 
     def arm(self, start=0):
         self.start = start if isinstance(start, torch.Tensor) else int(start)

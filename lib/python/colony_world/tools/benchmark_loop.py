@@ -14,6 +14,7 @@ in a continuous biological Day -> Sleep -> Disjoint-Holdout Consolidation -> Res
 """
 import argparse
 import gc
+import hashlib
 import json
 import os
 import sys
@@ -33,13 +34,36 @@ from colony_world.colony_net import (  # noqa: E402
     compute_seq_verdict_and_credit_weights,
     density_preserving_scales,
 )
+from colony_world.day_backend import (  # noqa: E402
+    VLLMResidentSession,
+    detect_day_backend,
+    maybe_compile_host,
+    vllm_http_generate,
+)
 from colony_world.dual_surrogate import MultiColonySinglePassHook, prioritized_question_probs  # noqa: E402
 from colony_world.tools.colony_sleep import _start_of, load_full_host  # noqa: E402
 from colony_world.tools.parasite_ps1 import graph  # noqa: E402
 
 
-def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch_size=32, return_seqs=False):
-    """Evaluate a list of benchmark tasks via REAL batched free autoregressive greedy generation."""
+def _gpu_profile(dev):
+    """Auto-tune batch sizes & teacher offload cleanly across RTX 3090 (24GB), 3080 Ti (12GB), 4060 (8GB), CPU."""
+    if dev.type != "cuda":
+        return dict(vram_gb=0.0, eval_bs=16, exact_bs=32, margin_bs=8, day_q_chunk=4,
+                    proj_chunk=8, teacher_bs=8, offload_3b=True, offload_sleep=False)
+    vram_gb = torch.cuda.get_device_properties(dev).total_memory / 1e9
+    if vram_gb >= 20.0:  # RTX 3090 / 4090 (24GB+)
+        return dict(vram_gb=vram_gb, eval_bs=128, exact_bs=128, margin_bs=48, day_q_chunk=16,
+                    proj_chunk=32, teacher_bs=64, offload_3b=False, offload_sleep=False)
+    if vram_gb >= 11.0:  # RTX 3080 Ti / 3060 12GB / 4070+
+        return dict(vram_gb=vram_gb, eval_bs=64, exact_bs=128, margin_bs=32, day_q_chunk=12,
+                    proj_chunk=24, teacher_bs=40, offload_3b=False, offload_sleep=False)
+    # 8 GB class (RTX 4060 Laptop / 3070) — bf16 fits eval_bs=64 cleanly, offload 3.8B teacher & sleep
+    return dict(vram_gb=vram_gb, eval_bs=64, exact_bs=96, margin_bs=24, day_q_chunk=10,
+                proj_chunk=16, teacher_bs=24, offload_3b=True, offload_sleep=True)
+
+
+def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch_size=64, return_seqs=False):
+    """Evaluate a list of benchmark tasks via REAL length-bucketed batched free autoregressive greedy generation."""
     if not tasks:
         empty = (torch.zeros(0, dtype=torch.bool), [], [])
         return (*empty, []) if return_seqs else empty
@@ -48,12 +72,16 @@ def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch
     enc = [plain.encode(t["prompt"]) for t in tasks]
     starts_rel = [_start_of(plain, t["prompt"]) for t in tasks]
     max_nt = max(int(t.get("max_new_tokens", 128)) for t in tasks)
-    right = torch.zeros(len(tasks), dtype=torch.bool)
-    texts, lens, seqs = [], [], []
+    n_t = len(tasks)
+    right = torch.zeros(n_t, dtype=torch.bool)
+    texts, lens, seqs = [""] * n_t, [0] * n_t, [([], False)] * n_t
 
-    for i0 in range(0, len(tasks), batch_size):
-        b = enc[i0:i0 + batch_size]
-        st_b = starts_rel[i0:i0 + batch_size]
+    # Length-bucket prompts so short prompts are never padded to the longest outlier!
+    order = sorted(range(n_t), key=lambda i: len(enc[i]))
+    for i0 in range(0, n_t, batch_size):
+        idxs = order[i0:i0 + batch_size]
+        b = [enc[i] for i in idxs]
+        st_b = [starts_rel[i] for i in idxs]
         mx = max(len(x) for x in b)
         inp = torch.full((len(b), mx), pad_id, dtype=torch.long, device=dev)
         attn = torch.zeros_like(inp)
@@ -72,16 +100,16 @@ def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch
             )
         if hook is not None:
             hook.disarm()
-        for j in range(len(b)):
+        for j, orig_i in enumerate(idxs):
             raw_seq = out[j, mx:].tolist()
             hit_eos = im_end in raw_seq
             seq = raw_seq[:raw_seq.index(im_end) + 1] if hit_eos else raw_seq
-            lens.append(len(seq))
-            seqs.append((seq, hit_eos))
+            lens[orig_i] = len(seq)
+            seqs[orig_i] = (seq, hit_eos)
             txt = tok.decode(seq, skip_special_tokens=True)
-            texts.append(txt)
-            t = tasks[i0 + j]
-            right[i0 + j] = verify_answer(txt, t["answer"], t["verifier"])
+            texts[orig_i] = txt
+            t = tasks[orig_i]
+            right[orig_i] = verify_answer(txt, t["answer"], t["verifier"])
     return (right, texts, lens, seqs) if return_seqs else (right, texts, lens)
 
 
@@ -101,6 +129,50 @@ def _token_margins_live(model, pid, ref, dev, hook=None, start=0):
             hook.disarm()
 
 
+def _token_margins_live_batch(model, items, pad_id, dev, hook=None, batch_size=24):
+    """Batched exact per-token margin evaluation for a list of `(pid, ref, start_rel)` tuples (~10x faster!)."""
+    if not items:
+        return []
+    n = len(items)
+    out_ms = [None] * n
+    full_ids = [pid + ref[:-1] for pid, ref, _ in items]
+    order = sorted(range(n), key=lambda i: len(full_ids[i]))
+
+    for i0 in range(0, n, batch_size):
+        idxs = order[i0:i0 + batch_size]
+        mx = max(len(full_ids[i]) for i in idxs)
+        inp = torch.full((len(idxs), mx), pad_id, dtype=torch.long, device=dev)
+        attn = torch.zeros_like(inp)
+        st_row = torch.zeros(len(idxs), dtype=torch.long, device=dev)
+        pls = []
+        for j, idx_i in enumerate(idxs):
+            seq_i = full_ids[idx_i]
+            pl = mx - len(seq_i)
+            pls.append(pl)
+            inp[j, pl:] = torch.tensor(seq_i, device=dev)
+            attn[j, pl:] = 1
+            st_row[j] = pl + items[idx_i][2]
+        if hook is not None:
+            hook.arm(start=st_row)
+        try:
+            with torch.no_grad():
+                pos_ids = attn.long().cumsum(dim=-1) - 1
+                pos_ids.masked_fill_(attn == 0, 0)
+                hs = model.model(input_ids=inp, attention_mask=attn, position_ids=pos_ids).last_hidden_state
+                for j, idx_i in enumerate(idxs):
+                    pid, ref, _ = items[idx_i]
+                    p0 = pls[j] + len(pid) - 1
+                    lg = model.lm_head(hs[j, p0:p0 + len(ref)]).float()
+                    rt = torch.tensor(ref, device=dev)
+                    r1 = lg.gather(1, rt[:, None]).squeeze(1)
+                    lg.scatter_(1, rt[:, None], -float("inf"))
+                    out_ms[idx_i] = (r1 - lg.max(1).values).cpu()
+        finally:
+            if hook is not None:
+                hook.disarm()
+    return out_ms
+
+
 def parse_teacher_spec(spec: str):
     """Parse `--teacher-model` spec: either a single path/id or `bench=path,bench2=path2` map."""
     if not spec or not spec.strip():
@@ -118,9 +190,12 @@ def parse_teacher_spec(spec: str):
     return out
 
 
-def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list, cache_dir: Path, log):
+def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list, cache_dir: Path, log,
+                          day_backend: str = "hf", vllm_teacher_url: str = "", vllm_teacher_model: str = ""):
     """Pre-generate & cache greedy teacher traces BEFORE loading the student host (zero VRAM contention!).
 
+    Supports in-process vLLM (10x-100x faster on Linux RTX 3090/3080Ti), remote/WSL2 vLLM HTTP server,
+    and VRAM-aware bf16 HuggingFace fallback.
     Returns `{bench_name: [dict(q, ok, hit_eos, len, text), ...]}` for every round benchmark that has a teacher.
     """
     if not teacher_spec:
@@ -158,21 +233,86 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
         tok_t.padding_side = "left"
         if tok_t.pad_token_id is None:
             tok_t.pad_token_id = tok_t.eos_token_id
-        # Use bf16; for larger teachers (e.g. Phi-3.5 3.8B on 8GB GPU), device_map='auto' avoids OOM cleanly
-        use_auto = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
+        dev0 = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        prof = _gpu_profile(dev0)
+
+        # Fast path A: Remote / WSL2 vLLM HTTP server for teacher
+        if vllm_teacher_url:
+            m_name = vllm_teacher_model or t_path
+            for b_name, tasks, c_file in missing:
+                tb = time.time()
+                max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
+                raw_prompts = [
+                    tok_t.apply_chat_template([{"role": "user", "content": t["prompt"]}],
+                                              tokenize=False, add_generation_prompt=True)
+                    for t in tasks
+                ]
+                outs = vllm_http_generate(
+                    vllm_teacher_url, m_name, raw_prompts, tok_t, tok_t.eos_token_id,
+                    max_new_tokens=max_nt, n=1, temperature=0.0,
+                )
+                rows, n_ok = [], 0
+                for qi, comp_list in enumerate(outs):
+                    seq, hit_eos, txt = comp_list[0]
+                    ok = hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"])
+                    n_ok += int(ok)
+                    rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
+                json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
+                log(f"  [Teacher vLLM-HTTP] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                    f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
+                    f"[{time.time()-tb:.1f}s -> {c_file.name}]")
+                traces[b_name] = rows
+            continue
+
+        # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 / 3080 Ti -> Continuous Batching!)
+        is_large = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
+        if day_backend == "vllm" and not (is_large and prof["offload_3b"]):
+            with VLLMResidentSession(t_path, dtype="bfloat16", log=log) as vsess:
+                for b_name, tasks, c_file in missing:
+                    tb = time.time()
+                    max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
+                    prompts = [
+                        tok_t.encode(
+                            tok_t.apply_chat_template([{"role": "user", "content": t["prompt"]}],
+                                                      tokenize=False, add_generation_prompt=True),
+                            add_special_tokens=False,
+                        )
+                        for t in tasks
+                    ]
+                    outs = vsess.generate_from_token_ids(
+                        prompts, max_new_tokens=max_nt, eos_token_id=tok_t.eos_token_id,
+                        n=1, temperature=0.0,
+                    )
+                    rows, n_ok = [], 0
+                    for qi, comp_list in enumerate(outs):
+                        seq, hit_eos, txt = comp_list[0]
+                        ok = hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"])
+                        n_ok += int(ok)
+                        rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
+                    json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
+                    log(f"  [Teacher vLLM] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                        f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
+                        f"[{time.time()-tb:.1f}s -> {c_file.name}]")
+                    traces[b_name] = rows
+            continue
+
+        # Path C: VRAM-aware bf16 HuggingFace fallback (works everywhere including Windows 8GB RTX 4060!)
+        use_auto = is_large and prof["offload_3b"]
+        t_dtype = torch.bfloat16 if (dev0.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
         if use_auto:
+            gpu_mib = max(4000, int(prof["vram_gb"] * 1024 - 900))
             model_t = AutoModelForCausalLM.from_pretrained(
-                t_path, torch_dtype=torch.bfloat16,
-                device_map="auto", max_memory={0: "7200MiB", "cpu": "24GiB"},
+                t_path, torch_dtype=t_dtype,
+                device_map="auto", max_memory={0: f"{gpu_mib}MiB", "cpu": "24GiB"},
             ).eval()
-            bs = 20
+            bs = prof["teacher_bs"]
         else:
             model_t = AutoModelForCausalLM.from_pretrained(
-                t_path, torch_dtype=torch.bfloat16,
-            ).to("cuda:0").eval()
-            bs = 32
-        dev0 = torch.device("cuda:0")
-        log(f"  [Teacher loaded] {m_tag} in {time.time() - t0:.1f}s (device_map={'auto' if use_auto else 'cuda:0'})")
+                t_path, torch_dtype=t_dtype,
+            ).to(dev0).eval()
+            bs = prof["teacher_bs"] if is_large else min(64, prof["teacher_bs"] * 2)
+        log(f"  [Teacher loaded] {m_tag} in {time.time() - t0:.1f}s "
+            f"(device_map={'auto' if use_auto else str(dev0)}, vram={prof['vram_gb']:.1f}GB, bs={bs})")
 
         try:
             for b_name, tasks, c_file in missing:
@@ -223,7 +363,8 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
 
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0,
-                      teacher_rows=None, teacher_mode="hybrid", proj_samples=3):
+                      teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
+                      day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None):
     """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
 
     Applies three 100% task-agnostic quality filters:
@@ -232,100 +373,198 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
       3. Reachability & consistency filter (`n_bifs <= max_bifs`, `worst_m >= min_margin`, and on MCQ
          requiring >= 2/N verified hits for on-policy rollouts to suppress 1-in-4 coin-flip noise).
 
-    When `teacher_rows` is supplied (`teacher_mode` in {'hybrid', 'project', 'raw'}):
-      - `hybrid` (recommended): keeps clean on-policy traces first; for remaining failures where the
-        teacher succeeded, generates `1 greedy + proj_samples` student dialect rewrites (plus raw teacher
-        trace candidate) and picks the minimum-bifurcation verified candidate passing the reachability gate!
-      - `project`: skips on-policy sampling on greedy failures and uses projected/raw teacher rescues directly.
-      - `raw`: uses verified raw teacher traces directly on greedy failures (best for same-family concise teachers).
+    Accelerators (RTX 3090 / 3080 Ti / 4060 compatible):
+      - `day_backend == "vllm"` (in-process vLLM on Linux/WSL2): Continuous Batching for stack=0 Day + projection!
+      - `day_backend == "vllm_http"` (remote/WSL2 vLLM server): works even from Windows; accelerates stack=0 Day
+        AND offloads unhooked teacher dialect projection on EVERY round (even when stack >= 1)!
+      - `day_backend in ("hf", "compile")`: length-bucketed bf16 HF + batched margins (+ torch.compile on Linux).
     """
+    prof = _gpu_profile(dev)
     tok.padding_side = "left"
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     enc = [plain.encode(t["prompt"]) for t in tasks]
     starts_rel = [_start_of(plain, t["prompt"]) for t in tasks]
     max_nt = max(int(t.get("max_new_tokens", 128)) for t in tasks)
 
+    use_vllm_inproc = (day_backend == "vllm" and not stack_members and student_model_path is not None)
+    use_vllm_http_day = (day_backend == "vllm_http" and not stack_members and bool(vllm_url))
+    use_vllm_http_proj = (day_backend == "vllm_http" and bool(vllm_url))
+    vllm_sess = None
+    offloaded_student = False
+
     hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
     n_dropped_trunc, n_dropped_unreach, n_dropped_lucky = 0, 0, 0
     n_teacher_proj, n_teacher_raw = 0, 0
     try:
+        if use_vllm_inproc:
+            # Temporarily park PyTorch student on CPU so vLLM owns the GPU cleanly for Continuous Batching!
+            model.to("cpu")
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            offloaded_student = True
+            vllm_sess = VLLMResidentSession(str(student_model_path), dtype="bfloat16", log=log)
+
         # 1. Greedy pass@1 with current stack active (keep exact generated token IDs!)
-        g_ok, _, _, g_seqs = batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=hook,
-                                                  batch_size=32, return_seqs=True)
         refs = [None] * len(tasks)
         n_greedy, n_disc = 0, 0
-        for qi in range(len(tasks)):
-            if bool(g_ok[qi]):
-                seq, hit_eos = g_seqs[qi]
-                if hit_eos:
+        if vllm_sess is not None:
+            g_outs = vllm_sess.generate_from_token_ids(enc, max_new_tokens=max_nt, eos_token_id=im_end,
+                                                       n=1, temperature=0.0, seed=seed)
+            for qi, comp_list in enumerate(g_outs):
+                seq, hit_eos, txt = comp_list[0]
+                if hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"]):
                     n_greedy += 1
                     refs[qi] = seq
+        elif use_vllm_http_day:
+            raw_ps = [tok.decode(p, skip_special_tokens=False) for p in enc]
+            g_outs = vllm_http_generate(vllm_url, vllm_model or str(student_model_path), raw_ps, tok, im_end,
+                                        max_new_tokens=max_nt, n=1, temperature=0.0, seed=seed)
+            for qi, comp_list in enumerate(g_outs):
+                seq, hit_eos, txt = comp_list[0]
+                if hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"]):
+                    n_greedy += 1
+                    refs[qi] = seq
+        else:
+            g_ok, _, _, g_seqs = batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=hook,
+                                                      batch_size=prof["eval_bs"], return_seqs=True)
+            for qi in range(len(tasks)):
+                if bool(g_ok[qi]):
+                    seq, hit_eos = g_seqs[qi]
+                    if hit_eos:
+                        n_greedy += 1
+                        refs[qi] = seq
 
-        # 2. On-policy sampling on greedy failures (skipped only if teacher_rows provided and mode != 'hybrid')
+        # 2. On-policy sampling on greedy failures (Continuous Batching in vLLM or length-bucketed HF!)
         do_onpolicy = (teacher_rows is None) or (teacher_mode == "hybrid")
-        fail_qs = [qi for qi in range(len(tasks)) if refs[qi] is None]
-        if do_onpolicy and samples > 0:
-            for i0 in range(0, len(fail_qs), 8):
-                chunk_q = fail_qs[i0:i0 + 8]
-                b = [enc[qi] for qi in chunk_q]
-                st_b = [starts_rel[qi] for qi in chunk_q]
-                mx = max(len(x) for x in b)
-                rep = [x for x in b for _ in range(samples)]
-                st_rep = [s for s in st_b for _ in range(samples)]
-                inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
-                attn = torch.zeros_like(inp)
-                st_row = torch.zeros(len(rep), dtype=torch.long, device=dev)
-                for j, x in enumerate(rep):
-                    pl = mx - len(x)
-                    inp[j, pl:] = torch.tensor(x, device=dev)
-                    attn[j, pl:] = 1
-                    st_row[j] = pl + st_rep[j]
-                torch.manual_seed(seed + i0)
-                if hook is not None:
-                    hook.arm(start=st_row)
-                with torch.no_grad():
-                    out_g = model.generate(
-                        input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                        do_sample=True, temperature=temperature, top_p=0.95,
-                        eos_token_id=im_end, pad_token_id=pad_id,
-                    )
-                if hook is not None:
-                    hook.disarm()
-
-                for bi, qi in enumerate(chunk_q):
-                    cands = []
-                    n_hits_clean = 0
+        fail_qs = sorted([qi for qi in range(len(tasks)) if refs[qi] is None], key=lambda q: len(enc[q]))
+        verified_onpolicy = []  # (qi, seq)
+        hits_by_q = {}
+        if do_onpolicy and samples > 0 and fail_qs:
+            if vllm_sess is not None:
+                s_outs = vllm_sess.generate_from_token_ids(
+                    [enc[qi] for qi in fail_qs], max_new_tokens=max_nt, eos_token_id=im_end,
+                    n=samples, temperature=temperature, top_p=0.95, seed=seed + 11,
+                )
+                for qi, comp_list in zip(fail_qs, s_outs):
                     t = tasks[qi]
-                    for r in range(samples):
-                        raw_seq = out_g[bi * samples + r, mx:].tolist()
-                        if im_end not in raw_seq:
+                    seen_s, n_hits_clean = set(), 0
+                    for seq, hit_eos, txt in comp_list:
+                        if not hit_eos:
                             n_dropped_trunc += 1
                             continue
-                        seq = raw_seq[:raw_seq.index(im_end) + 1]
-                        txt = tok.decode(seq, skip_special_tokens=True)
                         if verify_answer(txt, t["answer"], t["verifier"]):
                             n_hits_clean += 1
-                            ms = _token_margins_live(model, enc[qi], seq, dev, hook=hook, start=starts_rel[qi])
-                            nb = int((ms <= 0).sum())
-                            worst_m = float(ms.min())
-                            if nb <= max_bifs and worst_m >= min_margin:
-                                cands.append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
-                            else:
-                                n_dropped_unreach += 1
-                    min_req_hits = 2 if t["verifier"] == "mcq" else 1
-                    if cands and n_hits_clean >= min_req_hits:
+                            key = tuple(seq)
+                            if key not in seen_s:
+                                seen_s.add(key)
+                                verified_onpolicy.append((qi, seq))
+                    hits_by_q[qi] = n_hits_clean
+            elif use_vllm_http_day:
+                raw_ps = [tok.decode(enc[qi], skip_special_tokens=False) for qi in fail_qs]
+                s_outs = vllm_http_generate(
+                    vllm_url, vllm_model or str(student_model_path), raw_ps, tok, im_end,
+                    max_new_tokens=max_nt, n=samples, temperature=temperature, top_p=0.95, seed=seed + 11,
+                )
+                for qi, comp_list in zip(fail_qs, s_outs):
+                    t = tasks[qi]
+                    seen_s, n_hits_clean = set(), 0
+                    for seq, hit_eos, txt in comp_list:
+                        if not hit_eos:
+                            n_dropped_trunc += 1
+                            continue
+                        if verify_answer(txt, t["answer"], t["verifier"]):
+                            n_hits_clean += 1
+                            key = tuple(seq)
+                            if key not in seen_s:
+                                seen_s.add(key)
+                                verified_onpolicy.append((qi, seq))
+                    hits_by_q[qi] = n_hits_clean
+            else:
+                q_chunk = max(4, prof["day_q_chunk"])
+                for i0 in range(0, len(fail_qs), q_chunk):
+                    chunk_q = fail_qs[i0:i0 + q_chunk]
+                    b = [enc[qi] for qi in chunk_q]
+                    st_b = [starts_rel[qi] for qi in chunk_q]
+                    mx = max(len(x) for x in b)
+                    rep = [x for x in b for _ in range(samples)]
+                    st_rep = [s for s in st_b for _ in range(samples)]
+                    inp = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
+                    attn = torch.zeros_like(inp)
+                    st_row = torch.zeros(len(rep), dtype=torch.long, device=dev)
+                    for j, x in enumerate(rep):
+                        pl = mx - len(x)
+                        inp[j, pl:] = torch.tensor(x, device=dev)
+                        attn[j, pl:] = 1
+                        st_row[j] = pl + st_rep[j]
+                    torch.manual_seed(seed + i0)
+                    if hook is not None:
+                        hook.arm(start=st_row)
+                    with torch.no_grad():
+                        out_g = model.generate(
+                            input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
+                            do_sample=True, temperature=temperature, top_p=0.95,
+                            eos_token_id=im_end, pad_token_id=pad_id,
+                        )
+                    if hook is not None:
+                        hook.disarm()
+
+                    for bi, qi in enumerate(chunk_q):
+                        t = tasks[qi]
+                        seen_s = set()
+                        n_hits_clean = 0
+                        for r in range(samples):
+                            raw_seq = out_g[bi * samples + r, mx:].tolist()
+                            if im_end not in raw_seq:
+                                n_dropped_trunc += 1
+                                continue
+                            seq = raw_seq[:raw_seq.index(im_end) + 1]
+                            txt = tok.decode(seq, skip_special_tokens=True)
+                            if verify_answer(txt, t["answer"], t["verifier"]):
+                                n_hits_clean += 1
+                                key = tuple(seq)
+                                if key not in seen_s:
+                                    seen_s.add(key)
+                                    verified_onpolicy.append((qi, seq))
+                        hits_by_q[qi] = n_hits_clean
+
+        # 3. Teacher rescue + task-agnostic student dialect projection!
+        # Note: if in-process vLLM is resident, generate teacher projections BEFORE shutting down vLLM,
+        # then restore PyTorch student ONCE for all batched margin checks!
+        cand_pool_teacher = []  # (qi, seq, kind)
+        onpolicy_resolved_qs = {
+            qi for qi, n_h in hits_by_q.items()
+            if n_h >= (2 if tasks[qi]["verifier"] == "mcq" else 1)
+        }
+        if teacher_rows is not None:
+            t_by_q = {r["q"]: r for r in teacher_rows if r.get("ok") and r.get("text")}
+            # When using in-process vLLM, project all greedy-failed questions that weren't cleanly hit on-policy
+            # (or if HF is already on GPU, score on-policy margins first so we skip already-solved qs!)
+            if vllm_sess is None and verified_onpolicy:
+                m_items = [(enc[qi], seq, starts_rel[qi]) for qi, seq in verified_onpolicy]
+                ms_list = _token_margins_live_batch(model, m_items, pad_id, dev, hook=hook, batch_size=prof["margin_bs"])
+                cands_by_q = {}
+                for (qi, seq), ms in zip(verified_onpolicy, ms_list):
+                    nb, worst_m = int((ms <= 0).sum()), float(ms.min())
+                    if nb <= max_bifs and worst_m >= min_margin:
+                        cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
+                    else:
+                        n_dropped_unreach += 1
+                for qi, cands in cands_by_q.items():
+                    min_req_hits = 2 if tasks[qi]["verifier"] == "mcq" else 1
+                    if hits_by_q.get(qi, 0) >= min_req_hits:
                         cands.sort(key=lambda x: (x[0], x[1], x[2]))
                         refs[qi] = cands[0][3]
                         n_disc += 1
-                    elif cands and n_hits_clean < min_req_hits:
+                    else:
                         n_dropped_lucky += 1
+                verified_onpolicy = []  # already scored!
 
-        # 3. Teacher rescue + task-agnostic student dialect projection on remaining unresolved failures!
-        if teacher_rows is not None:
-            t_by_q = {r["q"]: r for r in teacher_rows if r.get("ok") and r.get("text")}
-            rem_qs = [qi for qi in range(len(tasks)) if refs[qi] is None and qi in t_by_q]
+            rem_qs = [
+                qi for qi in range(len(tasks))
+                if refs[qi] is None and qi in t_by_q and (vllm_sess is None or qi not in onpolicy_resolved_qs)
+            ]
             if rem_qs:
-                # Build rewrite prompts for dialect projection (only if mode != 'raw')
                 rew_enc = {}
                 if teacher_mode != "raw":
                     for qi in rem_qs:
@@ -336,84 +575,163 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                             f"Reference solution:\n{t_by_q[qi]['text']}"
                         )
                         rew_enc[qi] = plain.encode(p_rew)
+                    rem_qs.sort(key=lambda q: len(rew_enc[q]))
 
-                for i0 in range(0, len(rem_qs), 16):
-                    chunk_q = rem_qs[i0:i0 + 16]
-                    # Evaluate raw teacher trace candidate for each question
-                    cands_by_q = {qi: [] for qi in chunk_q}
-                    for qi in chunk_q:
-                        raw_txt = t_by_q[qi]["text"]
-                        raw_seq = tok.encode(raw_txt, add_special_tokens=False) + [im_end]
-                        if len(raw_seq) <= max_nt + 32:
-                            ms = _token_margins_live(model, enc[qi], raw_seq, dev, hook=hook, start=starts_rel[qi])
-                            nb, wm = int((ms <= 0).sum()), float(ms.min())
-                            if nb <= max_bifs and wm >= min_margin:
-                                cands_by_q[qi].append((nb, -float(ms.clamp_max(0).sum()), len(raw_seq), raw_seq, "raw"))
+                for qi in rem_qs:
+                    raw_seq = tok.encode(t_by_q[qi]["text"], add_special_tokens=False) + [im_end]
+                    if len(raw_seq) <= max_nt + 32:
+                        cand_pool_teacher.append((qi, raw_seq, "raw"))
 
-                    # Generate 1 greedy + `proj_samples` sampled student dialect rewrites (without colony hook
-                    # during rewrite conditioning; margins are evaluated WITH current stack hook!)
-                    if teacher_mode != "raw":
-                        b = [rew_enc[qi] for qi in chunk_q]
-                        mx = max(len(x) for x in b)
-                        inp = torch.full((len(b), mx), pad_id, dtype=torch.long, device=dev)
-                        attn = torch.zeros_like(inp)
-                        for j, x in enumerate(b):
-                            inp[j, mx - len(x):] = torch.tensor(x, device=dev)
-                            attn[j, mx - len(x):] = 1
-                        with torch.no_grad():
-                            out_gr = model.generate(
-                                input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
-                                do_sample=False, eos_token_id=im_end, pad_token_id=pad_id,
+                if teacher_mode != "raw":
+                    if vllm_sess is not None:
+                        p_ids = [rew_enc[qi] for qi in rem_qs]
+                        gr_outs = vllm_sess.generate_from_token_ids(
+                            p_ids, max_new_tokens=max_nt, eos_token_id=im_end, n=1, temperature=0.0, seed=seed + 77,
+                        )
+                        sp_outs = (
+                            vllm_sess.generate_from_token_ids(
+                                p_ids, max_new_tokens=max_nt, eos_token_id=im_end,
+                                n=proj_samples, temperature=0.6, top_p=0.95, seed=seed + 7777,
                             )
-                        proj_seqs_by_q = {qi: [out_gr[j, mx:].tolist()] for j, qi in enumerate(chunk_q)}
-
-                        if proj_samples > 0:
-                            rep = [x for x in b for _ in range(proj_samples)]
-                            inp_s = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
-                            attn_s = torch.zeros_like(inp_s)
-                            for j, x in enumerate(rep):
-                                inp_s[j, mx - len(x):] = torch.tensor(x, device=dev)
-                                attn_s[j, mx - len(x):] = 1
-                            torch.manual_seed(seed + 7777 + i0)
-                            with torch.no_grad():
-                                out_sp = model.generate(
-                                    input_ids=inp_s, attention_mask=attn_s, max_new_tokens=max_nt,
-                                    do_sample=True, temperature=0.6, top_p=0.95,
-                                    eos_token_id=im_end, pad_token_id=pad_id,
-                                )
-                            for j, qi in enumerate(chunk_q):
-                                for r in range(proj_samples):
-                                    proj_seqs_by_q[qi].append(out_sp[j * proj_samples + r, mx:].tolist())
-
-                        for qi in chunk_q:
-                            t = tasks[qi]
-                            seen_s = set()
-                            for raw_seq in proj_seqs_by_q[qi]:
-                                if im_end not in raw_seq:
+                            if proj_samples > 0 else [[] for _ in rem_qs]
+                        )
+                        for qi, gl, sl in zip(rem_qs, gr_outs, sp_outs):
+                            t, seen_s = tasks[qi], set()
+                            for seq, hit_eos, txt in list(gl) + list(sl):
+                                if not hit_eos:
                                     continue
-                                seq = raw_seq[:raw_seq.index(im_end) + 1]
                                 key = tuple(seq)
                                 if key in seen_s:
                                     continue
                                 seen_s.add(key)
-                                txt = tok.decode(seq, skip_special_tokens=True)
                                 if verify_answer(txt, t["answer"], t["verifier"]):
-                                    ms = _token_margins_live(model, enc[qi], seq, dev, hook=hook, start=starts_rel[qi])
-                                    nb, wm = int((ms <= 0).sum()), float(ms.min())
-                                    if nb <= max_bifs and wm >= min_margin:
-                                        cands_by_q[qi].append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq, "proj"))
+                                    cand_pool_teacher.append((qi, seq, "proj"))
+                    elif use_vllm_http_proj:
+                        raw_ps = [tok.decode(rew_enc[qi], skip_special_tokens=False) for qi in rem_qs]
+                        gr_outs = vllm_http_generate(
+                            vllm_url, vllm_model or str(student_model_path), raw_ps, tok, im_end,
+                            max_new_tokens=max_nt, n=1, temperature=0.0, seed=seed + 77,
+                        )
+                        sp_outs = (
+                            vllm_http_generate(
+                                vllm_url, vllm_model or str(student_model_path), raw_ps, tok, im_end,
+                                max_new_tokens=max_nt, n=proj_samples, temperature=0.6, top_p=0.95, seed=seed + 7777,
+                            )
+                            if proj_samples > 0 else [[] for _ in rem_qs]
+                        )
+                        for qi, gl, sl in zip(rem_qs, gr_outs, sp_outs):
+                            t, seen_s = tasks[qi], set()
+                            for seq, hit_eos, txt in list(gl) + list(sl):
+                                if not hit_eos:
+                                    continue
+                                key = tuple(seq)
+                                if key in seen_s:
+                                    continue
+                                seen_s.add(key)
+                                if verify_answer(txt, t["answer"], t["verifier"]):
+                                    cand_pool_teacher.append((qi, seq, "proj"))
+                    else:
+                        p_chunk = prof["proj_chunk"]
+                        for i0 in range(0, len(rem_qs), p_chunk):
+                            chunk_q = rem_qs[i0:i0 + p_chunk]
+                            b = [rew_enc[qi] for qi in chunk_q]
+                            mx = max(len(x) for x in b)
+                            inp = torch.full((len(b), mx), pad_id, dtype=torch.long, device=dev)
+                            attn = torch.zeros_like(inp)
+                            for j, x in enumerate(b):
+                                inp[j, mx - len(x):] = torch.tensor(x, device=dev)
+                                attn[j, mx - len(x):] = 1
+                            with torch.no_grad():
+                                out_gr = model.generate(
+                                    input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
+                                    do_sample=False, eos_token_id=im_end, pad_token_id=pad_id,
+                                )
+                            proj_seqs_by_q = {qi: [out_gr[j, mx:].tolist()] for j, qi in enumerate(chunk_q)}
 
-                    for qi in chunk_q:
-                        cands = cands_by_q[qi]
-                        if cands:
-                            cands.sort(key=lambda x: (x[0], x[1], x[2]))
-                            refs[qi] = cands[0][3]
-                            n_disc += 1
-                            if cands[0][4] == "proj":
-                                n_teacher_proj += 1
-                            else:
-                                n_teacher_raw += 1
+                            if proj_samples > 0:
+                                rep = [x for x in b for _ in range(proj_samples)]
+                                inp_s = torch.full((len(rep), mx), pad_id, dtype=torch.long, device=dev)
+                                attn_s = torch.zeros_like(inp_s)
+                                for j, x in enumerate(rep):
+                                    inp_s[j, mx - len(x):] = torch.tensor(x, device=dev)
+                                    attn_s[j, mx - len(x):] = 1
+                                torch.manual_seed(seed + 7777 + i0)
+                                with torch.no_grad():
+                                    out_sp = model.generate(
+                                        input_ids=inp_s, attention_mask=attn_s, max_new_tokens=max_nt,
+                                        do_sample=True, temperature=0.6, top_p=0.95,
+                                        eos_token_id=im_end, pad_token_id=pad_id,
+                                    )
+                                for j, qi in enumerate(chunk_q):
+                                    for r in range(proj_samples):
+                                        proj_seqs_by_q[qi].append(out_sp[j * proj_samples + r, mx:].tolist())
+
+                            for qi in chunk_q:
+                                t = tasks[qi]
+                                seen_s = set()
+                                for raw_seq in proj_seqs_by_q[qi]:
+                                    if im_end not in raw_seq:
+                                        continue
+                                    seq = raw_seq[:raw_seq.index(im_end) + 1]
+                                    key = tuple(seq)
+                                    if key in seen_s:
+                                        continue
+                                    seen_s.add(key)
+                                    txt = tok.decode(seq, skip_special_tokens=True)
+                                    if verify_answer(txt, t["answer"], t["verifier"]):
+                                        cand_pool_teacher.append((qi, seq, "proj"))
+
+        # Shut down in-process vLLM & bring PyTorch student back to GPU for exact batched margin scoring
+        if vllm_sess is not None:
+            vllm_sess.close()
+            vllm_sess = None
+        if offloaded_student:
+            model.to(dev)
+            offloaded_student = False
+
+        # Score any deferred on-policy candidates (from vLLM path or no-teacher path)
+        if verified_onpolicy:
+            m_items = [(enc[qi], seq, starts_rel[qi]) for qi, seq in verified_onpolicy]
+            ms_list = _token_margins_live_batch(model, m_items, pad_id, dev, hook=hook, batch_size=prof["margin_bs"])
+            cands_by_q = {}
+            for (qi, seq), ms in zip(verified_onpolicy, ms_list):
+                nb, worst_m = int((ms <= 0).sum()), float(ms.min())
+                if nb <= max_bifs and worst_m >= min_margin:
+                    cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
+                else:
+                    n_dropped_unreach += 1
+            for qi, cands in cands_by_q.items():
+                min_req_hits = 2 if tasks[qi]["verifier"] == "mcq" else 1
+                if hits_by_q.get(qi, 0) >= min_req_hits:
+                    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                    refs[qi] = cands[0][3]
+                    n_disc += 1
+                else:
+                    n_dropped_lucky += 1
+
+        # Score teacher raw + projected candidates for all still-unresolved questions
+        cand_pool_rem = [(qi, seq, kind) for qi, seq, kind in cand_pool_teacher if refs[qi] is None]
+        if cand_pool_rem:
+            m_items = [(enc[qi], seq, starts_rel[qi]) for qi, seq, _ in cand_pool_rem]
+            ms_list = _token_margins_live_batch(model, m_items, pad_id, dev, hook=hook, batch_size=prof["margin_bs"])
+            cands_by_q = {}
+            for (qi, seq, kind), ms in zip(cand_pool_rem, ms_list):
+                nb, wm = int((ms <= 0).sum()), float(ms.min())
+                if nb <= max_bifs and wm >= min_margin:
+                    cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq, kind))
+            for qi, cands in cands_by_q.items():
+                cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                refs[qi] = cands[0][3]
+                n_disc += 1
+                if cands[0][4] == "proj":
+                    n_teacher_proj += 1
+                else:
+                    n_teacher_raw += 1
     finally:
+        if vllm_sess is not None:
+            vllm_sess.close()
+        if offloaded_student:
+            model.to(dev)
         if hook is not None:
             hook.close()
 
@@ -490,6 +808,13 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                         tot_kept += len(active_ks)
                         tot_bifs += len(neg_ks)
 
+                    # Detach hidden states BEFORE the backward loop to free autograd refs immediately!
+                    hs_cpu = (
+                        [o.hidden_states[li][0].detach().half().cpu() for li in layers]
+                        if pca_k > 0 else None
+                    )
+                    del o, lg, right_lg, other_lg
+
                     for idx_k, k in enumerate(active_ks):
                         g = torch.autograd.grad(ms[k], deltas, retain_graph=(idx_k < len(active_ks) - 1))
                         end_pos = len(pid) + k
@@ -500,8 +825,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                         m_list.append(float(ms_cpu[k]))
                         G_list.append(Gk.half().cpu())
                         X_list.append(torch.cat([down_in[i][p_idx] for i in range(L)]).half().cpu())
-                        if pca_k > 0:
-                            R_list.append(torch.stack([o.hidden_states[li][0, p_idx].detach().half().cpu() for li in layers]))
+                        if hs_cpu is not None:
+                            R_list.append(torch.stack([hs_cpu[i][p_idx] for i in range(L)]))
             finally:
                 if stack_hook is not None:
                     stack_hook.disarm()
@@ -602,20 +927,41 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
     return ranked[:max(1, min(top_k, W))], [round(x, 4) for x in scores]
 
 
-def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers):
-    """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved')."""
+def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers,
+               early_abort_target=None):
+    """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved').
+
+    When `early_abort_target=(target_name, min_pct)` or `(target_name, min_pct, strict)` is supplied,
+    evaluates `target_name` FIRST and aborts immediately (returning `None`) if it fails the target gate:
+      - `strict=True`: requires strictly positive target gain (`pct > min_pct + 1e-6`), blocking false
+        accepts that tie `+0` on the day's benchmark while harvesting cheap points on `C`.
+      - `strict=False`: non-regression (`pct >= min_pct - 1e-6`).
+    """
+    prof = _gpu_profile(dev)
     hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
     out = {}
+    names = list(bench_map.keys())
+    if early_abort_target is not None and early_abort_target[0] in bench_map:
+        t_name = early_abort_target[0]
+        names = [t_name] + [n for n in names if n != t_name]
     try:
-        for name, b in bench_map.items():
+        for name in names:
+            b = bench_map[name]
             ts = b[split]
-            bs = 64 if b["verifier"] == "exact" else 32
+            bs = prof["exact_bs"] if b["verifier"] == "exact" else prof["eval_bs"]
             ok, _, lens = batched_greedy_bench(model, tok, plain, ts, im_end, dev, hook=hook, batch_size=bs)
             n_ok = int(ok.sum())
+            pct = round(100.0 * n_ok / max(len(ts), 1), 2)
             out[name] = dict(
-                right=n_ok, n=len(ts), pct=round(100.0 * n_ok / max(len(ts), 1), 2),
+                right=n_ok, n=len(ts), pct=pct,
                 avg_len=round(sum(lens) / max(len(lens), 1), 1),
             )
+            if early_abort_target is not None and name == early_abort_target[0]:
+                min_pct = float(early_abort_target[1])
+                strict = bool(early_abort_target[2]) if len(early_abort_target) >= 3 else False
+                failed = (pct <= min_pct + 1e-6) if strict else (pct < min_pct - 1e-6)
+                if failed:
+                    return None
     finally:
         if hook is not None:
             hook.close()
@@ -629,7 +975,7 @@ def main():
     ap.add_argument("--always", default="C", help="safeguard benchmark always rehearsed (empty to disable)")
     ap.add_argument("--n-life", type=int, default=160)
     ap.add_argument("--n-life-c", type=int, default=160)
-    ap.add_argument("--n-holdout", type=int, default=48)
+    ap.add_argument("--n-holdout", type=int, default=80)
     ap.add_argument("--n-reserved", type=int, default=150)
     ap.add_argument("--n-reserved-c", type=int, default=250)
     ap.add_argument("--samples", type=int, default=8)
@@ -663,6 +1009,25 @@ def main():
                     help="how to combine teacher rescues with student exploration")
     ap.add_argument("--proj-samples", type=int, default=3,
                     help="sampled student dialect rewrites per teacher rescue (in addition to 1 greedy rewrite)")
+    ap.add_argument("--day-backend", default="auto", choices=("auto", "hf", "compile", "vllm", "vllm_http"),
+                    help="Day generation engine: auto picks in-process vLLM on Linux/RTX 3090/3080Ti or fast bf16 HF")
+    ap.add_argument("--vllm-url", default="",
+                    help="optional OpenAI-compatible vLLM server URL for student Day/projection (e.g. http://host:8000/v1)")
+    ap.add_argument("--vllm-model", default="", help="model name on --vllm-url server (defaults to local qwen05 path)")
+    ap.add_argument("--vllm-teacher-url", default="", help="optional vLLM server URL for teacher trace generation")
+    ap.add_argument("--vllm-teacher-model", default="", help="model name on --vllm-teacher-url server")
+    ap.add_argument("--compile-mode", default="default", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+                    help="torch.compile mode when --day-backend compile is selected")
+    ap.add_argument("--host-dtype", default="auto", choices=("auto", "bf16", "fp32"),
+                    help="host precision: auto uses native bf16 on Ampere/Ada GPUs (RTX 3080Ti/3090/4060)")
+    ap.add_argument("--attn", default="auto", choices=("auto", "sdpa", "eager"),
+                    help="attention backend: auto uses PyTorch SDPA on CUDA (Flash/MemEff on Ampere/Ada)")
+    ap.add_argument("--full-consolidate", action="store_true",
+                    help="disable 2-stage (w*, s*) holdout search and evaluate full top_k x scales grid")
+    ap.add_argument("--allow-target-tie", dest="strict_target", action="store_false", default=True,
+                    help="allow Consolidate to accept a +0 tie on the day's target benchmark (default requires strict >)")
+    ap.add_argument("--cache-pool", action="store_true",
+                    help="cache Round-1 (stack=0) Day+Trace pools to runs/.pools/ for instant re-runs")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -690,22 +1055,38 @@ def main():
         else:
             bench_map[name] = load_benchmark(name, n_life=a.n_life, n_holdout=a.n_holdout, n_reserved=a.n_reserved)
 
-    # 1.5 Pre-generate & cache teacher traces BEFORE loading Qwen-0.5B (full 8GB VRAM for each!)
+    day_backend = detect_day_backend(a.day_backend, vllm_url=a.vllm_url)
+
+    # 1.5 Pre-generate & cache teacher traces BEFORE loading Qwen-0.5B (full VRAM for each!)
     teacher_spec = parse_teacher_spec(a.teacher_model)
     teacher_traces = ensure_teacher_traces(
         teacher_spec, bench_map, round_list, Path(root) / "runs" / ".teachers", log,
+        day_backend=day_backend, vllm_teacher_url=a.vllm_teacher_url, vllm_teacher_model=a.vllm_teacher_model,
     )
 
-    hs = load_full_host([dict(prompt="What is 10 + 10?", answer="20")], layers=(0, 24), beta=a.beta)
+    host_dt = (
+        "auto" if a.host_dtype == "auto"
+        else (torch.bfloat16 if a.host_dtype == "bf16" else torch.float32)
+    )
+    student_model_path = Path(root) / "runs" / ".models" / "qwen05"
+    hs = load_full_host([dict(prompt="What is 10 + 10?", answer="20")], layers=(0, 24), beta=a.beta,
+                        dtype=host_dt, attn_implementation=a.attn, model_path=student_model_path)
     hs["writer"].close()
     dev, model, tok, plain, im_end = hs["dev"], hs["model"], hs["tok"], hs["plain"], hs["im_end"]
     layers, L, H = hs["layers"], hs["L"], hs["H"]
+    prof = _gpu_profile(dev)
+    if day_backend == "compile":
+        model, compiled_ok = maybe_compile_host(model, mode=a.compile_mode, log=log)
+        if not compiled_ok:
+            day_backend = "hf"
 
     sub_path = os.path.join(root, "runs", ".substrates", "qwen05-24L-k8.pt")
     nbr, cw = graph(0, L, H, dev) if os.path.exists(sub_path) else (None, None)
 
     log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, 24L, W={a.worlds}, ticks={a.ticks}, "
-        f"rounds={round_list}, always={always_list}, sc={a.step_credit}, td={a.top_down}, learn={a.learn}) ===")
+        f"rounds={round_list}, always={always_list}, sc={a.step_credit}, td={a.top_down}, learn={a.learn}, "
+        f"day_backend={day_backend}, dtype={str(hs['dtype']).split('.')[-1]}, attn={hs['attn_implementation']}, "
+        f"vram={prof['vram_gb']:.1f}GB) ===")
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
@@ -740,49 +1121,78 @@ def main():
         active_groups = [b_name] + seen_earlier
         log(f"\n--- ROUND {rnd}/{len(round_list)}: DAY={b_name}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
 
-        # ---------------- DAY r (with stack[0..r-1] ACTIVE!) ----------------
-        dt0 = time.time()
-        kept_cur, day_stats = sample_day_traces(
-            model, tok, plain, bench_map[b_name]["life"], im_end, dev,
-            stack_members=stack, beta=a.beta, layers=layers,
-            samples=a.samples, temperature=a.temperature,
-            max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
-            teacher_rows=teacher_traces.get(b_name), teacher_mode=a.teacher_mode,
-            proj_samples=a.proj_samples,
-        )
-        rehearsal_bank[b_name] = kept_cur
-        log(f"  Day {rnd} ({b_name}, {time.time()-dt0:.1f}s): greedy={day_stats['greedy_ok']}/{day_stats['total']}, "
-            f"discovered={day_stats['newly_discovered']} (t_proj={day_stats['teacher_proj']}, t_raw={day_stats['teacher_raw']}), "
-            f"kept={day_stats['kept']}/{day_stats['total']} "
-            f"({100*day_stats['kept']/max(day_stats['total'],1):.1f}%, "
-            f"filtered trunc={day_stats['dropped_trunc']}/unreach={day_stats['dropped_unreach']}/lucky={day_stats['dropped_lucky']})")
+        # ---------------- DAY r + TRACE r (with optional stack=0 disk cache for instant re-runs!) ----------------
+        pool_cache_file = None
+        if a.cache_pool and len(stack) == 0:
+            key_str = json.dumps(dict(
+                b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
+                samples=a.samples, temp=a.temperature, max_bifs=a.max_bifs, min_m=a.min_margin,
+                m_cut=a.margin_cutoff, max_s=a.max_steps, t_mod=teacher_spec.get(b_name, teacher_spec.get("*", "")),
+                t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), seed=a.seed + 1000 * rnd,
+            ), sort_keys=True)
+            h_hex = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
+            p_dir = Path(root) / "runs" / ".pools"
+            p_dir.mkdir(parents=True, exist_ok=True)
+            pool_cache_file = p_dir / f"{b_name}_{h_hex}.pt"
 
-        if not kept_cur:
-            log(f"  Day {rnd}: 0 verified traces discovered on {b_name}; skipping round.")
-            continue
+        if pool_cache_file is not None and pool_cache_file.exists():
+            cached_p = torch.load(pool_cache_file, map_location="cpu")
+            kept_cur, day_stats, rpool = cached_p["kept_cur"], cached_p["day_stats"], cached_p["rpool"]
+            rehearsal_bank[b_name] = kept_cur
+            ts = rpool["trace_stats"]
+            log(f"  [Pool cache hit] {pool_cache_file.name}: kept={day_stats['kept']}/{day_stats['total']}, "
+                f"{len(rpool['m0'])} steps, bifs={ts['neg_bifs']}")
+        else:
+            dt0 = time.time()
+            kept_cur, day_stats = sample_day_traces(
+                model, tok, plain, bench_map[b_name]["life"], im_end, dev,
+                stack_members=stack, beta=a.beta, layers=layers,
+                samples=a.samples, temperature=a.temperature,
+                max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
+                teacher_rows=teacher_traces.get(b_name), teacher_mode=a.teacher_mode,
+                proj_samples=a.proj_samples, day_backend=day_backend,
+                student_model_path=student_model_path, vllm_url=a.vllm_url,
+                vllm_model=a.vllm_model, log=log,
+            )
+            rehearsal_bank[b_name] = kept_cur
+            log(f"  Day {rnd} ({b_name}, {time.time()-dt0:.1f}s): greedy={day_stats['greedy_ok']}/{day_stats['total']}, "
+                f"discovered={day_stats['newly_discovered']} (t_proj={day_stats['teacher_proj']}, t_raw={day_stats['teacher_raw']}), "
+                f"kept={day_stats['kept']}/{day_stats['total']} "
+                f"({100*day_stats['kept']/max(day_stats['total'],1):.1f}%, "
+                f"filtered trunc={day_stats['dropped_trunc']}/unreach={day_stats['dropped_unreach']}/lucky={day_stats['dropped_lucky']})")
 
-        # Build round training items: current benchmark + rehearsal of earlier benchmarks & C
-        train_items = []
-        for t, ref in kept_cur:
-            train_items.append((b_name, t, ref, a.margin_cutoff, a.max_steps))
-        for g in seen_earlier:
-            items_g = rehearsal_bank.get(g, [])
-            if g == "C":
-                for t, ref in items_g:
-                    train_items.append(("C", t, ref, 8.0, 8))
-            else:
-                for t, ref in items_g[:a.rehearsal_cap]:
-                    train_items.append((g, t, ref, a.margin_cutoff, a.max_steps))
+            if not kept_cur:
+                log(f"  Day {rnd}: 0 verified traces discovered on {b_name}; skipping round.")
+                continue
 
-        tt0 = time.time()
-        rpool = trace_round_pool(model, tok, plain, im_end, dev, train_items, stack, layers, a.beta, pca_k=a.pca_k)
-        ts = rpool["trace_stats"]
-        pruned_pct = 100.0 * (ts["raw_toks"] - ts["kept_steps"]) / max(ts["raw_toks"], 1)
-        log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
-            f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']})")
+            # Build round training items: current benchmark + rehearsal of earlier benchmarks & C
+            train_items = []
+            for t, ref in kept_cur:
+                train_items.append((b_name, t, ref, a.margin_cutoff, a.max_steps))
+            for g in seen_earlier:
+                items_g = rehearsal_bank.get(g, [])
+                if g == "C":
+                    for t, ref in items_g:
+                        train_items.append(("C", t, ref, 8.0, 8))
+                else:
+                    for t, ref in items_g[:a.rehearsal_cap]:
+                        train_items.append((g, t, ref, a.margin_cutoff, a.max_steps))
+
+            tt0 = time.time()
+            rpool = trace_round_pool(model, tok, plain, im_end, dev, train_items, stack, layers, a.beta, pca_k=a.pca_k)
+            ts = rpool["trace_stats"]
+            pruned_pct = 100.0 * (ts["raw_toks"] - ts["kept_steps"]) / max(ts["raw_toks"], 1)
+            log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
+                f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']})")
+            if pool_cache_file is not None:
+                torch.save(dict(kept_cur=kept_cur, day_stats=day_stats, rpool=rpool), pool_cache_file)
 
         # ---------------- SLEEP r (24L ColonyNet, W parallel worlds) ----------------
         st0 = time.time()
+        if prof["offload_sleep"]:
+            model.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
         seq_idx = rpool["seq_idx"].to(dev)
         G_gpu = rpool["G"].view(rpool["G"].shape[0], L * H).to(dev)
         X_gpu = rpool["X"].to(dev)
@@ -832,28 +1242,53 @@ def main():
         top_ws, sur_scores = screen_top_worlds_surrogate(colony, rpool, active_groups, top_k=a.top_k_verify)
 
         del seq_idx, G_gpu, X_gpu, Z_gpu, seq_m
+        gc.collect()
         torch.cuda.empty_cache()
+        if prof["offload_sleep"]:
+            model.to(dev)
 
-        # ---------------- CONSOLIDATE r (Disjoint Holdout Champion (w*, s*) in REAL Free-Greedy!) ----------------
+        # ---------------- CONSOLIDATE r (2-Stage Early-Abort Holdout Champion in REAL Free-Greedy!) ----------------
         vt0 = time.time()
         active_bench_map = {g: bench_map[g] for g in active_groups}
         base_bal = sum(cur_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
         best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(cur_hold_scores)
+        target_floor = cur_hold_scores[b_name]["pct"]
+        n_evals, n_aborts = 0, 0
 
-        for w in top_ws:
-            for s_val in cand_scales:
-                cand_member = dict(
-                    colony=colony, world_j=w, f_scale=s_val,
-                    mu_x=rpool["mu_x"], sd_x=rpool["sd_x"], pca_bases=rpool["pca_bases"],
-                )
-                h_res = eval_suite(model, tok, plain, im_end, dev, active_bench_map, "holdout",
-                                   stack + [cand_member], a.beta, layers)
-                bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
-                # Target non-regression gate: do NOT accept a round colony that sacrifices the day's own
-                # target benchmark B_r on holdout just to harvest cheap points on C!
-                target_ok = h_res[b_name]["pct"] >= cur_hold_scores[b_name]["pct"] - 1e-6
-                if target_ok and bal > best_bal + 1e-6:
-                    best_w, best_s, best_bal, best_h_detail = w, s_val, bal, h_res
+        def _try_cand(w_c, s_c):
+            nonlocal best_w, best_s, best_bal, best_h_detail, n_evals, n_aborts
+            n_evals += 1
+            cand_member = dict(
+                colony=colony, world_j=w_c, f_scale=s_c,
+                mu_x=rpool["mu_x"], sd_x=rpool["sd_x"], pca_bases=rpool["pca_bases"],
+            )
+            h_res = eval_suite(
+                model, tok, plain, im_end, dev, active_bench_map, "holdout",
+                stack + [cand_member], a.beta, layers,
+                early_abort_target=(b_name, target_floor, a.strict_target),
+            )
+            if h_res is None:
+                n_aborts += 1
+                return
+            bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
+            if bal > best_bal + 1e-6:
+                best_w, best_s, best_bal, best_h_detail = w_c, s_c, bal, h_res
+
+        if a.full_consolidate or len(cand_scales) <= 1:
+            for w in top_ws:
+                for s_val in cand_scales:
+                    _try_cand(w, s_val)
+        else:
+            # Stage 1: screen all top_ws at mid scale (e.g. 0.8), aborting early on target regressions!
+            mid_s = cand_scales[len(cand_scales) // 2]
+            for w in top_ws:
+                _try_cand(w, mid_s)
+            # Stage 2: refine remaining scales ONLY on the best passing world (or top_ws[0] if none passed mid_s)
+            refine_ws = [best_w] if best_w >= 0 else top_ws[:2]
+            for w in refine_ws:
+                for s_val in cand_scales:
+                    if s_val != mid_s:
+                        _try_cand(w, s_val)
 
         accepted = (best_w >= 0 and best_s > 0.0)
         if accepted:
@@ -868,7 +1303,9 @@ def main():
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],
                 pca_bases=rpool["pca_bases"],
             ), out / f"round{rnd}_champion.pt")
-        log(f"  Consolidate {rnd} ({time.time()-vt0:.1f}s, top_ws={top_ws}, sur={sur_scores}): "
+        tgt_after = best_h_detail[b_name]["pct"]
+        log(f"  Consolidate {rnd} ({time.time()-vt0:.1f}s, evals={n_evals}, aborts={n_aborts}, strict={a.strict_target}, "
+            f"top_ws={top_ws}, sur={sur_scores}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}% | "
             f"hold_bal {base_bal:.2f}% -> {best_bal:.2f}% | accepted={accepted} (w*={best_w}, s*={best_s})")
 
         # ---------------- JUDGE r (ALL Reserved Benchmarks in REAL Free-Greedy!) ----------------

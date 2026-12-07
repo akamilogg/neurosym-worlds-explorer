@@ -66,10 +66,37 @@ def parse_int_map(s):
     return {k: int(v) for k, v in (x.split("=") for x in s.split(",") if x)}
 
 
-def load_full_host(tasks, layers=None, beta=0.04):
-    from parasite_world.__main__ import load
+def load_full_host(tasks, layers=None, beta=0.04, dtype=torch.float32, attn_implementation="eager", model_path=None):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, tok = load(Path(root) / "runs" / ".models" / "qwen05", torch.float32)
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    if dtype == "auto":
+        dtype = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    m_path = Path(root) / "runs" / ".models" / "qwen05" if model_path is None else Path(model_path)
+    tok = AutoTokenizer.from_pretrained(m_path, local_files_only=True)
+    req_attn = attn_implementation
+    if req_attn == "auto":
+        # Transformers requires torch >= 2.1.1 for SDPA; auto-enable on RTX 3090/3080Ti/4060 with newer torch
+        tv = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:3] if p.isdigit())
+        req_attn = "sdpa" if (dev.type == "cuda" and tv >= (2, 1, 1)) else "eager"
+    prev_dt = torch.get_default_dtype()
+    try:
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                m_path, torch_dtype=dtype, local_files_only=True,
+                attn_implementation=req_attn,
+            ).to(dev).eval().requires_grad_(False)
+        except (ImportError, ValueError):
+            torch.set_default_dtype(prev_dt)
+            req_attn = "eager"
+            model = AutoModelForCausalLM.from_pretrained(
+                m_path, torch_dtype=dtype, local_files_only=True,
+                attn_implementation="eager",
+            ).to(dev).eval().requires_grad_(False)
+    finally:
+        torch.set_default_dtype(prev_dt)
     L_all = model.config.num_hidden_layers
     H = model.config.intermediate_size
     lo, hi = (0, L_all) if layers is None else layers
@@ -79,7 +106,8 @@ def load_full_host(tasks, layers=None, beta=0.04):
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     writer = Writer(model, list(range(lo, hi)), beta)
     return dict(model=model, tok=tok, plain=plain, im_end=im_end, writer=writer,
-                layers=list(range(lo, hi)), lo=lo, L=hi - lo, H=H, beta=beta, dev=dev)
+                layers=list(range(lo, hi)), lo=lo, L=hi - lo, H=H, beta=beta, dev=dev,
+                dtype=dtype, attn_implementation=req_attn)
 
 
 def _compact_subset(pool, q_indices, dev):
