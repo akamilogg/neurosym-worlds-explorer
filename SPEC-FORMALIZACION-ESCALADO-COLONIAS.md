@@ -168,3 +168,36 @@ Los resultados actuales establecen un **mecanismo real, reproducible y estadíst
 4. **Test 4 · Agnosticismo real fuera de Transformers:**
    - *Hipótesis:* el formalismo de la sección 2 no depende de la arquitectura Transformer.
    - *Prueba:* aplicar `ColonyNet` sin modificar la dinámica de `Sleep` a un huésped **no-Transformer** (p. ej., un modelo **Mamba / SSM** pequeño o una red recurrente/convolucional con verificador exacto). Una ganancia significativa con `0` daño en salvaguarda validaría experimentalmente el carácter universal del principio.
+
+---
+
+## 6. Comandos reproducibles para continuar en otro entorno (Linux / WSL2 + CUDA)
+
+Requisitos mínimos: `torch >= 2.2` (CUDA), `triton`, `transformers`, `safetensors`, `requests` (y opcionalmente `vllm` para acelerar `Day` con `stack=0`). Todos los tests de paridad y regresión se verifican con:
+```bash
+PYTHONPATH=lib/python python -m unittest lib/python/tests/test_colony_net.py lib/python/tests/test_colony_serving.py
+```
+
+1. **Curva multi-noche limpia (`--fresh-life-slices` + `--fresh-holdout-slices` + `--damage-mult 1.0`, `n_reserved=500`, sin maestro):**
+   ```bash
+   PYTHONPATH=lib/python python -u -m colony_world.tools.benchmark_loop runs/v2-scale-qwen15-gsm8k-5n-clean \
+     --host-model runs/.models/qwen15 --host-dtype auto --day-backend auto \
+     --rounds gsm8k,gsm8k,gsm8k,gsm8k,gsm8k --always C --safeguard-only \
+     --fresh-life-slices --fresh-holdout-slices --damage-mult 1.0 \
+     --n-life 300 --n-life-c 180 --n-holdout 120 --n-reserved 500 --n-reserved-c 250 \
+     --samples 8 --temperature 0.6 --max-bifs 10 --min-margin -6.0 --max-steps 12 \
+     --worlds 16 --ticks 3000 --verify-scales 0.5,0.8,1.0 --top-k-verify 4 \
+     --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
+     --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
+   ```
+2. **Test 2 · Escalado a `Qwen2.5-3B-Instruct` (`Exp 4`):** mismo comando cambiando `--host-model runs/.models/qwen3b` (en 12 GB usa `offload_sleep=True` automáticamente; en 24 GB corre 100 % en VRAM).
+3. **Evaluación modular Hito M0 (Router A `< 1 ms` + Router B firmas embebidas vs Stack compartido):**
+   ```bash
+   PYTHONPATH=lib/python python -u lib/python/colony_serving/scripts/eval_m0.py \
+     --out runs/v2-m0-eval --host-model runs/.models/qwen15 \
+     --lin-ckpt <ruta_lin>/round1_champion.pt \
+     --gsm-ckpts <ruta_gsm>/round1_champion.pt,<ruta_gsm>/round2_champion.pt,<ruta_gsm>/round3_champion.pt \
+     --shared-ckpts <ruta_exp2>/round1_champion.pt,<ruta_exp2>/round2_champion.pt,<ruta_exp2>/round3_champion.pt \
+     --batch-size 128
+   ```
+

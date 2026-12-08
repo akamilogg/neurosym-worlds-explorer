@@ -34,5 +34,7 @@ lib/*.sh
 lib/*.tap
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 .vscode/
+runs.7z
