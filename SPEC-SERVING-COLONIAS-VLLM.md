@@ -202,6 +202,11 @@ python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-gsm8k-3n \
 - **Noche 3 (`w*=12, s*=1.0`, aceptada, `stack=3`, `1407.5 s`):** `life` greedy `178 → 183/400`; holdout `47.50% → 48.75%`; `gsm8k` reservado **`64/150 (42.67%, +7, +4.67 pts, avg_len 57.0)`**; `C` **`250/250 (100.0%, +0 daño)`**.
 - **Tiempo total:** **`2986.3 s` (49.8 min, `2.02×` más rápido que v1)** con escalado estrictamente monotónico en las 3 noches (`57 → 59 → 61 → 64`) y `3/3` noches aceptadas.
 
+**Validación estadística de curva multi-noche con slices frescos y `n_reserved = 500` (`E:/neurosym-runs/v2-scale-qwen15-gsm8k-5n-fresh`, 08/12/2026, `4987.3 s`, 100 % *self-bootstrapping on-policy* sin maestro `Phi-3.5`, `--fresh-life-slices`, `n_life=300 × 5`, `n_holdout=120`, `n_reserved=500`):**
+- **Curva en test reservado (`500` qs) + McNemar bilateral exacto:** Base `186/500 (37.2%)` → **R1** `194/500 (38.8%, +8, +30/-22, p=0.332)` → **R2** `198/500 (39.6%, +12, +30/-18, p=0.111)` → **R3** **`203/500 (40.6%, +17, +42/-25, p=0.0498)`** | `C 250/250 (100.0%, 0 daño)`.
+- **Validación en 900 problemas frescos no vistos de `life` (`600..1500`):** `464/900 = 51.6%` greedy frente a `46.0%` en R1 (`+5.6 pts`).
+- **Saturación en R4–R5 (`8/8` abortos pese a `sur=0.1621`):** identifica los dos cuellos de botella reales del stack actual: (1) *winner's curse* al reutilizar el mismo holdout fijo (`45.0% → 55.0%`, `+10 pts` vs `+3.4 pts` reales) y (2) *turnover* `+42/-25` bajo el presupuesto compartido `H1` (`beta=0.04`, `stack=3`).
+
 #### Experimento 2 · Ciclo multi-benchmark completo en `Qwen-1.5B` (`linear_cot → arc_challenge → gsm8k + C`)
 Verifica escalado simultáneo multi-tarea en `1.5B` ya con el arreglo de refresco de `cur_hold_scores` + `repetition_penalty=1.0` + `margin_tau=1.0`:
 ```bash

@@ -17,6 +17,7 @@ import gc
 import hashlib
 import inspect
 import json
+import math
 import os
 import sys
 import time
@@ -1241,8 +1242,18 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
     return ranked[:max(1, min(top_k, W))], [round(x, 4) for x in scores]
 
 
+def _mcnemar_exact_p(rescued: int, damaged: int) -> float:
+    """Exact two-sided binomial McNemar p-value for paired binary verdicts (b=rescued, c=damaged)."""
+    n_disc = int(rescued) + int(damaged)
+    if n_disc <= 0:
+        return 1.0
+    k = min(int(rescued), int(damaged))
+    tail = sum(math.comb(n_disc, i) for i in range(k + 1)) * (0.5 ** n_disc)
+    return float(min(1.0, 2.0 * tail))
+
+
 def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers,
-               early_abort_target=None):
+               early_abort_target=None, return_vec=False):
     """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved').
 
     When `early_abort_target=(target_name, min_pct)` or `(target_name, min_pct, strict)` is supplied,
@@ -1254,6 +1265,7 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
     out = {}
+    vecs = {}
     names = list(bench_map.keys())
     if early_abort_target is not None and early_abort_target[0] in bench_map:
         t_name = early_abort_target[0]
@@ -1270,6 +1282,8 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
                 right=n_ok, n=len(ts), pct=pct,
                 avg_len=round(sum(lens) / max(len(lens), 1), 1),
             )
+            if return_vec:
+                vecs[name] = ok.cpu().tolist()
             if early_abort_target is not None and name == early_abort_target[0]:
                 min_pct = float(early_abort_target[1])
                 strict = bool(early_abort_target[2]) if len(early_abort_target) >= 3 else False
@@ -1279,7 +1293,7 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
     finally:
         if hook is not None:
             hook.close()
-    return out
+    return (out, vecs) if return_vec else out
 
 
 def main():
@@ -1350,6 +1364,8 @@ def main():
                     help="make --always safeguard (C) penalty-only during Sleep/Consolidate (0 rescue reward, full damage penalty) so 100%% of positive energy targets the day's benchmark")
     ap.add_argument("--cache-pool", action="store_true",
                     help="cache Round-1 (stack=0) Day+Trace pools to runs/.pools/ for instant re-runs")
+    ap.add_argument("--fresh-life-slices", action="store_true",
+                    help="when a benchmark repeats across nights, give each night a fresh disjoint slice of n_life train tasks")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -1375,7 +1391,10 @@ def main():
         if name == "C":
             bench_map[name] = load_benchmark("C", n_life=a.n_life_c, n_holdout=a.n_holdout, n_reserved=a.n_reserved_c)
         else:
-            bench_map[name] = load_benchmark(name, n_life=a.n_life, n_holdout=a.n_holdout, n_reserved=a.n_reserved)
+            n_occ = max(1, round_list.count(name)) if a.fresh_life_slices else 1
+            bench_map[name] = load_benchmark(
+                name, n_life=a.n_life * n_occ, n_holdout=a.n_holdout, n_reserved=a.n_reserved
+            )
 
     day_backend = detect_day_backend(a.day_backend, vllm_url=a.vllm_url)
 
@@ -1413,7 +1432,9 @@ def main():
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
-    base_res = eval_suite(model, tok, plain, im_end, dev, bench_map, "reserved", [], a.beta, layers)
+    base_res, base_vecs = eval_suite(
+        model, tok, plain, im_end, dev, bench_map, "reserved", [], a.beta, layers, return_vec=True
+    )
     base_hold = eval_suite(model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers)
     avg_base = round(sum(v["pct"] for v in base_res.values()) / len(base_res), 2)
     log(f"  [Round 0 · Qwen Base ({time.time()-t0_b:.1f}s)] " +
@@ -1438,22 +1459,39 @@ def main():
     cand_scales = [float(x) for x in a.verify_scales.split(",") if float(x) > 0.0]
 
     # 3. Successive Day -> Sleep -> Consolidate -> Judge rounds
+    occ_counter = {}
     for rnd, b_name in enumerate(round_list, start=1):
         rt0 = time.time()
+        occ_idx = occ_counter.get(b_name, 0)
+        occ_counter[b_name] = occ_idx + 1
         seen_earlier = [g for g in dict.fromkeys(round_list[:rnd - 1] + always_list) if g != b_name]
         active_groups = [b_name] + seen_earlier
-        log(f"\n--- ROUND {rnd}/{len(round_list)}: DAY={b_name}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
+        if a.fresh_life_slices:
+            sl0, sl1 = occ_idx * a.n_life, (occ_idx + 1) * a.n_life
+            life_tasks_rnd = bench_map[b_name]["life"][sl0:sl1]
+            t_rows_all = teacher_traces.get(b_name)
+            t_rows_rnd = t_rows_all[sl0:sl1] if t_rows_all is not None else None
+            slice_tag = f" [fresh slice {occ_idx + 1}: {sl0}..{sl1}]"
+        else:
+            life_tasks_rnd = bench_map[b_name]["life"]
+            t_rows_rnd = teacher_traces.get(b_name)
+            slice_tag = ""
+        log(f"\n--- ROUND {rnd}/{len(round_list)}: DAY={b_name}{slice_tag}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
 
         # ---------------- DAY r + TRACE r (with optional stack=0 disk cache for instant re-runs!) ----------------
         pool_cache_file = None
         if a.cache_pool and len(stack) == 0:
-            key_str = json.dumps(dict(
+            key_dict = dict(
                 host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
                 samples=a.samples, temp=a.temperature, max_bifs=a.max_bifs, min_m=a.min_margin,
                 m_cut=a.margin_cutoff, max_s=a.max_steps, t_mod=teacher_spec.get(b_name, teacher_spec.get("*", "")),
                 t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
                 seed=a.seed + 1000 * rnd,
-            ), sort_keys=True)
+            )
+            if a.fresh_life_slices:
+                key_dict["fresh"] = True
+                key_dict["slice_idx"] = occ_idx
+            key_str = json.dumps(key_dict, sort_keys=True)
             h_hex = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
             p_dir = Path(root) / "runs" / ".pools"
             p_dir.mkdir(parents=True, exist_ok=True)
@@ -1470,11 +1508,11 @@ def main():
         else:
             dt0 = time.time()
             kept_cur, day_stats = sample_day_traces(
-                model, tok, plain, bench_map[b_name]["life"], im_end, dev,
+                model, tok, plain, life_tasks_rnd, im_end, dev,
                 stack_members=stack, beta=a.beta, layers=layers,
                 samples=a.samples, temperature=a.temperature,
                 max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
-                teacher_rows=teacher_traces.get(b_name), teacher_mode=a.teacher_mode,
+                teacher_rows=t_rows_rnd, teacher_mode=a.teacher_mode,
                 proj_samples=a.proj_samples, day_backend=day_backend,
                 student_model_path=student_model_path, vllm_url=a.vllm_url,
                 vllm_model=a.vllm_model, log=log,
@@ -1680,12 +1718,22 @@ def main():
 
         # ---------------- JUDGE r (ALL Reserved Benchmarks in REAL Free-Greedy!) ----------------
         jt0 = time.time()
-        res_r = eval_suite(model, tok, plain, im_end, dev, bench_map, "reserved", stack, a.beta, layers)
+        res_r, vecs_r = eval_suite(
+            model, tok, plain, im_end, dev, bench_map, "reserved", stack, a.beta, layers, return_vec=True
+        )
         avg_r = round(sum(v["pct"] for v in res_r.values()) / len(res_r), 2)
         parts = []
         for k, v in res_r.items():
             d0 = v["right"] - base_res[k]["right"]
-            parts.append(f"{k}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d})")
+            b0, br = base_vecs[k], vecs_r[k]
+            resc = sum(1 for x, y in zip(b0, br) if (not x) and y)
+            dam = sum(1 for x, y in zip(b0, br) if x and (not y))
+            pval = _mcnemar_exact_p(resc, dam)
+            v["rescued"] = resc
+            v["damaged"] = dam
+            v["mcnemar_p"] = round(pval, 6)
+            p_str = f", +{resc}/-{dam}, p={pval:.4g}" if (resc + dam) > 0 else ""
+            parts.append(f"{k}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_str})")
         log(f"  [Judge R{rnd} ({time.time()-jt0:.1f}s)] " + " | ".join(parts) +
             f" || AVG={avg_r:.2f}% ({avg_r - avg_base:+.2f} pts) [round {time.time()-rt0:.1f}s]")
 
