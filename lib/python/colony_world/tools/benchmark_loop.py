@@ -528,7 +528,8 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
-                      day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None):
+                      day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None,
+                      stack_budget="shared", stack_cap_max=2.5, discovered_only=False):
     """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
 
     Applies three 100% task-agnostic quality filters:
@@ -558,7 +559,13 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     vllm_sess = None
     offloaded_student = False
 
-    hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
+    hook = (
+        MultiColonySinglePassHook(
+            model, stack_members, beta=beta, layers=layers,
+            stack_budget=stack_budget, stack_cap_max=stack_cap_max,
+        )
+        if stack_members else None
+    )
     n_dropped_trunc, n_dropped_unreach, n_dropped_lucky = 0, 0, 0
     n_teacher_proj, n_teacher_raw = 0, 0
     try:
@@ -600,6 +607,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                     if hit_eos:
                         n_greedy += 1
                         refs[qi] = seq
+
+        is_greedy = [r is not None for r in refs]
 
         # 2. On-policy sampling on greedy failures (Continuous Batching in vLLM or length-bucketed HF!)
         do_onpolicy = (teacher_rows is None) or (teacher_mode == "hybrid")
@@ -915,7 +924,11 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         if hook is not None:
             hook.close()
 
-    kept = [(tasks[qi], refs[qi]) for qi in range(len(tasks)) if refs[qi] is not None]
+    kept = [
+        (tasks[qi], refs[qi])
+        for qi in range(len(tasks))
+        if refs[qi] is not None and (not discovered_only or not is_greedy[qi])
+    ]
     return kept, dict(
         total=len(tasks), greedy_ok=n_greedy, newly_discovered=n_disc, kept=len(kept),
         teacher_proj=n_teacher_proj, teacher_raw=n_teacher_raw,
@@ -923,8 +936,55 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     )
 
 
+def sample_day_traces_adaptive(
+    model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
+    *, chunk_size: int, min_discoveries: int = 0, teacher_rows=None, seed: int = 0, log=None, **kw,
+):
+    """Expand Day on-policy experience in chunks of `chunk_size` until `newly_discovered >= min_discoveries`.
+
+    Chunk 0 retains both greedy-passing anchors (to prevent damage) and newly discovered rescues; any extra
+    chunks append ONLY newly discovered rescues (`discovered_only=True`) so Sleep VRAM stays compact while
+    eliminating signal starvation on high-baseline MCQ domains!
+    """
+    if min_discoveries <= 0 or len(tasks) <= chunk_size:
+        return sample_day_traces(
+            model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
+            teacher_rows=teacher_rows, seed=seed, log=log, discovered_only=False, **kw,
+        )
+
+    kept_all = []
+    tot_stats = dict(
+        total=0, greedy_ok=0, newly_discovered=0, kept=0,
+        teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0, chunks=0,
+    )
+    cursor = 0
+    chunk_idx = 0
+    while cursor < len(tasks):
+        c_end = min(len(tasks), cursor + chunk_size)
+        sub_tasks = tasks[cursor:c_end]
+        sub_t = teacher_rows[cursor:c_end] if teacher_rows is not None else None
+        k_c, st_c = sample_day_traces(
+            model, tok, plain, sub_tasks, im_end, dev, stack_members, beta, layers,
+            teacher_rows=sub_t, seed=seed + 17 * chunk_idx, log=log,
+            discovered_only=(chunk_idx > 0), **kw,
+        )
+        kept_all.extend(k_c)
+        for key in ("total", "greedy_ok", "newly_discovered", "kept", "teacher_proj", "teacher_raw",
+                    "dropped_trunc", "dropped_unreach", "dropped_lucky"):
+            tot_stats[key] += int(st_c[key])
+        tot_stats["chunks"] += 1
+        cursor = c_end
+        chunk_idx += 1
+        if tot_stats["newly_discovered"] >= min_discoveries:
+            break
+        if cursor < len(tasks) and log is not None:
+            log(f"    [Adaptive Day] discovered={tot_stats['newly_discovered']}/{min_discoveries} after "
+                f"{cursor}/{len(tasks)} qs -> expanding next chunk ({cursor}..{min(len(tasks), cursor + chunk_size)})")
+    return kept_all, tot_stats
+
+
 def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8,
-                     trace_bs=None):
+                     trace_bs=None, stack_budget="shared", stack_cap_max=2.5):
     """Trace exact 24L+ bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
 
     Batches `trace_bs` length-bucketed questions per forward/backward pass (4-5x faster on RTX 3080Ti/3090
@@ -942,7 +1002,10 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
     bs_t = max(1, bs_t)
 
     stack_hook = (
-        MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers, detach_writes=True)
+        MultiColonySinglePassHook(
+            model, stack_members, beta=beta, layers=layers, detach_writes=True,
+            stack_budget=stack_budget, stack_cap_max=stack_cap_max,
+        )
         if stack_members else None
     )
 
@@ -1258,7 +1321,7 @@ def _mcnemar_exact_p(rescued: int, damaged: int) -> float:
 
 
 def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers,
-               early_abort_target=None, return_vec=False):
+               early_abort_target=None, return_vec=False, stack_budget="shared", stack_cap_max=2.5):
     """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved').
 
     When `early_abort_target=(target_name, min_pct)` or `(target_name, min_pct, strict)` is supplied,
@@ -1268,7 +1331,13 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
       - `strict=False`: non-regression (`pct >= min_pct - 1e-6`).
     """
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
-    hook = MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers) if stack_members else None
+    hook = (
+        MultiColonySinglePassHook(
+            model, stack_members, beta=beta, layers=layers,
+            stack_budget=stack_budget, stack_cap_max=stack_cap_max,
+        )
+        if stack_members else None
+    )
     out = {}
     vecs = {}
     names = list(bench_map.keys())
@@ -1306,7 +1375,17 @@ def main():
     ap.add_argument("out", help="output directory for logs, stack checkpoints, and benchmark_report.json")
     ap.add_argument("--rounds", required=True, help="comma-separated benchmark sequence, e.g. linear_cot,arc_easy,gsm8k")
     ap.add_argument("--always", default="C", help="safeguard benchmark always rehearsed (empty to disable)")
+    ap.add_argument("--zero-shot-probes", default="",
+                    help="comma-separated held-out benchmarks evaluated on reserved every round for pure zero-shot transfer (never trained/rehearsed)")
+    ap.add_argument("--stack-budget", default="shared", choices=("shared", "sqrt", "independent"),
+                    help="combined stack homeostasis norm budget across R colonies: shared (1.0), sqrt (min(sqrt(R), cap_max)), or independent (cap_max)")
+    ap.add_argument("--stack-cap-max", type=float, default=2.5,
+                    help="maximum combined layer L2 cap when --stack-budget is sqrt or independent")
     ap.add_argument("--n-life", type=int, default=160)
+    ap.add_argument("--min-discoveries", type=int, default=0,
+                    help=">0 (e.g. 24): adaptively scan extra train chunks on-policy (up to --max-life) until at least this many new rescues are discovered, eliminating MCQ signal starvation")
+    ap.add_argument("--max-life", type=int, default=0,
+                    help="max train tasks per round when --min-discoveries > 0 (0 = default max(n_life, 480))")
     ap.add_argument("--n-life-c", type=int, default=160)
     ap.add_argument("--n-holdout", type=int, default=80)
     ap.add_argument("--n-reserved", type=int, default=150)
@@ -1393,8 +1472,13 @@ def main():
     round_list = [x.strip() for x in a.rounds.split(",") if x.strip()]
     always_list = [x.strip() for x in a.always.split(",") if x.strip()]
     unique_benches = list(dict.fromkeys(round_list + always_list))
+    probe_list = [x.strip() for x in a.zero_shot_probes.split(",") if x.strip() and x.strip() not in unique_benches]
 
     # 1. Load all benchmarks (strictly disjoint life / holdout / reserved)
+    life_per_occ = (
+        max(a.n_life, a.max_life if a.max_life > 0 else 480)
+        if a.min_discoveries > 0 else a.n_life
+    )
     bench_map = {}
     for name in unique_benches:
         if name == "C":
@@ -1404,10 +1488,16 @@ def main():
             n_occ_hold = max(1, round_list.count(name)) if a.fresh_holdout_slices else 1
             bench_map[name] = load_benchmark(
                 name,
-                n_life=a.n_life * n_occ_life,
+                n_life=life_per_occ * n_occ_life,
                 n_holdout=a.n_holdout * n_occ_hold,
                 n_reserved=a.n_reserved,
             )
+    probe_map = {
+        name: load_benchmark(name, n_life=0, n_holdout=0, n_reserved=a.n_reserved)
+        for name in probe_list
+    }
+    judge_map = dict(bench_map)
+    judge_map.update(probe_map)
 
     day_backend = detect_day_backend(a.day_backend, vllm_url=a.vllm_url)
 
@@ -1439,23 +1529,36 @@ def main():
     nbr, cw = graph(0, L, H, dev) if (L == 24 and H == 4864 and os.path.exists(sub_path)) else (None, None)
 
     log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, host={student_model_path.name} [{m_size_b:.2f}B, {L}L x {H}], "
-        f"W={a.worlds}, ticks={a.ticks}, rounds={round_list}, always={always_list}, sc={a.step_credit}, "
+        f"W={a.worlds}, ticks={a.ticks}, rounds={round_list}, always={always_list}, zs_probes={probe_list}, "
+        f"stack_budget={a.stack_budget}(max={a.stack_cap_max}), sc={a.step_credit}, "
         f"td={a.top_down}, sg_only={a.safeguard_only}, learn={a.learn}, day_backend={day_backend}, "
         f"dtype={str(hs['dtype']).split('.')[-1]}, attn={hs['attn_implementation']}, vram={prof['vram_gb']:.1f}GB) ===")
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
     base_res, base_vecs = eval_suite(
-        model, tok, plain, im_end, dev, bench_map, "reserved", [], a.beta, layers, return_vec=True
+        model, tok, plain, im_end, dev, judge_map, "reserved", [], a.beta, layers, return_vec=True,
+        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
     )
     if a.fresh_holdout_slices:
         base_hold = {}
     else:
-        base_hold = eval_suite(model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers)
-    avg_base = round(sum(v["pct"] for v in base_res.values()) / len(base_res), 2)
+        base_hold = eval_suite(
+            model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+        )
+    avg_base = round(sum(base_res[k]["pct"] for k in bench_map) / len(bench_map), 2)
+    zs_avg_base = (
+        round(sum(base_res[k]["pct"] for k in probe_list) / len(probe_list), 2)
+        if probe_list else None
+    )
+    zs_tag0 = f" | ZS_AVG={zs_avg_base:.2f}%" if zs_avg_base is not None else ""
     log(f"  [Round 0 · Qwen Base ({time.time()-t0_b:.1f}s)] " +
-        " | ".join(f"{k}:{v['right']}/{v['n']} ({v['pct']:.1f}%)" for k, v in base_res.items()) +
-        f" || AVG={avg_base:.2f}%")
+        " | ".join(
+            f"{k}{'[ZS]' if k in probe_map else ''}:{v['right']}/{v['n']} ({v['pct']:.1f}%)"
+            for k, v in base_res.items()
+        ) +
+        f" || AVG={avg_base:.2f}%{zs_tag0}")
 
     # Rehearsal bank stores verified (task, ref) traces for each seen benchmark
     rehearsal_bank = {}
@@ -1468,8 +1571,9 @@ def main():
     stack = []  # list of MultiColonySinglePassHook member dicts
     cur_hold_scores = dict(base_hold)
     report = dict(
-        args=vars(a), rounds_seq=round_list, always=always_list,
-        baseline_reserved=base_res, baseline_avg_pct=avg_base, rounds=[],
+        args=vars(a), rounds_seq=round_list, always=always_list, zero_shot_probes=probe_list,
+        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+        baseline_reserved=base_res, baseline_avg_pct=avg_base, baseline_zs_avg_pct=zs_avg_base, rounds=[],
     )
 
     cand_scales = [float(x) for x in a.verify_scales.split(",") if float(x) > 0.0]
@@ -1483,7 +1587,7 @@ def main():
         seen_earlier = [g for g in dict.fromkeys(round_list[:rnd - 1] + always_list) if g != b_name]
         active_groups = [b_name] + seen_earlier
         if a.fresh_life_slices:
-            sl0, sl1 = occ_idx * a.n_life, (occ_idx + 1) * a.n_life
+            sl0, sl1 = occ_idx * life_per_occ, (occ_idx + 1) * life_per_occ
             life_tasks_rnd = bench_map[b_name]["life"][sl0:sl1]
             t_rows_all = teacher_traces.get(b_name)
             t_rows_rnd = t_rows_all[sl0:sl1] if t_rows_all is not None else None
@@ -1504,6 +1608,9 @@ def main():
                 t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
                 seed=a.seed + 1000 * rnd,
             )
+            if a.min_discoveries > 0:
+                key_dict["min_disc"] = a.min_discoveries
+                key_dict["max_life"] = life_per_occ
             if a.fresh_life_slices:
                 key_dict["fresh"] = True
                 key_dict["slice_idx"] = occ_idx
@@ -1523,15 +1630,17 @@ def main():
                 f"{len(rpool['m0'])} steps, bifs={ts['neg_bifs']}")
         else:
             dt0 = time.time()
-            kept_cur, day_stats = sample_day_traces(
+            kept_cur, day_stats = sample_day_traces_adaptive(
                 model, tok, plain, life_tasks_rnd, im_end, dev,
                 stack_members=stack, beta=a.beta, layers=layers,
+                chunk_size=a.n_life, min_discoveries=a.min_discoveries,
                 samples=a.samples, temperature=a.temperature,
                 max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
                 teacher_rows=t_rows_rnd, teacher_mode=a.teacher_mode,
                 proj_samples=a.proj_samples, day_backend=day_backend,
                 student_model_path=student_model_path, vllm_url=a.vllm_url,
                 vllm_model=a.vllm_model, log=log,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
             )
             rehearsal_bank[b_name] = kept_cur
             log(f"  Day {rnd} ({b_name}, {time.time()-dt0:.1f}s): greedy={day_stats['greedy_ok']}/{day_stats['total']}, "
@@ -1558,7 +1667,10 @@ def main():
                         train_items.append((g, t, ref, a.margin_cutoff, a.max_steps))
 
             tt0 = time.time()
-            rpool = trace_round_pool(model, tok, plain, im_end, dev, train_items, stack, layers, a.beta, pca_k=a.pca_k)
+            rpool = trace_round_pool(
+                model, tok, plain, im_end, dev, train_items, stack, layers, a.beta, pca_k=a.pca_k,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            )
             ts = rpool["trace_stats"]
             pruned_pct = 100.0 * (ts["raw_toks"] - ts["kept_steps"]) / max(ts["raw_toks"], 1)
             log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
@@ -1673,7 +1785,10 @@ def main():
                     b_copy["holdout"] = bench_map[g]["holdout"][:a.n_holdout]
                     active_bench_map[g] = b_copy
             # Evaluate the UNBIASED current stack baseline on this round's fresh holdout slice!
-            rnd_hold_scores = eval_suite(model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers)
+            rnd_hold_scores = eval_suite(
+                model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            )
         else:
             active_bench_map = {g: bench_map[g] for g in active_groups}
             rnd_hold_scores = cur_hold_scores
@@ -1694,17 +1809,19 @@ def main():
                 model, tok, plain, im_end, dev, active_bench_map, "holdout",
                 stack + [cand_member], a.beta, layers,
                 early_abort_target=(b_name, target_floor, a.strict_target),
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
             )
             if h_res is None:
                 n_aborts += 1
                 return
             bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
             if sg_grps:
-                # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on holdout)
-                # and maximize target benchmark FIRST (breaking ties by overall hold_bal)!
+                # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on holdout),
+                # non-regression on overall active hold_bal, and maximize target benchmark FIRST!
                 sg_ok = all(h_res[g]["pct"] >= rnd_hold_scores[g]["pct"] - 2.5 - 1e-6 for g in sg_grps)
+                bal_ok = (bal >= base_bal - 1e-6)
                 tgt_p = h_res[b_name]["pct"]
-                if sg_ok and ((tgt_p > best_tgt + 1e-6) or (abs(tgt_p - best_tgt) <= 1e-6 and bal > best_bal + 1e-6)):
+                if sg_ok and bal_ok and ((tgt_p > best_tgt + 1e-6) or (abs(tgt_p - best_tgt) <= 1e-6 and bal > best_bal + 1e-6)):
                     best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, tgt_p, h_res
             elif bal > best_bal + 1e-6:
                 best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, h_res[b_name]["pct"], h_res
@@ -1739,10 +1856,14 @@ def main():
                 unseen_benches = {g: bench_map[g] for g in bench_map if g not in best_h_detail}
                 if unseen_benches:
                     cur_hold_scores.update(
-                        eval_suite(model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers)
+                        eval_suite(
+                            model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers,
+                            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                        )
                     )
             torch.save(dict(
                 round=rnd, benchmark=b_name, world_j=best_w, f_scale=best_s,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],
                 pca_bases=rpool["pca_bases"],
             ), out / f"round{rnd}_champion.pt")
@@ -1751,12 +1872,17 @@ def main():
             f"top_ws={top_ws}, sur={sur_scores}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}% | "
             f"hold_bal {base_bal:.2f}% -> {best_bal:.2f}% | accepted={accepted} (w*={best_w}, s*={best_s})")
 
-        # ---------------- JUDGE r (ALL Reserved Benchmarks in REAL Free-Greedy!) ----------------
+        # ---------------- JUDGE r (ALL Reserved Benchmarks + Zero-Shot Probes in REAL Free-Greedy!) ----------------
         jt0 = time.time()
         res_r, vecs_r = eval_suite(
-            model, tok, plain, im_end, dev, bench_map, "reserved", stack, a.beta, layers, return_vec=True
+            model, tok, plain, im_end, dev, judge_map, "reserved", stack, a.beta, layers, return_vec=True,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
         )
-        avg_r = round(sum(v["pct"] for v in res_r.values()) / len(res_r), 2)
+        avg_r = round(sum(res_r[k]["pct"] for k in bench_map) / len(bench_map), 2)
+        zs_avg_r = (
+            round(sum(res_r[k]["pct"] for k in probe_list) / len(probe_list), 2)
+            if probe_list else None
+        )
         parts = []
         for k, v in res_r.items():
             d0 = v["right"] - base_res[k]["right"]
@@ -1767,10 +1893,17 @@ def main():
             v["rescued"] = resc
             v["damaged"] = dam
             v["mcnemar_p"] = round(pval, 6)
+            if k in probe_map:
+                v["zero_shot_probe"] = True
             p_str = f", +{resc}/-{dam}, p={pval:.4g}" if (resc + dam) > 0 else ""
-            parts.append(f"{k}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_str})")
+            tag = "[ZS]" if k in probe_map else ""
+            parts.append(f"{k}{tag}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_str})")
+        zs_tag_r = (
+            f" | ZS_AVG={zs_avg_r:.2f}% ({zs_avg_r - zs_avg_base:+.2f} pts)"
+            if zs_avg_r is not None else ""
+        )
         log(f"  [Judge R{rnd} ({time.time()-jt0:.1f}s)] " + " | ".join(parts) +
-            f" || AVG={avg_r:.2f}% ({avg_r - avg_base:+.2f} pts) [round {time.time()-rt0:.1f}s]")
+            f" || AVG={avg_r:.2f}% ({avg_r - avg_base:+.2f} pts){zs_tag_r} [round {time.time()-rt0:.1f}s]")
 
         report["rounds"].append(dict(
             round=rnd, benchmark=b_name, rehearsal=seen_earlier,
@@ -1778,6 +1911,8 @@ def main():
             holdout_before=round(base_bal, 2), holdout_after=round(best_bal, 2),
             accepted=accepted, champion_w=best_w, champion_s=best_s, stack_size=len(stack),
             reserved=res_r, avg_pct=avg_r, delta_avg_pct=round(avg_r - avg_base, 2),
+            zs_avg_pct=zs_avg_r,
+            delta_zs_avg_pct=(round(zs_avg_r - zs_avg_base, 2) if zs_avg_r is not None else None),
             elapsed=round(time.time() - rt0, 1),
         ))
         json.dump(report, open(out / "benchmark_report.json", "w", encoding="utf-8"), indent=1)

@@ -620,14 +620,22 @@ class MultiColonySinglePassHook:
       - Batched free autoregressive `model.generate` (including KV-cache T==1 steps & per-row start tensor).
       - Detached execution during Day `k+1` tracing (`detach_writes=True`) so `autograd.grad` computes
         the EXACT local gradient G around the already-improved `Host + Stack[0..k-1]`!
-      - Combined homeostasis safety cap (`layer_cap=1.0`) across the sum of member writes at every layer.
+      - Combined homeostasis safety cap across the sum of member writes at every layer, controlled by
+        `stack_budget`: `'shared'` (fixed `layer_cap`, default), `'sqrt'` (`min(layer_cap * sqrt(R), stack_cap_max)`),
+        or `'independent'` (each member keeps `layer_cap`; combined cap raised to `max(layer_cap, stack_cap_max)`).
     """
 
     def __init__(self, model, members: list, beta: float, layers=None, layer_cap: float = 1.0,
-                 detach_writes: bool = False, use_triton: bool = True):
+                 detach_writes: bool = False, use_triton: bool = True,
+                 stack_budget: str = "shared", stack_cap_max: float = 2.5):
+        if stack_budget not in ("shared", "sqrt", "independent"):
+            raise ValueError(f"Unknown stack_budget: {stack_budget!r}")
         self.model = model
         self.beta = float(beta)
         self.layer_cap = float(layer_cap)
+        self.stack_budget = str(stack_budget)
+        self.stack_cap_max = float(stack_cap_max)
+        self.eff_stack_cap = self.layer_cap
         self.detach_writes = bool(detach_writes)
         self.use_triton = bool(use_triton)
         self.armed = False
@@ -734,6 +742,14 @@ class MultiColonySinglePassHook:
 
         self.has_recurrence = any((p["step_decay"] > 0.0 and not p["cut"]) for p in self.packed)
         self._recording_td = False
+
+        n_act = max(len(self.packed), 1)
+        if self.stack_budget == "sqrt":
+            self.eff_stack_cap = min(self.layer_cap * math.sqrt(n_act), max(self.layer_cap, self.stack_cap_max))
+        elif self.stack_budget == "independent":
+            self.eff_stack_cap = max(self.layer_cap, self.stack_cap_max)
+        else:
+            self.eff_stack_cap = self.layer_cap
 
         # Precompute per-layer union of occupied neurons across stacked members (~85-170 vs 4864!)
         self.layer_union = []
@@ -864,7 +880,11 @@ class MultiColonySinglePassHook:
 
         # Combined post-H1 homeostasis cap across the sparse union (~85-170 floats vs 4864!)
         nrm_t = d_tot.norm(dim=1, keepdim=True)
-        d_tot = d_tot * torch.where(nrm_t > self.layer_cap, self.layer_cap / nrm_t.clamp_min(1e-12), torch.ones_like(nrm_t))
+        d_tot = d_tot * torch.where(
+            nrm_t > self.eff_stack_cap,
+            self.eff_stack_cap / nrm_t.clamp_min(1e-12),
+            torch.ones_like(nrm_t),
+        )
 
         use_inplace = (not torch.is_grad_enabled())
         if T == 1 or (isinstance(self.start, int) and self.start == 0):

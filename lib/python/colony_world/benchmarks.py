@@ -3,8 +3,11 @@
 Supports standard open benchmarks downloaded once and cached as JSONL in `runs/.benchmarks/`,
 synthetic families from `parasite_world.tasks`, and arbitrary custom `jsonl:<path>` datasets:
   - `gsm8k`         : OpenAI GSM8K math word problems (official train/test split; verifier='number')
+  - `svamp`         : ChilleD/SVAMP math word problems (official train/test split; verifier='number')
   - `arc_easy`      : AI2 ARC-Easy science MCQ (official train/validation/test; verifier='mcq')
   - `arc_challenge` : AI2 ARC-Challenge science MCQ (official train/validation/test; verifier='mcq')
+  - `openbookqa`    : AI2 OpenBookQA science MCQ (official train/validation/test; verifier='mcq')
+  - `commonsense_qa`: CommonsenseQA 5-way MCQ (train->life/holdout, validation->reserved; verifier='mcq')
   - `linear_cot`    : Multi-step linear evaluation with concise reasoning (verifier='number')
   - `C`             : 5-family direct-answer general safeguard (verifier='exact')
   - `jsonl:<path>`  : User-supplied JSONL with {prompt, answer, verifier?, max_new_tokens?}
@@ -48,8 +51,8 @@ def extract_answer(text: str, verifier: str = "number") -> str:
         if m:
             ch = m[-1].upper()
             return {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(ch, ch)
-        # Fallback: standalone A-D near the end
-        m2 = re.findall(r"\b([A-D])\b", s)
+        # Fallback: standalone A-E near the end
+        m2 = re.findall(r"\b([A-E])\b", s)
         return m2[-1].upper() if m2 else ""
     # Default: 'number'
     m = re.findall(r"Answer\s*:\s*\$?\s*([+-]?\d[\d,]*(?:\.\d+)?)", s, flags=re.IGNORECASE)
@@ -74,6 +77,8 @@ def verify_answer(text: str, gold: str, verifier: str = "number") -> bool:
 
 def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
     """Fetch `n_rows` from HuggingFace datasets-server JSON API and cache locally under `runs/.benchmarks/`."""
+    if n_rows <= 0:
+        return []
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     safe = f"{dataset.replace('/', '_')}__{config}__{split}__{n_rows}.jsonl"
     cache_path = CACHE_DIR / safe
@@ -140,6 +145,56 @@ def _format_gsm8k_row(row: dict, idx: int) -> dict:
     )
 
 
+def _format_svamp_row(row: dict, idx: int) -> dict:
+    q = (row.get("question_concat") or f"{row.get('Body', '').strip()} {row.get('Question', '').strip()}").strip()
+    ans = _normalize_number(str(row["Answer"]))
+    prompt = f"Problem: {q}\n{CONCISE_NUM_SUFFIX}"
+    return dict(
+        id=f"svamp/{row.get('ID', idx)}",
+        benchmark="svamp",
+        prompt=prompt,
+        answer=ans,
+        verifier="number",
+        max_new_tokens=192,
+    )
+
+
+def _format_openbookqa_row(row: dict, idx: int) -> dict:
+    labels = row["choices"]["label"]
+    texts = row["choices"]["text"]
+    norm_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
+    norm_labels = [norm_map.get(str(lb).upper(), str(lb).upper()) for lb in labels]
+    choices_str = "\n".join(f"{lb}) {tx}" for lb, tx in zip(norm_labels, texts))
+    ans = norm_map.get(str(row["answerKey"]).strip().upper(), str(row["answerKey"]).strip().upper())
+    prompt = f"Question: {row['question_stem'].strip()}\n{choices_str}\n{CONCISE_MCQ_SUFFIX}"
+    return dict(
+        id=f"openbookqa/{row.get('id', idx)}",
+        benchmark="openbookqa",
+        prompt=prompt,
+        answer=ans,
+        verifier="mcq",
+        max_new_tokens=128,
+    )
+
+
+def _format_commonsense_qa_row(row: dict, idx: int) -> dict:
+    labels = row["choices"]["label"]
+    texts = row["choices"]["text"]
+    norm_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
+    norm_labels = [norm_map.get(str(lb).upper(), str(lb).upper()) for lb in labels]
+    choices_str = "\n".join(f"{lb}) {tx}" for lb, tx in zip(norm_labels, texts))
+    ans = norm_map.get(str(row["answerKey"]).strip().upper(), str(row["answerKey"]).strip().upper())
+    prompt = f"Question: {row['question'].strip()}\n{choices_str}\n{CONCISE_MCQ_SUFFIX}"
+    return dict(
+        id=f"commonsense_qa/{row.get('id', idx)}",
+        benchmark="commonsense_qa",
+        prompt=prompt,
+        answer=ans,
+        verifier="mcq",
+        max_new_tokens=128,
+    )
+
+
 def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved: int = 200) -> dict:
     """Return strictly disjoint splits `dict(name, verifier, max_new_tokens, life, holdout, reserved)`."""
     if name == "gsm8k":
@@ -150,6 +205,14 @@ def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved
         reserved = [_format_gsm8k_row(r, i) for i, r in enumerate(test_rows[:n_reserved])]
         return dict(name=name, verifier="number", max_new_tokens=192, life=life, holdout=holdout, reserved=reserved)
 
+    if name == "svamp":
+        train_rows = _fetch_hf_rows("ChilleD/SVAMP", "default", "train", n_life + n_holdout)
+        test_rows = _fetch_hf_rows("ChilleD/SVAMP", "default", "test", n_reserved)
+        life = [_format_svamp_row(r, i) for i, r in enumerate(train_rows[:n_life])]
+        holdout = [_format_svamp_row(r, n_life + i) for i, r in enumerate(train_rows[n_life:n_life + n_holdout])]
+        reserved = [_format_svamp_row(r, i) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="number", max_new_tokens=192, life=life, holdout=holdout, reserved=reserved)
+
     if name in ("arc_easy", "arc_challenge"):
         cfg = "ARC-Easy" if name == "arc_easy" else "ARC-Challenge"
         train_rows = _fetch_hf_rows("allenai/ai2_arc", cfg, "train", n_life)
@@ -158,6 +221,24 @@ def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved
         life = [_format_arc_row(r, i, name) for i, r in enumerate(train_rows[:n_life])]
         holdout = [_format_arc_row(r, i, name) for i, r in enumerate(val_rows[:n_holdout])]
         reserved = [_format_arc_row(r, i, name) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="mcq", max_new_tokens=128, life=life, holdout=holdout, reserved=reserved)
+
+    if name == "openbookqa":
+        train_rows = _fetch_hf_rows("allenai/openbookqa", "main", "train", n_life)
+        val_rows = _fetch_hf_rows("allenai/openbookqa", "main", "validation", n_holdout)
+        test_rows = _fetch_hf_rows("allenai/openbookqa", "main", "test", n_reserved)
+        life = [_format_openbookqa_row(r, i) for i, r in enumerate(train_rows[:n_life])]
+        holdout = [_format_openbookqa_row(r, i) for i, r in enumerate(val_rows[:n_holdout])]
+        reserved = [_format_openbookqa_row(r, i) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="mcq", max_new_tokens=128, life=life, holdout=holdout, reserved=reserved)
+
+    if name == "commonsense_qa":
+        # Official test split is unlabeled; train (9741) supplies disjoint life + holdout, validation (1221) supplies reserved.
+        train_rows = _fetch_hf_rows("tau/commonsense_qa", "default", "train", n_life + n_holdout)
+        val_rows = _fetch_hf_rows("tau/commonsense_qa", "default", "validation", n_reserved)
+        life = [_format_commonsense_qa_row(r, i) for i, r in enumerate(train_rows[:n_life])]
+        holdout = [_format_commonsense_qa_row(r, n_life + i) for i, r in enumerate(train_rows[n_life:n_life + n_holdout])]
+        reserved = [_format_commonsense_qa_row(r, i) for i, r in enumerate(val_rows[:n_reserved])]
         return dict(name=name, verifier="mcq", max_new_tokens=128, life=life, holdout=holdout, reserved=reserved)
 
     if name == "linear_cot":

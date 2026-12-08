@@ -1059,6 +1059,193 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         self.assertGreater(gain1, 50.0)
         self.assertAlmostEqual(gain2, gain1, delta=1e-2)
 
+    def test_new_benchmarks_formatters_and_mcq_e_fallback(self):
+        """Verify SVAMP, OpenBookQA, and 5-way CommonsenseQA formatters + zero-row fetch skip."""
+        from colony_world.benchmarks import (
+            _fetch_hf_rows,
+            _format_commonsense_qa_row,
+            _format_openbookqa_row,
+            _format_svamp_row,
+            extract_answer,
+            verify_answer,
+        )
+
+        self.assertEqual(_fetch_hf_rows("nonexistent/ds", "default", "train", 0), [])
+
+        sv = _format_svamp_row(
+            dict(ID="sv-1", question_concat="Mary has 12 apples and gives away 5. How many remain?", Answer=7.0), 0
+        )
+        self.assertEqual(sv["answer"], "7")
+        self.assertEqual(sv["verifier"], "number")
+        self.assertIn("Mary has 12 apples", sv["prompt"])
+        self.assertTrue(verify_answer("12 - 5 = 7\nAnswer: 7", sv["answer"], sv["verifier"]))
+
+        ob = _format_openbookqa_row(
+            dict(
+                id="ob-1",
+                question_stem="Which object produces its own light?",
+                choices=dict(label=["A", "B", "C", "D"], text=["Moon", "Star", "Rock", "Mirror"]),
+                answerKey="B",
+            ),
+            0,
+        )
+        self.assertEqual(ob["answer"], "B")
+        self.assertEqual(ob["verifier"], "mcq")
+        self.assertIn("B) Star", ob["prompt"])
+
+        cs = _format_commonsense_qa_row(
+            dict(
+                id="cs-1",
+                question="Where would you put fresh milk to keep it cold?",
+                choices=dict(
+                    label=["A", "B", "C", "D", "E"],
+                    text=["oven", "drawer", "closet", "shelf", "refrigerator"],
+                ),
+                answerKey="E",
+            ),
+            0,
+        )
+        self.assertEqual(cs["answer"], "E")
+        self.assertEqual(extract_answer("The best choice is E", "mcq"), "E")
+        self.assertTrue(verify_answer("It goes in the fridge, so E", cs["answer"], cs["verifier"]))
+
+    def test_stack_budget_modes_and_serving_parity(self):
+        """Verify shared/sqrt/independent stack budgets and exact parity with StackedColonyOp."""
+        import math
+        from colony_serving.runtime import ColonyBatchMetadata, StackedColonyOp, build_runtime_op
+        from colony_world.dual_surrogate import MultiColonySinglePassHook
+
+        model, _ = _make_tiny_model_and_tok()
+        layers = [0, 1]
+        L, H = 2, model.config.intermediate_size
+        cfg = ColonyConfig(
+            L=L, H=H, W=1, n_max=16, n0=12, species=2, s_max=12,
+            bus_dim=4, pca_dim=0, n_hops=2, step_decay=0.0, top_down=False, channel_mode="cut",
+        )
+        c1 = ColonyNet(cfg, device="cpu", seed=101)
+        c2 = ColonyNet(cfg, device="cpu", seed=202)
+        # Put c1 on lower half of neurons and c2 on upper half with strong positive alpha -> orthogonal unit norms!
+        for col, offset in ((c1, 0), (c2, H // 2)):
+            col.alive[:] = False
+            col.alive[:4] = True
+            col.node[0], col.node[1] = offset + 0, offset + 1
+            col.node[2], col.node[3] = H + offset + 0, H + offset + 1
+            col.W0[:, 0, :] = 0.0
+            col.W0[:, 0, 0] = 6.0  # alpha ~ +1
+            col.W0[:, 1, :] = 0.0
+            col.W0[:, 1, 0] = 6.0  # gate ~ +1
+            col.U[:] = 0.0
+
+        mu_x, sd_x = torch.zeros(L * H), torch.ones(L * H)
+        members = [
+            dict(colony=c1, world_j=0, f_scale=1.0, mu_x=mu_x, sd_x=sd_x, pca_bases=None),
+            dict(colony=c2, world_j=0, f_scale=1.0, mu_x=mu_x, sd_x=sd_x, pca_bases=None),
+        ]
+        ids = torch.tensor([[2, 3, 4]], dtype=torch.long)
+
+        with torch.no_grad():
+            lg_base = model(input_ids=ids).logits.clone()
+
+        h_shared = MultiColonySinglePassHook(model, members, beta=0.04, layers=layers, stack_budget="shared")
+        h_sqrt = MultiColonySinglePassHook(model, members, beta=0.04, layers=layers, stack_budget="sqrt", stack_cap_max=2.5)
+        h_ind = MultiColonySinglePassHook(model, members, beta=0.04, layers=layers, stack_budget="independent", stack_cap_max=2.5)
+        try:
+            self.assertAlmostEqual(h_shared.eff_stack_cap, 1.0, places=5)
+            self.assertAlmostEqual(h_sqrt.eff_stack_cap, math.sqrt(2.0), places=5)
+            self.assertAlmostEqual(h_ind.eff_stack_cap, 2.5, places=5)
+
+            h_shared.arm(start=0)
+            with torch.no_grad():
+                lg_shared = model(input_ids=ids).logits.clone()
+            h_shared.disarm()
+
+            h_sqrt.arm(start=0)
+            with torch.no_grad():
+                lg_sqrt = model(input_ids=ids).logits.clone()
+            h_sqrt.disarm()
+
+            # Orthogonal colonies with unit norms have combined norm sqrt(2) > 1.0, so sqrt MUST NOT compress them!
+            diff_shared = float((lg_shared - lg_base).abs().max())
+            diff_sqrt = float((lg_sqrt - lg_base).abs().max())
+            self.assertGreater(diff_sqrt, diff_shared * 1.15)
+        finally:
+            h_shared.close()
+            h_sqrt.close()
+            h_ind.close()
+
+        # Verify StackedColonyOp parity with stack_budget="sqrt"
+        from pathlib import Path
+        import tempfile
+        from colony_serving.bundle import export_colony_bundle, load_colony_manifest, load_colony_tensors
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "c1.colony"
+            p2 = Path(td) / "c2.colony"
+            export_colony_bundle(
+                p1, "c1", colony=c1, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                beta=0.04, f_scale=1.0, dtype=torch.float32,
+            )
+            export_colony_bundle(
+                p2, "c2", colony=c2, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                beta=0.04, f_scale=1.0, dtype=torch.float32,
+            )
+            m1, t1 = load_colony_manifest(p1), load_colony_tensors(p1, device="cpu")
+            m2, t2 = load_colony_manifest(p2), load_colony_tensors(p2, device="cpu")
+            op1 = build_runtime_op(m1, t1, device=torch.device("cpu"))
+            op2 = build_runtime_op(m2, t2, device=torch.device("cpu"))
+            sop = StackedColonyOp("c1+c2", [(op1, 1.0), (op2, 1.0)], beta=0.04, stack_budget="sqrt", stack_cap_max=2.5)
+            self.assertAlmostEqual(sop.eff_stack_cap, math.sqrt(2.0), places=5)
+
+            x_in = torch.randn(3, H)
+            meta = ColonyBatchMetadata.from_dense_batch(
+                1, 3, ["c1+c2"], ["r0"], [1.0], [0], device=torch.device("cpu"), is_decode=False,
+            )
+            scr = sop.begin_step(3, meta=meta, req_states={})
+            u_neu, du_srv = sop.on_mlp_down_proj_pre(0, x_in, None, meta, scr, {})
+            # Compare against MultiColonySinglePassHook layer 0 direct write
+            h_cmp = MultiColonySinglePassHook(model, members, beta=0.04, layers=layers, stack_budget="sqrt", stack_cap_max=2.5)
+            try:
+                h_cmp.arm(start=0)
+                x_3d = x_in.unsqueeze(0).clone()
+                with torch.no_grad():
+                    h_cmp._layer_forward(0, x_3d)
+                du_hook = (x_3d[0] - x_in)[:, u_neu]
+                self.assertLess(float((du_srv - du_hook).abs().max()), 1e-5)
+            finally:
+                h_cmp.close()
+
+    def test_sample_day_traces_adaptive_expands_only_discoveries(self):
+        """Verify sample_day_traces_adaptive scans extra chunks until min_discoveries and only appends discoveries."""
+        from unittest.mock import patch
+        from colony_world.tools.benchmark_loop import sample_day_traces_adaptive
+
+        calls = []
+
+        def _fake_day(model, tok, plain, sub_tasks, im_end, dev, stack_members, beta, layers, **kw):
+            idx = len(calls)
+            disc_only = kw.get("discovered_only", False)
+            calls.append((len(sub_tasks), disc_only, kw.get("seed")))
+            # Each chunk of 4 has 2 greedy anchors + 2 newly discovered rescues
+            kept = [(sub_tasks[0], [1]), (sub_tasks[1], [2])] if not disc_only else []
+            kept.extend([(sub_tasks[2], [3]), (sub_tasks[3], [4])])
+            return kept, dict(
+                total=len(sub_tasks), greedy_ok=2, newly_discovered=2, kept=len(kept),
+                teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
+            )
+
+        tasks = [dict(id=f"t{i}") for i in range(12)]
+        with patch("colony_world.tools.benchmark_loop.sample_day_traces", side_effect=_fake_day):
+            kept, st = sample_day_traces_adaptive(
+                None, None, None, tasks, 0, torch.device("cpu"), [], 0.04, [],
+                chunk_size=4, min_discoveries=5, seed=10,
+            )
+        # Needs 3 chunks (2 + 2 + 2 = 6 >= 5); chunk 0 keeps 4 (2 greedy + 2 disc), chunks 1-2 keep 2 disc each -> 8!
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c[1] for c in calls], [False, True, True])
+        self.assertEqual(st["newly_discovered"], 6)
+        self.assertEqual(st["kept"], 8)
+        self.assertEqual(len(kept), 8)
+        self.assertEqual(st["chunks"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -672,9 +672,13 @@ class StackedColonyOp(ColonyRuntimeOp):
         *,
         beta: Optional[float] = None,
         layer_cap: Optional[float] = None,
+        stack_budget: str = "shared",
+        stack_cap_max: float = 2.5,
     ):
         if not members:
             raise ValueError("StackedColonyOp requires at least 1 member op.")
+        if stack_budget not in ("shared", "sqrt", "independent"):
+            raise ValueError(f"Unknown stack_budget: {stack_budget!r}")
         op0 = members[0][0]
         manifest = dict(
             colony_id=str(stack_id),
@@ -683,12 +687,23 @@ class StackedColonyOp(ColonyRuntimeOp):
             H=op0.H,
             d_model=op0.d_model,
             default_f_scale=1.0,
+            stack_budget=str(stack_budget),
+            stack_cap_max=float(stack_cap_max),
             members=[dict(colony_id=op.colony_id, f_scale=float(fs)) for op, fs in members],
         )
         super().__init__(manifest, {}, device=op0.device, tp_rank=op0.tp_rank, tp_size=op0.tp_size)
         self.members: List[Tuple[ColonyRuntimeOp, float]] = [(op, float(fs)) for op, fs in members]
         self.beta = float(getattr(op0, "beta", 0.04) if beta is None else beta)
         self.layer_cap = float(getattr(op0, "layer_cap", 1.0) if layer_cap is None else layer_cap)
+        self.stack_budget = str(stack_budget)
+        self.stack_cap_max = float(stack_cap_max)
+        n_act = max(sum(1 for _, fs in self.members if fs != 0.0), 1)
+        if self.stack_budget == "sqrt":
+            self.eff_stack_cap = min(self.layer_cap * math.sqrt(n_act), max(self.layer_cap, self.stack_cap_max))
+        elif self.stack_budget == "independent":
+            self.eff_stack_cap = max(self.layer_cap, self.stack_cap_max)
+        else:
+            self.eff_stack_cap = self.layer_cap
         self.all_v2 = all(isinstance(op, V2SparseMLPBusOp) for op, _ in self.members)
 
         # Precompute per-layer sparse union of occupied neurons across all stacked members!
@@ -804,7 +819,7 @@ class StackedColonyOp(ColonyRuntimeOp):
 
             # Exact combined post-H1 homeostasis cap matching MultiColonySinglePassHook!
             nrm_t = torch.linalg.vector_norm(d_tot, dim=1, keepdim=True)
-            cap_scale = (self.layer_cap / nrm_t.clamp_min(1e-12)).clamp_max_(1.0)
+            cap_scale = (self.eff_stack_cap / nrm_t.clamp_min(1e-12)).clamp_max_(1.0)
             h_nrm = torch.linalg.vector_norm(x_sub, dim=1, keepdim=True, dtype=torch.float32)
             scale_vec = step_scratch["scale_vec"]
             if scale_vec is None:

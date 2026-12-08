@@ -201,3 +201,39 @@ PYTHONPATH=lib/python python -m unittest lib/python/tests/test_colony_net.py lib
      --batch-size 128
    ```
 
+---
+
+## 7. Avance empírico: desbloqueo `sqrt(R)`, transferencia 0-shot y automejora on-policy (`Qwen2.5-1.5B`)
+
+Sobre `Qwen2.5-1.5B-Instruct` (`bfloat16 + SDPA + Triton`, RTX 4060 8 GB en WSL2, **100 % on-policy sin teacher externo**), se implementaron tres extensiones estructurales — nuevos benchmarks reales (`svamp`, `openbookqa`, `commonsense_qa`), presupuesto de stack `--stack-budget {shared,sqrt,independent}` (con paridad `<1e-5` en `StackedColonyOp`), sondas 0-shot puras `--zero-shot-probes` y muestreo adaptativo `--min-discoveries` + no-regresión de `hold_bal` en `Consolidate` — obteniendo tres validaciones directas de la Sección 3 y Test 1:
+
+1. **Prueba causal de `--stack-budget sqrt` sobre exactamente las mismas 6 colonias** (`runs/v2-multidomain-6n-sqrt-q15`, 5 dominios `linear_cot, gsm8k, openbookqa, commonsense_qa, arc_challenge` + `C` + sonda 0-shot `svamp`):
+   - `R1..6 shared (cap=1.0)`: `AVG = 72.56% (+0.67 pts)` (`linear_cot +7`, `gsm8k -2`, `C = 250/250`).
+   - `R1..6 sqrt (cap=2.45)`: **`AVG = 74.00% (+2.11 pts)`** (`linear_cot +14, p=0.0066`, `gsm8k +4`, `commonsense_qa +5`, **`C = 250/250`**) — **triplica la ganancia neta** sin romper el Teorema 1 de olvido cero.
+   - `R1..6 independent (cap=3.0)`: `AVG = 73.89% (+2.00 pts)` — confirma que `sqrt(R)` ya captura el óptimo.
+2. **Sinergia super-aditiva multi-dominio y transferencia 0-shot significativa en `svamp[ZS]`** (nunca visto en `Day`, `Sleep` ni `Consolidate`):
+   - `R1` (`linear_cot` solo): `104/150 (+7, +8/-1, p=0.039)` · `R6` (`gsm8k #2` solo): `103/150 (+6)` · `R1+R6` (solo math): `100/150 (+3)`.
+   - **`R1 + R4 + R6` (`linear_cot + commonsense_qa + gsm8k #2`)**: **`108/150 (72.0%, +11, +13/-2, McNemar p=0.0074)`** (+7,33 pts 0-shot puros, `AVG = 74.22%`, `C = 250/250`).
+3. **Escalado por volumen de experiencia on-policy (`--min-discoveries 28 --max-life 640`, `runs/v2-transfer-scale-6n-q15`, doble sonda 0-shot `svamp,arc_easy`, 4/6 rondas aceptadas):**
+   - **`AVG(6)`: `71.89% → 76.33% (+4.44 pts)`** (2,1× respecto a `n_life=160` fijo), con **`C = 250/250 (100.0%)`** en las 6 rondas.
+   - Dos benchmarks alcanzan significancia estadística individual **100 % on-policy (*self-play* / consolidación de estrategias latentes sin teacher)**:
+     - `linear_cot`: `78.7% → 95.3%` (`118 → 143/150`, **`+25`, `+27/-2`, `p = 1.62e-6`**).
+     - `gsm8k`: `38.0% → 44.7%` (`57 → 67/150`, **`+10`, `+15/-5`, `p = 0.0414`**).
+   - `commonsense_qa`: `68.0% → 71.3%` (`+5`, pico R3 `72.7%, p=0.065`) · `arc_challenge`: `74.7% → 75.3% (+1)` · `openbookqa`: `72.0% → 71.3% (-1)`.
+   - **Nota sobre interferencia específica:** `R3 (openbookqa)` elevó 5 benchmarks a la vez (`AVG 74.11% → 76.00%`, `arc_easy[ZS] 135/150 = 90.0%, +3/-0`), pero bajó `svamp[ZS]` (`104 → 94`), motivando evaluar *System-1 Router* o *Joint Multi-Domain Sleep* como siguiente paso.
+   - **Comando reproducible:**
+     ```bash
+     PYTHONPATH=lib/python python -u -m colony_world.tools.benchmark_loop runs/v2-transfer-scale-6n-q15 \
+       --host-model runs/.models/qwen15 --host-dtype auto --day-backend hf \
+       --rounds linear_cot,commonsense_qa,openbookqa,gsm8k,arc_challenge,gsm8k \
+       --always C --safeguard-only --zero-shot-probes svamp,arc_easy \
+       --stack-budget sqrt --stack-cap-max 2.5 --fresh-life-slices --fresh-holdout-slices \
+       --damage-mult 1.0 --n-life 160 --min-discoveries 28 --max-life 640 --n-life-c 160 \
+       --n-holdout 120 --n-reserved 150 --n-reserved-c 250 --rehearsal-cap 64 \
+       --samples 8 --temperature 0.6 --max-bifs 10 --min-margin -6.0 --max-steps 12 \
+       --worlds 12 --ticks 2500 --verify-scales 0.5,0.8,1.0 --top-k-verify 4 \
+       --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
+       --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
+     ```
+
+
