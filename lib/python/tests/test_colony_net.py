@@ -1006,6 +1006,59 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             h_pt.close()
             h_tr.close()
 
+    def test_damage_mult_asymmetric_penalty_and_mcnemar(self):
+        """Verify damage_mult > 1 amplifies whole-answer damage penalty without altering rescues, and exact McNemar p."""
+        from colony_world.tools.benchmark_loop import _mcnemar_exact_p
+
+        self.assertAlmostEqual(_mcnemar_exact_p(0, 0), 1.0)
+        self.assertAlmostEqual(_mcnemar_exact_p(10, 10), 1.0)
+        self.assertAlmostEqual(_mcnemar_exact_p(42, 25), 0.0498002, places=5)
+
+        dev = torch.device("cpu")
+        L, H, W = 2, 8, 1
+        base_kw = dict(
+            L=L, H=H, W=W, n_max=16, n0=8, species=2, s_max=16,
+            bus_dim=4, pca_dim=0, n_hops=1, kappa=100.0, basal=0.0,
+            metabolism=0.0, mortality=0.0, p_jump=0.0, threshold=1e9,
+            channel_credit=0.0, learn_mode="none",
+        )
+        c1 = ColonyNet(ColonyConfig(damage_mult=1.0, **base_kw), device=dev, seed=3)
+        c2 = ColonyNet(ColonyConfig(damage_mult=2.5, **base_kw), device=dev, seed=3)
+        # Force identical positive actuator write on node 0, and craft G so q0 is damaged (m0=+0.1 -> <0) & q1 is rescued (m0=-0.1 -> >0)
+        for col in (c1, c2):
+            col.alive[:] = False
+            col.alive[0] = True
+            col.node[0] = 0
+            col.W0[:, 0, 0] = 5.0   # alpha ~ +1
+            col.U[:] = 0.0
+            col.E[0] = 1000.0
+        seq_idx = torch.tensor([[0], [1]], dtype=torch.long)
+        G = torch.zeros(2, L * H)
+        G[0, 0] = -10.0  # damages q0
+        G[1, 0] = +10.0  # rescues q1
+        X = torch.zeros(2, L * H)
+        m_dam = torch.tensor([[+0.1, +10.0]])  # only q0 changes (damage)
+        m_res = torch.tensor([[-10.0, -0.1]])  # only q1 changes (rescue)
+        qb = torch.tensor([0, 1], dtype=torch.long)
+
+        # 1. Damage: c2 loses 2.5x more energy than c1
+        e1_0, e2_0 = float(c1.E[0]), float(c2.E[0])
+        c1.sleep_tick(qb, seq_idx, G, m_dam, X)
+        c2.sleep_tick(qb, seq_idx, G, m_dam, X)
+        loss1 = e1_0 - float(c1.E[0])
+        loss2 = e2_0 - float(c2.E[0])
+        self.assertGreater(loss1, 50.0)
+        self.assertAlmostEqual(loss2, 2.5 * loss1, delta=1e-2)
+
+        # 2. Rescue: c1 and c2 earn identical positive energy
+        e1_1, e2_1 = float(c1.E[0]), float(c2.E[0])
+        c1.sleep_tick(qb, seq_idx, G, m_res, X)
+        c2.sleep_tick(qb, seq_idx, G, m_res, X)
+        gain1 = float(c1.E[0]) - e1_1
+        gain2 = float(c2.E[0]) - e2_1
+        self.assertGreater(gain1, 50.0)
+        self.assertAlmostEqual(gain2, gain1, delta=1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

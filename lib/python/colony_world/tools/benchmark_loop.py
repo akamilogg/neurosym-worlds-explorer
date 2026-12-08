@@ -1171,7 +1171,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
 
 @torch.no_grad()
 def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: list, top_k: int = 3,
-                                safeguard_groups=(), preloaded=None, q_chunk: int = 32):
+                                safeguard_groups=(), preloaded=None, q_chunk: int = 32,
+                                damage_mult: float = 1.0):
     """Rank all W worlds in <0.3s (<0.5GB peak VRAM) using chunked balanced surrogate net across active groups.
 
     When `safeguard_groups` (e.g. `('C',)`) is specified, positive rescues on safeguard groups do NOT boost
@@ -1227,7 +1228,11 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
             shk[:, okg] = sh_f
             mk = m0_gpu[Sg.clamp_min(0)].unsqueeze(0).expand(W, -1, -1)
             v, _, _, _ = compute_seq_verdict_and_credit_weights(mk, shk, okg.unsqueeze(0).expand(W, -1, -1))
-            v_sum += v.sum(dim=1)
+            if damage_mult != 1.0:
+                v_w = v.clamp_min(0.0) + float(damage_mult) * v.clamp_max(0.0)
+            else:
+                v_w = v
+            v_sum += v_w.sum(dim=1)
             dam_sum += v.clamp_max(0.0).sum(dim=1)
             part_sum += (((mk + shk) > 0).float() - (mk > 0).float()).masked_fill(~okg[None], 0.0).sum(dim=(1, 2))
         if g in sg_set:
@@ -1329,6 +1334,8 @@ def main():
     ap.add_argument("--margin-tau", type=float, default=0.0,
                     help=">0 (e.g. 1.0): smooth sigmoid partial-step shaping to prevent cold-start starvation on large hosts (1.5B+)")
     ap.add_argument("--channel-credit", type=float, default=0.4)
+    ap.add_argument("--damage-mult", type=float, default=1.0,
+                    help=">1.0 (e.g. 2.0): task-agnostic asymmetric damage penalty multiplier on already-passing questions (M_old > 0 -> M_new <= 0)")
     ap.add_argument("--margin-noise", type=float, default=0.1)
     ap.add_argument("--prio-temp", type=float, default=1.5)
     ap.add_argument("--learn", default="lamarck", choices=("none", "lamarck"))
@@ -1366,6 +1373,8 @@ def main():
                     help="cache Round-1 (stack=0) Day+Trace pools to runs/.pools/ for instant re-runs")
     ap.add_argument("--fresh-life-slices", action="store_true",
                     help="when a benchmark repeats across nights, give each night a fresh disjoint slice of n_life train tasks")
+    ap.add_argument("--fresh-holdout-slices", action="store_true",
+                    help="when a benchmark repeats across nights, give each night a fresh disjoint holdout slice to prevent adaptive selection overfitting (winner's curse)")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -1391,9 +1400,13 @@ def main():
         if name == "C":
             bench_map[name] = load_benchmark("C", n_life=a.n_life_c, n_holdout=a.n_holdout, n_reserved=a.n_reserved_c)
         else:
-            n_occ = max(1, round_list.count(name)) if a.fresh_life_slices else 1
+            n_occ_life = max(1, round_list.count(name)) if a.fresh_life_slices else 1
+            n_occ_hold = max(1, round_list.count(name)) if a.fresh_holdout_slices else 1
             bench_map[name] = load_benchmark(
-                name, n_life=a.n_life * n_occ, n_holdout=a.n_holdout, n_reserved=a.n_reserved
+                name,
+                n_life=a.n_life * n_occ_life,
+                n_holdout=a.n_holdout * n_occ_hold,
+                n_reserved=a.n_reserved,
             )
 
     day_backend = detect_day_backend(a.day_backend, vllm_url=a.vllm_url)
@@ -1435,7 +1448,10 @@ def main():
     base_res, base_vecs = eval_suite(
         model, tok, plain, im_end, dev, bench_map, "reserved", [], a.beta, layers, return_vec=True
     )
-    base_hold = eval_suite(model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers)
+    if a.fresh_holdout_slices:
+        base_hold = {}
+    else:
+        base_hold = eval_suite(model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers)
     avg_base = round(sum(v["pct"] for v in base_res.values()) / len(base_res), 2)
     log(f"  [Round 0 · Qwen Base ({time.time()-t0_b:.1f}s)] " +
         " | ".join(f"{k}:{v['right']}/{v['n']} ({v['pct']:.1f}%)" for k, v in base_res.items()) +
@@ -1602,6 +1618,7 @@ def main():
             n_hops=2, step_decay=a.step_decay, top_down=a.top_down, budget_mode="global",
             layer_cap=1.0, global_cap=1.0, gate_bias=1.5,
             channel_credit=a.channel_credit, channel_mode=a.mode, kappa=120.0,
+            damage_mult=a.damage_mult,
             step_credit=a.step_credit, prefix_credit=a.prefix_credit, margin_tau=a.margin_tau,
             margin_noise=a.margin_noise, prio_temp=a.prio_temp, learn_mode=a.learn,
         )
@@ -1632,6 +1649,7 @@ def main():
         top_ws, sur_scores = screen_top_worlds_surrogate(
             colony, rpool, active_groups, top_k=a.top_k_verify, safeguard_groups=sg_grps,
             preloaded=(seq_idx, G_gpu, X_gpu, Z_gpu, seq_m[0]),
+            damage_mult=a.damage_mult,
         )
 
         del seq_idx, G_gpu, X_gpu, Z_gpu, seq_m
@@ -1642,10 +1660,26 @@ def main():
 
         # ---------------- CONSOLIDATE r (2-Stage Early-Abort Holdout Champion in REAL Free-Greedy!) ----------------
         vt0 = time.time()
-        active_bench_map = {g: bench_map[g] for g in active_groups}
-        base_bal = sum(cur_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
-        best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(cur_hold_scores)
-        target_floor = cur_hold_scores[b_name]["pct"]
+        if a.fresh_holdout_slices:
+            active_bench_map = {}
+            for g in active_groups:
+                if g == b_name:
+                    h0, h1 = occ_idx * a.n_holdout, (occ_idx + 1) * a.n_holdout
+                    b_copy = dict(bench_map[g])
+                    b_copy["holdout"] = bench_map[g]["holdout"][h0:h1]
+                    active_bench_map[g] = b_copy
+                else:
+                    b_copy = dict(bench_map[g])
+                    b_copy["holdout"] = bench_map[g]["holdout"][:a.n_holdout]
+                    active_bench_map[g] = b_copy
+            # Evaluate the UNBIASED current stack baseline on this round's fresh holdout slice!
+            rnd_hold_scores = eval_suite(model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers)
+        else:
+            active_bench_map = {g: bench_map[g] for g in active_groups}
+            rnd_hold_scores = cur_hold_scores
+        base_bal = sum(rnd_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
+        best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(rnd_hold_scores)
+        target_floor = rnd_hold_scores[b_name]["pct"]
         best_tgt = target_floor
         n_evals, n_aborts = 0, 0
 
@@ -1666,9 +1700,9 @@ def main():
                 return
             bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
             if sg_grps:
-                # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on 80 qs)
+                # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on holdout)
                 # and maximize target benchmark FIRST (breaking ties by overall hold_bal)!
-                sg_ok = all(h_res[g]["pct"] >= cur_hold_scores[g]["pct"] - 2.5 - 1e-6 for g in sg_grps)
+                sg_ok = all(h_res[g]["pct"] >= rnd_hold_scores[g]["pct"] - 2.5 - 1e-6 for g in sg_grps)
                 tgt_p = h_res[b_name]["pct"]
                 if sg_ok and ((tgt_p > best_tgt + 1e-6) or (abs(tgt_p - best_tgt) <= 1e-6 and bal > best_bal + 1e-6)):
                     best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, tgt_p, h_res
@@ -1698,14 +1732,15 @@ def main():
                 mu_x=rpool["mu_x"], sd_x=rpool["sd_x"], pca_bases=rpool["pca_bases"],
             )
             stack.append(champ_member)
-            cur_hold_scores.update(best_h_detail)
-            # Refresh holdout scores for not-yet-seen benchmarks on the NEW stack so future rounds
-            # never compare against stale Round-0 baselines!
-            unseen_benches = {g: bench_map[g] for g in bench_map if g not in best_h_detail}
-            if unseen_benches:
-                cur_hold_scores.update(
-                    eval_suite(model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers)
-                )
+            if not a.fresh_holdout_slices:
+                cur_hold_scores.update(best_h_detail)
+                # Refresh holdout scores for not-yet-seen benchmarks on the NEW stack so future rounds
+                # never compare against stale Round-0 baselines!
+                unseen_benches = {g: bench_map[g] for g in bench_map if g not in best_h_detail}
+                if unseen_benches:
+                    cur_hold_scores.update(
+                        eval_suite(model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers)
+                    )
             torch.save(dict(
                 round=rnd, benchmark=b_name, world_j=best_w, f_scale=best_s,
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],

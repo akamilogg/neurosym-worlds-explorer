@@ -144,6 +144,7 @@ Sean $K$ dominios especializados $\mathcal{D}_1, \dots, \mathcal{D}_K$ más una 
 | **Exp 2** (`v2-m2-qwen15-multi-3r`) | `Qwen-1.5B` | Stack compartido `linear_cot → arc → gsm8k + C`, `n=150` | R1: `lin +10`, **`gsm8k +5` zero-shot**, `AVG 75.50%` → R3: `AVG 74.16%` | Valida transferencia *zero-shot* (**T2**) e interferencia en stack (**P4.1**) |
 | **Exp 3 / M0** (`v2-m0-qwen15-eval`) | `Qwen-1.5B` | Router A (`0.80 ms`) y B (firmas embebidas) vs Stack, `700` qs | Base `72.84%` · Stack `74.00%` · **Router A `75.50%`** (`99.0%` acc) · **Router B `75.83%`** · `C 100%` | Valida **Proposición 4.2** (escalado modular sin interferencia) |
 | **Curva 5N fresca** (`v2-scale-qwen15-gsm8k-5n-fresh`) | `Qwen-1.5B` | 5 slices frescos `300×5`, **sin maestro**, `n=500` + McNemar | `186 → 194 → 198 → 203 / 500` (`+17`, **`p = 0.0498`**); R4–R5 saturadas (`8/8` aborts); `C 250/250` | Confirma señal real sin destilación y diagnostica techo (**Proposición 3.2–3.3**) |
+| **A/B 5N v2** (`v2-scale-qwen15-gsm8k-5n-fresh-v2`) | `Qwen-1.5B` | `--fresh-holdout-slices` + `--damage-mult 2.0`, `n=500` | `5/5` aceptadas (`stack=5`), pero `norm` colapsó `0.53→0.13` y test quedó en `192–194/500 (+6..+8, p=0.34–0.54)`; `C 250/250` | **Confirma** que holdout fresco desbloquea R4–R5 y **falsifica** `--damage-mult 2.0` (default permanece `1.0`) |
 
 ---
 

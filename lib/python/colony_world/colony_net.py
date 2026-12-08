@@ -60,6 +60,7 @@ class ColonyConfig:
     prefix_credit: bool = False     # if True: causal prefix-gated partial credit (only up to 1st failing step k*)
     margin_tau: float = 0.0         # >0 (e.g. 1.0): smooth sigmoid boundary shaping for scale-invariant ignition on large H!
     kappa: float = 120.0            # energy per rescue/damage
+    damage_mult: float = 1.0        # >1.0 (e.g. 2.0): asymmetric penalty multiplier on whole-answer damages (M_old > 0 -> M_new <= 0)
     basal: float = 2400.0           # basal energy per world per tick
     metabolism: float = 1.0         # energy cost per parasite per tick
     threshold: float = 6.0          # reproduction energy threshold
@@ -623,7 +624,8 @@ class ColonyNet:
         #     (M_old <= 0 and M_new <= 0): adds +step_credit / K per flipped step k (and -step_credit / K per
         #     regressed step k), giving a smooth stepping-stone gradient on multi-token answers (sign -> d1 -> d2)
         #     at 0.0 ms runtime overhead!
-        eff_w = step_w * v.unsqueeze(2)  # (W, Q, Kmax)
+        v_eff = torch.where(v < 0, v * float(cfg.damage_mult), v) if cfg.damage_mult != 1.0 else v
+        eff_w = step_w * v_eff.unsqueeze(2)  # (W, Q, Kmax)
         sc_eff = cfg.step_credit if step_credit_override is None else float(step_credit_override)
         if sc_eff > 0.0:
             still_fail = (M_old <= 0) & (M_new <= 0)  # (W, Q)
