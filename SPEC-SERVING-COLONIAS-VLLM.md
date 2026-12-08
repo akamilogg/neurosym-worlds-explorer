@@ -138,9 +138,13 @@ En vLLM con `TP > 1`, `mlp.down_proj` es una capa `RowParallelLinear`: cada rang
 
 Antes de invertir en el plugin de vLLM y el kernel Triton, deben cerrarse dos validaciones científicas rápidas sobre el prototipo actual:
 
-1. **Hito M0 · Router + Colonias Especialistas vs Stack Compartido:**
-   - Entrenar colonias especialistas dedicadas (cada una con su 100 % de `layer_cap=1.0`, siempre con salvaguarda `C`) para `linear_cot`, `arc_challenge` (con `Qwen-1.5B`) y `gsm8k` (con `Phi-3.5` proyectado) y poner un router ligero delante.
-   - **Criterio de éxito:** superar simultáneamente en el juez reservado al mejor stack compartido actual (`linear_cot ≥ 78%`, `arc_challenge ≥ 51.3%`, `gsm8k ≥ 25%`, `C ≥ 75%`) con latencia de router `< 2 ms`.
+1. **Hito M0 · Router + Colonias Especialistas vs Stack Compartido — ✅ VALIDADO EN `Qwen2.5-1.5B` (08/12/2026):**
+   - Evaluado con `lib/python/colony_serving/scripts/eval_m0.py` en `E:/neurosym-runs/v2-m0-qwen15-eval/m0_report.json` sobre los 700 prompts reservados disjuntos (`linear_cot 150`, `arc_challenge 150`, `gsm8k 150`, `C 250`) en batches heterogéneos reales (`ColonyHFEngine`, `bs=128`, paridad `top1_match=True` en prefill y decode, bundles `.colony` de `~1.23 MB` = `31×` más pequeños que `.pt`):
+     - **Base limpia (`Qwen-1.5B`):** `linear_cot 78.7%` | `arc_challenge 74.7%` | `gsm8k 38.0%` | `C 100.0%` || **`AVG 72.84%`**.
+     - **Stack compartido (Exp 2, `stack=3`):** `linear_cot 85.3%` | `arc_challenge 72.0%` | `gsm8k 38.7%` | `C 100.0%` || **`AVG 74.00% (+1.16 pts)`**.
+     - **Router A (`HostEmbeddingEncoder`, `< 1 ms`, texto limpio sin plantilla):** `route_acc = 99.0%` (`p50 = 0.80 ms`, `p95 = 1.42 ms`, `0` misroutes entre dominios, `100%` abstención limpia en `C` y `arc_challenge`) → **`linear_cot 86.0%` | `arc_challenge 74.7%` | `gsm8k 41.3%` | `C 100.0%` || `AVG 75.50% (+2.66 pts)`** (**idéntico al Oracle** y **más rápido que el stack compartido**, `82.1 s` vs `99.4 s`).
+     - **Router B (`HostMidLayerEncoder`, firmas embebidas en `.colony`, cero entrenamiento):** `100%` recall en `linear_cot` y `gsm8k`, enrutó preguntas cuantitativas de `arc_challenge` a `gsm8k_q15` subiendo `arc_challenge` a **`76.0% (+2 sobre Oracle)`** y manteniendo `C = 100.0%` gracias a `--safeguard-only` → **`AVG 75.83% (+2.99 pts)`**.
+   - **Criterio de éxito superado en todos los ejes:** vence al stack compartido simultáneamente en los 4 benchmarks (`+1.50` a `+1.83 pts` sobre el stack) con latencia **`p50 = 0.80 ms` (`< 2 ms`)**.
 2. **Hito M1 · Puente Top-Down entre tokens (`L_{L-1}(t-1) → L_0(t)`) — ✅ VALIDADO Y ACTIVADO POR DEFECTO (07/12/2026):**
    - Implementado con adjunto exacto en tiempo inverso (`causal_bus_backward_credit`) y paridad exacta en `SinglePassColonyHook`, `MultiColonySinglePassHook` y `SurgicalColonyHook` (`49/49` tests).
    - Validación A/B pareada (`W = 8` mundos, mismos pools y semillas, `runs/v2-ab-top-down`):
@@ -191,6 +195,13 @@ python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-gsm8k-3n \
 - **Lectura:** cero olvido en `C` (`100%`) y ganancia real en Noche 1, pero apilar una 2ª/3ª colonia sobre el **mismo benchmark** y las **mismas 400 preguntas `life`** bajo el mismo techo `layer_cap=1.0` satura (`norm 0.48 → 0.31–0.33`) y sufre *selection overfitting* al reutilizar las mismas 80 preguntas de holdout. Para escalar más allá de Noche 1 hace falta o atacar dominios distintos (Experimento 2 / M0), o renovar el slice `life` por noche / exigir margen mínimo en holdout.
 - **Arreglos de infraestructura incluidos en `benchmark_loop.py`:** deduplicación de `round_list` en `ensure_teacher_traces`, `screen_top_worlds_surrogate` por chunks de 32 preguntas reutilizando tensores GPU (corrige OOM en 12 GB), y perfil 12 GB sin paginación WDDM (`teacher_bs=12`, `eval_bs=32`, `margin_bs=16`, `day_q_chunk=4`, `proj_chunk=8`, `offload_sleep=True`) con logs de progreso.
 
+**Resultado v2 ejecutado en RTX 3080 Ti (12 GB, WSL2 `Ubuntu-VLLM` `torch 2.14+cu130` + `Triton 3.8` + `vLLM 0.34`, `E:/neurosym-runs/v2-m2-qwen15-gsm8k-3n-v2`, 08/12/2026) tras commit `ddf83b3` (paridad exacta `T > 1 == T == 1` con `replay_td`, `--anneal-floor 0.15`, kernels Triton + Toeplitz GPU, `trace_bs=4`, `expandable_segments:True` con `Qwen-1.5B` 100 % residente en VRAM):**
+- **Base (R0):** `gsm8k` reservado `57/150 (38.00%, avg_len 47.9)` | holdout `38.75%` | `C` `250/250 (100.0%)`.
+- **Noche 1 (`w*=1, s*=0.8`, aceptada, `1/6` abortos, `326.6 s`):** holdout `38.75% → 43.75%`; `gsm8k` reservado **`59/150 (39.33%, +2)`**; `C` **`250/250 (100.0%)`**.
+- **Noche 2 (`w*=1, s*=0.8`, aceptada, `2/6` abortos, `sur=0.1021`, `1195.5 s`):** `life` greedy `173 → 178/400`; holdout `43.75% → 47.50%`; `gsm8k` reservado **`61/150 (40.67%, +4)`**; `C` **`250/250 (100.0%)`**.
+- **Noche 3 (`w*=12, s*=1.0`, aceptada, `stack=3`, `1407.5 s`):** `life` greedy `178 → 183/400`; holdout `47.50% → 48.75%`; `gsm8k` reservado **`64/150 (42.67%, +7, +4.67 pts, avg_len 57.0)`**; `C` **`250/250 (100.0%, +0 daño)`**.
+- **Tiempo total:** **`2986.3 s` (49.8 min, `2.02×` más rápido que v1)** con escalado estrictamente monotónico en las 3 noches (`57 → 59 → 61 → 64`) y `3/3` noches aceptadas.
+
 #### Experimento 2 · Ciclo multi-benchmark completo en `Qwen-1.5B` (`linear_cot → arc_challenge → gsm8k + C`)
 Verifica escalado simultáneo multi-tarea en `1.5B` ya con el arreglo de refresco de `cur_hold_scores` + `repetition_penalty=1.0` + `margin_tau=1.0`:
 ```bash
@@ -203,8 +214,18 @@ python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-multi-3r \
   --step-credit 0.5 --margin-tau 1.0 --anneal-credit --prefix-credit --cache-pool --seed 0
 ```
 
-#### Experimento 3 · Cerrar Hito M0 (Router + 3 colonias especialistas independientes vs stack compartido)
-Entrenar 3 colonias especialistas separadas (`--rounds linear_cot`, `--rounds arc_challenge`, `--rounds gsm8k`, todas con `--always C --safeguard-only`) sobre el mismo huésped (`Qwen-1.5B`), exportarlas al formato compacto `.colony` (`~350 KB`, Fase 1) y evaluar un clasificador ligero (`< 2 ms`) enrutando cada prompt a su especialista frente al stack compartido del Experimento 2.
+**Resultado ejecutado en RTX 3080 Ti (12 GB, WSL2 `Ubuntu-VLLM`, `E:/neurosym-runs/v2-m2-qwen15-multi-3r`, 08/12/2026, `2411.6 s` = `40.2 min` incluyendo `7.4 min` de generación inicial `Phi-3.5`):**
+- **Base (R0):** `linear_cot 119/150 (79.33%)` | `arc_challenge 111/150 (74.00%)` | `gsm8k 57/150 (38.00%)` | `C 250/250 (100.0%)` || **`AVG 72.83%`**.
+- **Ronda 1 (`linear_cot + C`, aceptada `w*=5, s*=0.5`, `0/6` abortos, `422.8 s`):** `linear_cot` holdout `87.50% → 92.50%`; reservado **`linear_cot 129/150 (86.00%, +10)`**, **`arc_challenge 112/150 (74.67%, +1)`**, **`gsm8k 62/150 (41.33%, +5 zero-shot!)`**, `C 250/250 (100.0%)` || **`AVG 75.50% (+2.67 pts)`**.
+- **Ronda 2 (`arc_challenge`, aceptada `w*=2, s*=0.8`, `4/6` abortos, `397.4 s`):** `arc_challenge` holdout `78.75% → 80.00%`; reservado `linear_cot 127/150 (+8)`, `arc_challenge 110/150 (-1)`, `gsm8k 61/150 (+4, avg_len 56.1 → 48.8)`, `C 250/250 (100.0%)` || `AVG 74.67% (+1.84 pts)`.
+- **Ronda 3 (`gsm8k`, aceptada `w*=3, s*=0.8`, `2/6` abortos, `1078.7 s`, `stack=3`):** `gsm8k` holdout `41.25% → 45.00%`; reservado **`linear_cot 125/150 (83.33%, +6)`**, `arc_challenge 110/150 (73.33%, -1)`, **`gsm8k 60/150 (40.00%, +3)`**, **`C 250/250 (100.0%, +0)`** || **`AVG 74.16% (+1.33 pts)`**.
+- **Lectura científica (confirma Hito M0):**
+  1. **Transferencia *zero-shot* notable de `linear_cot` → `gsm8k`:** una sola colonia entrenada en `linear_cot` subió `+10` en `linear_cot` y **`+5` en `gsm8k` sin ver ni un ejemplo de `gsm8k`** (`AVG 72.83% → 75.50%`, `0` daño en `C`).
+  2. **Interferencia de formato en stack compartido vs Router + Especialistas (Hito M0):** apilar `arc_challenge` (MCQ corto, `avg_len 5.8`) sobre `linear_cot` (`CoT` largo) acortó la longitud de razonamiento en `gsm8k` (`56.1 → 48.8`) y erosionó la ganancia del stack (`75.50% → 74.16%`), frente a combinar especialistas independientes con el router (`linear_cot` R1 `86.0%` + `gsm8k` Exp 1 v2 `42.7%` + `arc_challenge` dedicado `≥74.0%` + `C 100%` → **`≥ 75.67%`**, más del doble de ganancia que el stack compartido).
+
+#### Experimento 3 · Cerrar Hito M0 (Router + colonias especialistas independientes vs stack compartido) — ✅ COMPLETADO (08/12/2026)
+- Noche dedicada `arc_challenge + C` (`E:/neurosym-runs/v2-m0-qwen15-arc-spec`, `334.1 s` = `5.5 min` con `vLLM` Day 1): `Qwen-1.5B` ya parte de `81.25%` en holdout (`74.0%` reservado, solo `42` bifurcaciones) y `Consolidate` protegió correctamente al huésped (`accepted=False`), activando abstención al huésped limpio en producción.
+- Exportados los bundles `.colony` (`linear_cot_q15`, stack 3-noches `gsm8k_q15` y stack compartido `exp2_shared_q15`) y evaluados vía `lib/python/colony_serving/scripts/eval_m0.py` (`E:/neurosym-runs/v2-m0-qwen15-eval/m0_report.json`): **Router A (`p50 = 0.80 ms`, `99.0%` accuracy)** alcanza **`75.50%`** (empate exacto con el Oracle) y **Router B (firmas embebidas sin entrenamiento)** alcanza **`75.83%`**, superando ambos ampliamente al stack compartido (**`74.00%`**) y a la base limpia (**`72.84%`**) con **`C = 250/250 (100.0%)`**.
 
 #### Experimento 4 · Escalado a `Qwen2.5-3B-Instruct` (`36L`, `~6.2 GB` en `bf16`)
 En la **RTX 3080 Ti (12 GB)** (con `offload_sleep = True` automático) o en la **RTX 3090 (24 GB)** (todo residente en GPU), repetir el Experimento 1 pasando `--host-model <ruta_qwen3b>` para confirmar la ley de escalado `0.5B → 1.5B → 3B` antes de abrir la **Fase 2 (Plugin vLLM)**.

@@ -40,9 +40,10 @@ import torch
 
 root = str(__import__("pathlib").Path(__file__).resolve().parents[4])  # the repository
 sys.path.insert(0, os.path.join(root, "lib", "python"))
-sys.path.insert(0, os.path.join(root, "runs", ".triton"))
-os.environ.setdefault("CC", os.path.join(root, "runs", ".triton", "triton", "runtime", "tcc", "tcc.exe"))
-os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "runs", ".triton-cache"))
+if sys.platform == "win32":
+    sys.path.insert(0, os.path.join(root, "runs", ".triton"))
+    os.environ.setdefault("CC", os.path.join(root, "runs", ".triton", "triton", "runtime", "tcc", "tcc.exe"))
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "runs", ".triton-cache"))
 from colony_world.run import Ticker  # noqa: E402
 from colony_world.world import (DEPTHS, NCLS, O_BODY, O_GIFT, O_OUT, ROLE_BASE, ROLE_BASE_EMIT, ROLE_DIFFUSE,  # noqa
                                 ROLE_MIGRANT,

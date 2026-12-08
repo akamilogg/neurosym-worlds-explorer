@@ -613,9 +613,13 @@ class ColonyRouter:
         """
         if not self._bundle_sigs or self._encoder is None:
             return None
+        is_emb_only = isinstance(self._encoder, HostEmbeddingEncoder)
+        enc_layer = getattr(self._encoder, "target_layer", None)
         active_sigs = {
             cid: s for cid, s in self._bundle_sigs.items()
             if (registry is None or registry.has(cid))
+            and not (is_emb_only and int(s.get("layer", 0)) > 0)
+            and (enc_layer is None or int(s.get("layer", 0)) == int(enc_layer))
         }
         if not active_sigs:
             return None

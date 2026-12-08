@@ -418,10 +418,10 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                 traces[b_name] = rows
             continue
 
-        # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 / 3080 Ti -> Continuous Batching!)
+        # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 -> Continuous Batching; skip >=3B teachers on <=16GB)
         is_large = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
-        if day_backend == "vllm" and not (is_large and prof["offload_3b"]):
-            with VLLMResidentSession(t_path, dtype="bfloat16", log=log) as vsess:
+        if day_backend == "vllm" and not (is_large and (prof["offload_3b"] or prof["vram_gb"] < 16.0)):
+            with VLLMResidentSession(t_path, dtype="bfloat16", enforce_eager=is_large, log=log) as vsess:
                 for b_name, tasks, c_file in missing:
                     tb = time.time()
                     max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)

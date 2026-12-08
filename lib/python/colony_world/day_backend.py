@@ -84,8 +84,8 @@ def _vllm_gpu_mem_util(dev=None) -> float:
     if vram_gb >= 20.0:  # RTX 3090 / 4090 (24 GB)
         return 0.85
     if vram_gb >= 11.0:  # RTX 3080 Ti (12 GB)
-        return 0.85
-    return 0.78          # 8 GB class
+        return 0.80
+    return 0.75          # 8 GB class
 
 
 def _shutdown_vllm(llm):
@@ -117,18 +117,32 @@ class VLLMResidentSession:
 
     def __init__(self, model_path: str, dtype: str = "bfloat16", max_model_len: int = 2048,
                  gpu_memory_utilization: float = None, enforce_eager: bool = False, log=None):
+        import os
+        if sys.platform != "win32":
+            # Prevent Windows repo-local `runs/.triton` or `CC=...tcc.exe` from leaking into spawned vLLM workers
+            sys.path[:] = [p for p in sys.path if not p.replace("\\", "/").endswith("/runs/.triton")]
+            if os.environ.get("CC", "").lower().endswith(".exe"):
+                os.environ.pop("CC", None)
         from vllm import LLM
         self.model_path = str(model_path)
         self.log = log or (lambda m: None)
         util = _vllm_gpu_mem_util() if gpu_memory_utilization is None else float(gpu_memory_utilization)
-        self.llm = LLM(
-            model=self.model_path,
-            dtype=dtype,
-            max_model_len=max_model_len,
-            gpu_memory_utilization=util,
-            enforce_eager=enforce_eager,
-            trust_remote_code=False,
-        )
+        # WSL2 CUDA Graph capture inside vLLM EngineCore fails with `expandable_segments:True` (cuMemMap).
+        # Temporarily clear it while spawning vLLM, then restore for the parent PyTorch Sleep allocator!
+        prev_alloc_conf = os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        try:
+            self.llm = LLM(
+                model=self.model_path,
+                dtype=dtype,
+                max_model_len=max_model_len,
+                max_num_batched_tokens=max(int(max_model_len), 2048),
+                gpu_memory_utilization=util,
+                enforce_eager=enforce_eager,
+                trust_remote_code=False,
+            )
+        finally:
+            if prev_alloc_conf is not None:
+                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = prev_alloc_conf
         self.log(f"  [vLLM loaded] {Path(self.model_path).name} (dtype={dtype}, gpu_util={util:.2f})")
 
     def generate_from_token_ids(self, prompt_token_ids: list, max_new_tokens: int,

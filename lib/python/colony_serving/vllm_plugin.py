@@ -568,6 +568,15 @@ class ColonyHFEngine:
             pad_token_id=self.pad_id,
             repetition_penalty=1.0,  # CRITICAL: match exact greedy logits (Qwen default is 1.1!)
         )
+        try:
+            import inspect
+            fwd_params = inspect.signature(self.model.forward).parameters
+            if "logits_to_keep" in fwd_params:
+                gen_kwargs["logits_to_keep"] = 1
+            elif "num_logits_to_keep" in fwd_params:
+                gen_kwargs["num_logits_to_keep"] = 1
+        except (TypeError, ValueError):
+            pass
         if temperature is not None and float(temperature) > 0.0:
             gen_kwargs["do_sample"] = True
             gen_kwargs["temperature"] = float(temperature)
