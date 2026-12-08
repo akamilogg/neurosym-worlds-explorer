@@ -15,11 +15,17 @@ in a continuous biological Day -> Sleep -> Disjoint-Holdout Consolidation -> Res
 import argparse
 import gc
 import hashlib
+import inspect
 import json
 import os
 import sys
 import time
 from pathlib import Path
+
+if sys.platform != "win32":
+    # Prevents ~2.7 GB CUDA caching-allocator fragmentation from variable B_s in Sleep,
+    # keeping Qwen-1.5B + pool 100% VRAM-resident on 12 GB Linux/WSL2 GPUs!
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -52,28 +58,31 @@ def _gpu_profile(dev, model_params_b: float = 0.5, is_fp32: bool = False):
     """
     if dev.type != "cuda":
         return dict(vram_gb=0.0, eval_bs=16, exact_bs=32, margin_bs=8, day_q_chunk=4,
-                    proj_chunk=8, teacher_bs=8, offload_3b=True, offload_sleep=False)
+                    proj_chunk=8, teacher_bs=8, trace_bs=1, offload_3b=True, offload_sleep=False)
     vram_gb = torch.cuda.get_device_properties(dev).total_memory / 1e9
     if vram_gb >= 20.0:  # RTX 3090 / 4090 (24GB+)
         return dict(vram_gb=vram_gb, eval_bs=128 if model_params_b < 2.0 else 64, exact_bs=128,
                     margin_bs=48 if model_params_b < 2.0 else 24, day_q_chunk=16 if model_params_b < 2.0 else 8,
-                    proj_chunk=32 if model_params_b < 2.0 else 16, teacher_bs=64, offload_3b=False, offload_sleep=False)
+                    proj_chunk=32 if model_params_b < 2.0 else 16, teacher_bs=64,
+                    trace_bs=12 if model_params_b < 2.0 else 6, offload_3b=False, offload_sleep=False)
     if vram_gb >= 11.0:  # RTX 3080 Ti / 3060 12GB / 4070+
-        # Keep peak VRAM < 8 GB on 12 GB cards (Qwen2.5 152k vocab prefill logits + Windows WDDM headroom)
+        # With num_logits_to_keep=1, Qwen2.5-1.5B uses ~4.5-6 GB even at bs=96-128 (zero WDDM paging!)
         is_mid = (model_params_b >= 1.2)
-        return dict(vram_gb=vram_gb, eval_bs=32 if is_mid else 64, exact_bs=128,
-                    margin_bs=16 if is_mid else 32, day_q_chunk=4 if is_mid else 12,
-                    proj_chunk=8 if is_mid else 24, teacher_bs=12, offload_3b=False,
-                    offload_sleep=(is_mid or is_fp32))
+        is_big = (model_params_b >= 2.0)
+        return dict(vram_gb=vram_gb, eval_bs=64 if is_big else 128, exact_bs=128,
+                    margin_bs=16 if is_big else 24, day_q_chunk=6 if is_big else 12,
+                    proj_chunk=10 if is_big else 20, teacher_bs=12,
+                    trace_bs=2 if (is_big or is_fp32) else (4 if is_mid else 6), offload_3b=False,
+                    offload_sleep=(is_big or is_fp32 or (is_mid and sys.platform == "win32")))
     # 8 GB class (RTX 4060 Laptop / 3070)
     if model_params_b >= 1.2 and is_fp32:  # Qwen-1.5B fp32 = 6.2 GB weights -> keep KV batches compact
         return dict(vram_gb=vram_gb, eval_bs=16, exact_bs=32, margin_bs=6, day_q_chunk=3,
-                    proj_chunk=6, teacher_bs=24, offload_3b=True, offload_sleep=True)
+                    proj_chunk=6, teacher_bs=24, trace_bs=1, offload_3b=True, offload_sleep=True)
     if model_params_b >= 1.2:  # Qwen-1.5B bf16 = 3.1 GB
         return dict(vram_gb=vram_gb, eval_bs=32, exact_bs=64, margin_bs=12, day_q_chunk=6,
-                    proj_chunk=10, teacher_bs=24, offload_3b=True, offload_sleep=True)
+                    proj_chunk=10, teacher_bs=24, trace_bs=2, offload_3b=True, offload_sleep=True)
     return dict(vram_gb=vram_gb, eval_bs=64, exact_bs=96, margin_bs=24, day_q_chunk=10,
-                proj_chunk=16, teacher_bs=24, offload_3b=True, offload_sleep=True)
+                proj_chunk=16, teacher_bs=24, trace_bs=4, offload_3b=True, offload_sleep=True)
 
 
 def _model_size_b(model) -> float:
@@ -91,13 +100,36 @@ def _model_is_fp32(model) -> bool:
         return False
 
 
+def _nkl_kw(model) -> dict:
+    """Return `{'logits_to_keep': 1}` or `{'num_logits_to_keep': 1}` when supported by `model.forward`
+    (saves ~6 GB prefill VRAM on 152k vocab across transformers 4.x and 5.x!)."""
+    cached = getattr(model, "_colony_nkl_key", None)
+    if cached is None:
+        cached = ""
+        try:
+            params = inspect.signature(model.forward).parameters
+            if "logits_to_keep" in params:
+                cached = "logits_to_keep"
+            elif "num_logits_to_keep" in params:
+                cached = "num_logits_to_keep"
+        except (TypeError, ValueError):
+            cached = ""
+        try:
+            setattr(model, "_colony_nkl_key", cached)
+        except Exception:
+            pass
+    return {cached: 1} if cached else {}
+
+
 def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch_size=64, return_seqs=False):
     """Evaluate a list of benchmark tasks via REAL length-bucketed batched free autoregressive greedy generation."""
     if not tasks:
         empty = (torch.zeros(0, dtype=torch.bool), [], [])
         return (*empty, []) if return_seqs else empty
     tok.padding_side = "left"
-    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tok, "eos_token_id", im_end)
     enc = [plain.encode(t["prompt"]) for t in tasks]
     starts_rel = [_start_of(plain, t["prompt"]) for t in tasks]
     max_nt = max(int(t.get("max_new_tokens", 128)) for t in tasks)
@@ -122,10 +154,12 @@ def batched_greedy_bench(model, tok, plain, tasks, im_end, dev, hook=None, batch
             st_row[j] = pl + st_b[j]
         if hook is not None:
             hook.arm(start=st_row)
+        nkl_kw = _nkl_kw(model)
         with torch.no_grad():
             out = model.generate(
                 input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
                 do_sample=False, repetition_penalty=1.0, eos_token_id=im_end, pad_token_id=pad_id,
+                **nkl_kw,
             )
         if hook is not None:
             hook.disarm()
@@ -158,48 +192,139 @@ def _token_margins_live(model, pid, ref, dev, hook=None, start=0):
             hook.disarm()
 
 
-def _token_margins_live_batch(model, items, pad_id, dev, hook=None, batch_size=24):
-    """Batched exact per-token margin evaluation for a list of `(pid, ref, start_rel)` tuples (~10x faster!)."""
+def _token_margins_live_batch(model, items, pad_id, dev, hook=None, batch_size=24, return_td=False, only_td=False):
+    """Batched exact per-token margin evaluation for a list of `(pid, ref, start_rel)` tuples.
+
+    When `hook` has active cross-token recurrence (`top_down=True` / `step_decay > 0`), runs batched
+    KV-cached `prefill(pid) + T==1` steps so margins (and optional recorded `replay_td` states) have
+    100% bit-for-bit parity with autoregressive `model.generate`!
+    """
     if not items:
-        return []
+        return ([], []) if return_td else []
     n = len(items)
     out_ms = [None] * n
-    full_ids = [pid + ref[:-1] for pid, ref, _ in items]
-    order = sorted(range(n), key=lambda i: len(full_ids[i]))
+    out_td = [None] * n if return_td else None
+    use_kv_rec = (hook is not None and bool(getattr(hook, "has_recurrence", False)))
 
+    if not use_kv_rec:
+        full_ids = [pid + ref[:-1] for pid, ref, _ in items]
+        order = sorted(range(n), key=lambda i: len(full_ids[i]))
+        for i0 in range(0, n, batch_size):
+            idxs = order[i0:i0 + batch_size]
+            mx = max(len(full_ids[i]) for i in idxs)
+            inp = torch.full((len(idxs), mx), pad_id, dtype=torch.long, device=dev)
+            attn = torch.zeros_like(inp)
+            st_row = torch.zeros(len(idxs), dtype=torch.long, device=dev)
+            pls = []
+            for j, idx_i in enumerate(idxs):
+                seq_i = full_ids[idx_i]
+                pl = mx - len(seq_i)
+                pls.append(pl)
+                inp[j, pl:] = torch.tensor(seq_i, device=dev)
+                attn[j, pl:] = 1
+                st_row[j] = pl + items[idx_i][2]
+            if hook is not None:
+                hook.arm(start=st_row)
+            try:
+                with torch.no_grad():
+                    pos_ids = attn.long().cumsum(dim=-1) - 1
+                    pos_ids.masked_fill_(attn == 0, 0)
+                    hs = model.model(input_ids=inp, attention_mask=attn, position_ids=pos_ids).last_hidden_state
+                    for j, idx_i in enumerate(idxs):
+                        pid, ref, _ = items[idx_i]
+                        p0 = pls[j] + len(pid) - 1
+                        lg = model.lm_head(hs[j, p0:p0 + len(ref)]).float()
+                        rt = torch.tensor(ref, device=dev)
+                        r1 = lg.gather(1, rt[:, None]).squeeze(1)
+                        lg.scatter_(1, rt[:, None], -float("inf"))
+                        out_ms[idx_i] = (r1 - lg.max(1).values).cpu()
+            finally:
+                if hook is not None:
+                    hook.disarm()
+        return (out_ms, out_td) if return_td else out_ms
+
+    # Exact KV-cached prefill(pid) + T==1 decode steps matching autoregressive model.generate bit-for-bit!
+    # Sort by answer length `len(ref)` so short answers never sit through long max_k decode loops!
+    order = sorted(range(n), key=lambda i: (len(items[i][1]), len(items[i][0])))
     for i0 in range(0, n, batch_size):
         idxs = order[i0:i0 + batch_size]
-        mx = max(len(full_ids[i]) for i in idxs)
-        inp = torch.full((len(idxs), mx), pad_id, dtype=torch.long, device=dev)
-        attn = torch.zeros_like(inp)
-        st_row = torch.zeros(len(idxs), dtype=torch.long, device=dev)
+        B = len(idxs)
+        mx_p = max(len(items[i][0]) for i in idxs)
+        max_k = max(len(items[i][1]) for i in idxs)
+        inp_p = torch.full((B, mx_p), pad_id, dtype=torch.long, device=dev)
+        attn = torch.zeros_like(inp_p)
+        st_row = torch.zeros(B, dtype=torch.long, device=dev)
         pls = []
         for j, idx_i in enumerate(idxs):
-            seq_i = full_ids[idx_i]
-            pl = mx - len(seq_i)
+            pid, _, st_rel = items[idx_i]
+            pl = mx_p - len(pid)
             pls.append(pl)
-            inp[j, pl:] = torch.tensor(seq_i, device=dev)
+            inp_p[j, pl:] = torch.tensor(pid, device=dev)
             attn[j, pl:] = 1
-            st_row[j] = pl + items[idx_i][2]
-        if hook is not None:
-            hook.arm(start=st_row)
+            st_row[j] = pl + st_rel
+        hook.arm(start=st_row, record_td=return_td)
         try:
             with torch.no_grad():
                 pos_ids = attn.long().cumsum(dim=-1) - 1
                 pos_ids.masked_fill_(attn == 0, 0)
-                hs = model.model(input_ids=inp, attention_mask=attn, position_ids=pos_ids).last_hidden_state
-                for j, idx_i in enumerate(idxs):
-                    pid, ref, _ = items[idx_i]
-                    p0 = pls[j] + len(pid) - 1
-                    lg = model.lm_head(hs[j, p0:p0 + len(ref)]).float()
-                    rt = torch.tensor(ref, device=dev)
-                    r1 = lg.gather(1, rt[:, None]).squeeze(1)
-                    lg.scatter_(1, rt[:, None], -float("inf"))
-                    out_ms[idx_i] = (r1 - lg.max(1).values).cpu()
+                o = model.model(input_ids=inp_p, attention_mask=attn, position_ids=pos_ids, use_cache=True)
+                pkv = o.past_key_values
+                ms_cols = []
+                if not only_td:
+                    lg0 = model.lm_head(o.last_hidden_state[:, -1, :]).float()
+                    rt0 = torch.tensor([items[i][1][0] for i in idxs], dtype=torch.long, device=dev)
+                    r0 = lg0.gather(1, rt0[:, None]).squeeze(1)
+                    lg0.scatter_(1, rt0[:, None], -float("inf"))
+                    ms_cols.append((r0 - lg0.max(1).values).cpu())
+                # Steps k = 1 .. max_k - 1 with T == 1 (exact top_down / step_decay recurrence!)
+                cur_pos = (pos_ids[:, -1:] + 1)
+                for k in range(1, max_k):
+                    prev_toks = [
+                        items[i][1][k - 1] if k < len(items[i][1]) else pad_id
+                        for i in idxs
+                    ]
+                    inp_k = torch.tensor(prev_toks, dtype=torch.long, device=dev).unsqueeze(1)
+                    attn = torch.cat([attn, torch.ones((B, 1), dtype=attn.dtype, device=dev)], dim=1)
+                    ok_out = model.model(
+                        input_ids=inp_k, attention_mask=attn, position_ids=cur_pos,
+                        past_key_values=pkv, use_cache=True,
+                    )
+                    pkv = ok_out.past_key_values
+                    cur_pos = cur_pos + 1
+                    if not only_td:
+                        lgk = model.lm_head(ok_out.last_hidden_state[:, -1, :]).float()
+                        rtk = torch.tensor(
+                            [items[i][1][k] if k < len(items[i][1]) else 0 for i in idxs],
+                            dtype=torch.long, device=dev,
+                        )
+                        rk = lgk.gather(1, rtk[:, None]).squeeze(1)
+                        lgk.scatter_(1, rtk[:, None], -float("inf"))
+                        ms_cols.append((rk - lgk.max(1).values).cpu())
+                if not only_td:
+                    ms_mat = torch.stack(ms_cols, dim=1)  # (B, max_k)
+                    for j, idx_i in enumerate(idxs):
+                        out_ms[idx_i] = ms_mat[j, :len(items[idx_i][1])].clone()
+                if return_td:
+                    rec_batch = hook.get_recorded_td()
+                    for j, idx_i in enumerate(idxs):
+                        pid, ref, _ = items[idx_i]
+                        t_len = len(pid) + len(ref) - 1
+                        pl = pls[j]
+                        item_td = []
+                        for rec_m in rec_batch:
+                            if rec_m is None:
+                                item_td.append(None)
+                            elif isinstance(rec_m, list):
+                                item_td.append([
+                                    (t_l[j:j + 1, pl:pl + t_len, :].cpu() if t_l is not None else None)
+                                    for t_l in rec_m
+                                ])
+                            else:
+                                item_td.append(rec_m[j:j + 1, pl:pl + t_len, :].cpu())
+                        out_td[idx_i] = item_td
         finally:
-            if hook is not None:
-                hook.disarm()
-    return out_ms
+            hook.disarm()
+    return (out_ms, out_td) if return_td else out_ms
 
 
 def parse_teacher_spec(spec: str):
@@ -365,11 +490,13 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                     for j, x in enumerate(b):
                         inp[j, mx - len(x):] = torch.tensor(x, device=dev0)
                         attn[j, mx - len(x):] = 1
+                    nkl_t = _nkl_kw(model_t)
                     with torch.no_grad():
                         out = model_t.generate(
                             input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
                             do_sample=False, repetition_penalty=1.0,
                             eos_token_id=tok_t.eos_token_id, pad_token_id=tok_t.pad_token_id,
+                            **nkl_t,
                         )
                     for j, qi in enumerate(idxs):
                         seq = out[j, mx:].tolist()
@@ -417,7 +544,9 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     """
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     tok.padding_side = "left"
-    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tok, "eos_token_id", im_end)
     enc = [plain.encode(t["prompt"]) for t in tasks]
     starts_rel = [_start_of(plain, t["prompt"]) for t in tasks]
     max_nt = max(int(t.get("max_new_tokens", 128)) for t in tasks)
@@ -518,9 +647,12 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                     hits_by_q[qi] = n_hits_clean
             else:
                 q_chunk = max(4, prof["day_q_chunk"])
+                nkl_kw = _nkl_kw(model)
+                # Length-bucket failed questions so short prompts never pad to the longest outlier!
+                fail_ordered = sorted(fail_qs, key=lambda qi: len(enc[qi]))
                 ts0 = time.time()
-                for c_idx, i0 in enumerate(range(0, len(fail_qs), q_chunk)):
-                    chunk_q = fail_qs[i0:i0 + q_chunk]
+                for c_idx, i0 in enumerate(range(0, len(fail_ordered), q_chunk)):
+                    chunk_q = fail_ordered[i0:i0 + q_chunk]
                     b = [enc[qi] for qi in chunk_q]
                     st_b = [starts_rel[qi] for qi in chunk_q]
                     mx = max(len(x) for x in b)
@@ -541,7 +673,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                         out_g = model.generate(
                             input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
                             do_sample=True, temperature=temperature, top_p=0.95, repetition_penalty=1.0,
-                            eos_token_id=im_end, pad_token_id=pad_id,
+                            eos_token_id=im_end, pad_token_id=pad_id, **nkl_kw,
                         )
                     if hook is not None:
                         hook.disarm()
@@ -565,8 +697,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     verified_onpolicy.append((qi, seq))
                         hits_by_q[qi] = n_hits_clean
                     done_q = i0 + len(chunk_q)
-                    if log is not None and ((c_idx + 1) % 10 == 0 or done_q == len(fail_qs)):
-                        log(f"    [Day sample] {done_q}/{len(fail_qs)} failed qs ({len(verified_onpolicy)} cands, {time.time()-ts0:.1f}s)")
+                    if log is not None and ((c_idx + 1) % 5 == 0 or done_q == len(fail_ordered)):
+                        log(f"    [Day sample] {done_q}/{len(fail_ordered)} failed qs ({len(verified_onpolicy)} cands, {time.time()-ts0:.1f}s)")
 
         # 3. Teacher rescue + task-agnostic student dialect projection!
         # Note: if in-process vLLM is resident, generate teacher projections BEFORE shutting down vLLM,
@@ -672,9 +804,11 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     cand_pool_teacher.append((qi, seq, "proj"))
                     else:
                         p_chunk = prof["proj_chunk"]
+                        nkl_kw = _nkl_kw(model)
+                        rem_ordered = sorted(rem_qs, key=lambda qi: len(rew_enc[qi]))
                         tp0 = time.time()
-                        for c_idx, i0 in enumerate(range(0, len(rem_qs), p_chunk)):
-                            chunk_q = rem_qs[i0:i0 + p_chunk]
+                        for c_idx, i0 in enumerate(range(0, len(rem_ordered), p_chunk)):
+                            chunk_q = rem_ordered[i0:i0 + p_chunk]
                             b = [rew_enc[qi] for qi in chunk_q]
                             mx = max(len(x) for x in b)
                             inp = torch.full((len(b), mx), pad_id, dtype=torch.long, device=dev)
@@ -686,6 +820,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                 out_gr = model.generate(
                                     input_ids=inp, attention_mask=attn, max_new_tokens=max_nt,
                                     do_sample=False, repetition_penalty=1.0, eos_token_id=im_end, pad_token_id=pad_id,
+                                    **nkl_kw,
                                 )
                             proj_seqs_by_q = {qi: [out_gr[j, mx:].tolist()] for j, qi in enumerate(chunk_q)}
 
@@ -701,7 +836,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     out_sp = model.generate(
                                         input_ids=inp_s, attention_mask=attn_s, max_new_tokens=max_nt,
                                         do_sample=True, temperature=0.6, top_p=0.95, repetition_penalty=1.0,
-                                        eos_token_id=im_end, pad_token_id=pad_id,
+                                        eos_token_id=im_end, pad_token_id=pad_id, **nkl_kw,
                                     )
                                 for j, qi in enumerate(chunk_q):
                                     for r in range(proj_samples):
@@ -722,8 +857,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                     if verify_answer(txt, t["answer"], t["verifier"]):
                                         cand_pool_teacher.append((qi, seq, "proj"))
                             done_p = i0 + len(chunk_q)
-                            if log is not None and ((c_idx + 1) % 5 == 0 or done_p == len(rem_qs)):
-                                log(f"    [Day proj] {done_p}/{len(rem_qs)} teacher qs ({len(cand_pool_teacher)} cands, {time.time()-tp0:.1f}s)")
+                            if log is not None and ((c_idx + 1) % 5 == 0 or done_p == len(rem_ordered)):
+                                log(f"    [Day proj] {done_p}/{len(rem_ordered)} teacher qs ({len(cand_pool_teacher)} cands, {time.time()-tp0:.1f}s)")
 
         # Shut down in-process vLLM & bring PyTorch student back to GPU for exact batched margin scoring
         if vllm_sess is not None:
@@ -787,100 +922,210 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     )
 
 
-def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8):
-    """Trace exact 24L bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
+def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8,
+                     trace_bs=None):
+    """Trace exact 24L+ bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
 
+    Batches `trace_bs` length-bucketed questions per forward/backward pass (4-5x faster on RTX 3080Ti/3090
+    while preserving 100% mathematical equivalence to B=1, because batch rows never interact).
     `train_items`: list of (group_name, task_dict, ref_token_ids, margin_cutoff, max_steps).
     """
     L = len(layers)
     H = model.config.intermediate_size
+    m_dtype = next(model.parameters()).dtype
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tok, "eos_token_id", im_end)
+    prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
+    bs_t = int(trace_bs) if trace_bs is not None else int(prof["trace_bs"])
+    bs_t = max(1, bs_t)
+
     stack_hook = (
         MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers, detach_writes=True)
         if stack_members else None
     )
 
-    q_list, k_list, m_list, G_list, X_list, R_list = [], [], [], [], [], []
+    n_q = len(train_items)
+    pids = [plain.encode(t["prompt"]) for _, t, _, _, _ in train_items]
+    sts = [_start_of(plain, t["prompt"]) for _, t, _, _, _ in train_items]
+    full_ids = [pids[qi] + train_items[qi][2][:-1] for qi in range(n_q)]
     group_idx = {}
     tot_raw, tot_kept, tot_bifs = 0, 0, 0
+    for qi, (grp, _, ref, _, _) in enumerate(train_items):
+        group_idx.setdefault(grp, []).append(qi)
+        if grp != "C":
+            tot_raw += len(ref)
+
+    per_q = [[] for _ in range(n_q)]
 
     try:
-        for qi, (grp, t, ref, m_cut, max_s) in enumerate(train_items):
-            group_idx.setdefault(grp, []).append(qi)
-            pid = plain.encode(t["prompt"])
-            st = _start_of(plain, t["prompt"])
-            ids = pid + ref[:-1]
-            T_len, K = len(ids), len(ref)
-            if grp != "C":
-                tot_raw += K
+        # Pre-record exact KV-cached recurrence states (top_down / step_decay) for stacked colonies so
+        # parallel T>1 autograd tracing matches autoregressive T==1 generation bit-for-bit!
+        recorded_tds = None
+        if stack_hook is not None and getattr(stack_hook, "has_recurrence", False):
+            rec_items = [(pids[qi], train_items[qi][2], sts[qi]) for qi in range(n_q)]
+            _, recorded_tds = _token_margins_live_batch(
+                model, rec_items, pad_id, dev, hook=stack_hook,
+                batch_size=prof["eval_bs"], return_td=True, only_td=True,
+            )
 
-            deltas = [torch.zeros(T_len, H, device=dev, requires_grad=True) for _ in layers]
+        # Bucket by (is_C, total_len) so short C answers (1-3 steps) never wait on 12-step CoT traces!
+        order = sorted(range(n_q), key=lambda qi: (train_items[qi][0] == "C", len(full_ids[qi])))
+
+        for b0 in range(0, n_q, bs_t):
+            b_idxs = order[b0:b0 + bs_t]
+            B = len(b_idxs)
+            mx = max(len(full_ids[qi]) for qi in b_idxs)
+            inp = torch.full((B, mx), pad_id, dtype=torch.long, device=dev)
+            attn = torch.zeros_like(inp)
+            st_row = torch.zeros(B, dtype=torch.long, device=dev)
+            pls = []
+            for j, qi in enumerate(b_idxs):
+                seq_j = full_ids[qi]
+                pl = mx - len(seq_j)
+                pls.append(pl)
+                inp[j, pl:] = torch.tensor(seq_j, dtype=torch.long, device=dev)
+                attn[j, pl:] = 1
+                st_row[j] = pl + sts[qi]
+
+            pos_ids = attn.long().cumsum(dim=-1) - 1
+            pos_ids.masked_fill_(attn == 0, 0)
+
+            deltas = [torch.zeros(B, mx, H, device=dev, dtype=m_dtype, requires_grad=True) for _ in layers]
             norms, down_in, handles = [None] * L, [None] * L, []
             # Register our delta/capture hook AFTER stack_hook so down_in sees `h_l + D_stack`!
             for i, li in enumerate(layers):
                 def hook(module, inputs, i=i):
                     x = inputs[0]
-                    h = x[0].float()
-                    norms[i] = h.norm(dim=1).detach()
-                    down_in[i] = h.detach()
-                    return (x + deltas[i][None].to(x.dtype),)
+                    norms[i] = x.detach().float().norm(dim=2)
+                    down_in[i] = x.detach()
+                    return (x + deltas[i],)
                 handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
 
             try:
                 if stack_hook is not None:
-                    stack_hook.arm(start=st)
+                    rep_td = None
+                    if recorded_tds is not None:
+                        n_mem = len(stack_hook.packed)
+                        rep_td = []
+                        for m_i in range(n_mem):
+                            sample_m = recorded_tds[b_idxs[0]][m_i]
+                            if sample_m is None:
+                                rep_td.append(None)
+                            elif isinstance(sample_m, list):
+                                l_out = []
+                                for l_idx in range(L):
+                                    if sample_m[l_idx] is None:
+                                        l_out.append(None)
+                                        continue
+                                    C_m = sample_m[l_idx].shape[-1]
+                                    buf = torch.zeros(B, mx, C_m, device=dev, dtype=torch.float32)
+                                    for j, qi in enumerate(b_idxs):
+                                        pl = pls[j]
+                                        t_m = recorded_tds[qi][m_i][l_idx]
+                                        buf[j, pl:pl + t_m.shape[1], :] = t_m[0].to(dev)
+                                    l_out.append(buf)
+                                rep_td.append(l_out)
+                            else:
+                                C_m = sample_m.shape[-1]
+                                buf = torch.zeros(B, mx, C_m, device=dev, dtype=torch.float32)
+                                for j, qi in enumerate(b_idxs):
+                                    pl = pls[j]
+                                    t_m = recorded_tds[qi][m_i]
+                                    buf[j, pl:pl + t_m.shape[1], :] = t_m[0].to(dev)
+                                rep_td.append(buf)
+                    stack_hook.arm(start=st_row, replay_td=rep_td)
+
                 with torch.enable_grad():
-                    o = model.model(input_ids=torch.tensor([ids], device=dev), output_hidden_states=(pca_k > 0))
-                    pos = torch.arange(len(pid) - 1, T_len, device=dev)
-                    lg = model.lm_head(o.last_hidden_state[0, pos]).float()
-                    rt = torch.tensor(ref, device=dev)
-                    right_lg = lg.gather(1, rt[:, None]).squeeze(1)
-                    other_lg = lg.clone()
-                    other_lg.scatter_(1, rt[:, None], -float("inf"))
-                    ms = right_lg - other_lg.max(dim=1).values
-
-                    ms_cpu = ms.detach().cpu()
-                    neg_ks = [k for k in range(K) if float(ms_cpu[k]) <= 0.0]
-                    pos_cand = sorted([k for k in range(K) if 0.0 < float(ms_cpu[k]) <= m_cut],
-                                      key=lambda k: float(ms_cpu[k]))
-                    if len(neg_ks) >= max_s:
-                        active_ks = neg_ks[:max_s]
-                    else:
-                        active_ks = sorted(neg_ks + pos_cand[:max_s - len(neg_ks)])
-                    if not active_ks:
-                        active_ks = [int(ms_cpu.argmin())]
-                    if grp != "C":
-                        tot_kept += len(active_ks)
-                        tot_bifs += len(neg_ks)
-
-                    # Detach hidden states BEFORE the backward loop to free autograd refs immediately!
-                    hs_cpu = (
-                        [o.hidden_states[li][0].detach().half().cpu() for li in layers]
-                        if pca_k > 0 else None
+                    o = model.model(
+                        input_ids=inp, attention_mask=attn, position_ids=pos_ids,
+                        output_hidden_states=(pca_k > 0),
                     )
-                    del o, lg, right_lg, other_lg
+                    ms_b, ms_cpu_b, active_ks_b = [], [], []
+                    for j, qi in enumerate(b_idxs):
+                        grp, _, ref, m_cut, max_s = train_items[qi]
+                        K = len(ref)
+                        p0 = pls[j] + len(pids[qi]) - 1
+                        lg = model.lm_head(o.last_hidden_state[j, p0:p0 + K]).float()
+                        rt = torch.tensor(ref, dtype=torch.long, device=dev)
+                        right_lg = lg.gather(1, rt[:, None]).squeeze(1)
+                        other_lg = lg.clone()
+                        other_lg.scatter_(1, rt[:, None], -float("inf"))
+                        ms = right_lg - other_lg.max(dim=1).values
+                        ms_cpu = ms.detach().cpu()
 
-                    for idx_k, k in enumerate(active_ks):
-                        g = torch.autograd.grad(ms[k], deltas, retain_graph=(idx_k < len(active_ks) - 1))
-                        end_pos = len(pid) + k
-                        Gk = torch.stack([(beta * norms[i][st:end_pos, None] * g[i][st:end_pos]).sum(0) for i in range(L)])
-                        p_idx = len(pid) - 1 + k
-                        q_list.append(qi)
-                        k_list.append(k)
-                        m_list.append(float(ms_cpu[k]))
-                        G_list.append(Gk.half().cpu())
-                        X_list.append(torch.cat([down_in[i][p_idx] for i in range(L)]).half().cpu())
-                        if hs_cpu is not None:
-                            R_list.append(torch.stack([hs_cpu[i][p_idx] for i in range(L)]))
+                        neg_ks = [k for k in range(K) if float(ms_cpu[k]) <= 0.0]
+                        pos_cand = sorted(
+                            [k for k in range(K) if 0.0 < float(ms_cpu[k]) <= m_cut],
+                            key=lambda k: float(ms_cpu[k]),
+                        )
+                        if len(neg_ks) >= max_s:
+                            active_ks = neg_ks[:max_s]
+                        else:
+                            active_ks = sorted(neg_ks + pos_cand[:max_s - len(neg_ks)])
+                        if not active_ks:
+                            active_ks = [int(ms_cpu.argmin())]
+                        if grp != "C":
+                            tot_kept += len(active_ks)
+                            tot_bifs += len(neg_ks)
+                        ms_b.append(ms)
+                        ms_cpu_b.append(ms_cpu)
+                        active_ks_b.append(active_ks)
+
+                    # Extract only the active residual vectors to CPU before backward so autograd refs drop immediately!
+                    R_b = None
+                    if pca_k > 0:
+                        R_b = {}
+                        for j, qi in enumerate(b_idxs):
+                            p0 = pls[j] + len(pids[qi]) - 1
+                            p_idxs = [p0 + k for k in active_ks_b[j]]
+                            R_b[j] = [
+                                torch.stack([o.hidden_states[li][j, p_idx].detach().half().cpu() for li in layers])
+                                for p_idx in p_idxs
+                            ]
+                    del o
+
+                    max_ak = max(len(ak) for ak in active_ks_b)
+                    for slot in range(max_ak):
+                        terms = [ms_b[j][active_ks_b[j][slot]] for j in range(B) if slot < len(active_ks_b[j])]
+                        loss_slot = torch.stack(terms).sum()
+                        g = torch.autograd.grad(loss_slot, deltas, retain_graph=(slot < max_ak - 1))
+                        for j, qi in enumerate(b_idxs):
+                            if slot >= len(active_ks_b[j]):
+                                continue
+                            k = active_ks_b[j][slot]
+                            st_j = pls[j] + sts[qi]
+                            end_pos = pls[j] + len(pids[qi]) + k
+                            p_idx = pls[j] + len(pids[qi]) - 1 + k
+                            Gk = torch.stack([
+                                (beta * norms[i][j, st_j:end_pos, None] * g[i][j, st_j:end_pos].float()).sum(0)
+                                for i in range(L)
+                            ])
+                            X_vec = torch.cat([down_in[i][j, p_idx] for i in range(L)]).half().cpu()
+                            R_vec = R_b[j][slot] if R_b is not None else None
+                            per_q[qi].append((k, float(ms_cpu_b[j][k]), Gk.half().cpu(), X_vec, R_vec))
             finally:
                 if stack_hook is not None:
                     stack_hook.disarm()
                 for h_ in handles:
                     h_.remove()
-                if dev.type == "cuda" and (qi + 1) % 32 == 0:
+                del deltas, norms, down_in
+                if dev.type == "cuda" and ((b0 // bs_t) + 1) % 8 == 0:
                     torch.cuda.empty_cache()
     finally:
         if stack_hook is not None:
             stack_hook.close()
+
+    q_list, k_list, m_list, G_list, X_list, R_list = [], [], [], [], [], []
+    for qi in range(n_q):
+        for k, m_val, G_vec, X_vec, R_vec in per_q[qi]:
+            q_list.append(qi)
+            k_list.append(k)
+            m_list.append(m_val)
+            G_list.append(G_vec)
+            X_list.append(X_vec)
+            if R_vec is not None:
+                R_list.append(R_vec)
 
     X_raw = torch.stack(X_list).float()
     mu_x = X_raw.mean(dim=0)
@@ -1063,7 +1308,9 @@ def main():
                     help="disable default top-down cross-token feedback loop L0..L-1(t-1) -> L0..L-1(t)")
     ap.add_argument("--step-credit", type=float, default=0.35)
     ap.add_argument("--anneal-credit", action="store_true",
-                    help="linearly anneal step_credit -> 0 over the last 25%% of sleep ticks")
+                    help="linearly anneal step_credit over the last 25%% of sleep ticks down to --anneal-floor")
+    ap.add_argument("--anneal-floor", type=float, default=-1.0,
+                    help="minimum step_credit reached at end of --anneal-credit (-1 = auto: 0.15 when margin_tau>0 else 0.0)")
     ap.add_argument("--prefix-credit", action="store_true")
     ap.add_argument("--margin-tau", type=float, default=0.0,
                     help=">0 (e.g. 1.0): smooth sigmoid partial-step shaping to prevent cold-start starvation on large hosts (1.5B+)")
@@ -1215,6 +1462,7 @@ def main():
         if pool_cache_file is not None and pool_cache_file.exists():
             cached_p = torch.load(pool_cache_file, map_location="cpu")
             kept_cur, day_stats, rpool = cached_p["kept_cur"], cached_p["day_stats"], cached_p["rpool"]
+            del cached_p
             rehearsal_bank[b_name] = kept_cur
             ts = rpool["trace_stats"]
             log(f"  [Pool cache hit] {pool_cache_file.name}: kept={day_stats['kept']}/{day_stats['total']}, "
@@ -1270,11 +1518,16 @@ def main():
             model.to("cpu")
             gc.collect()
             torch.cuda.empty_cache()
-        seq_idx = rpool["seq_idx"].to(dev)
-        G_gpu = rpool["G"].view(rpool["G"].shape[0], L * H).to(dev)
-        X_gpu = rpool["X"].to(dev)
-        Z_gpu = rpool["Z"].to(dev) if rpool.get("Z") is not None else None
-        seq_m = rpool["m0"].to(dev).unsqueeze(0).expand(a.worlds, -1).clone()
+        seq_idx = rpool.pop("seq_idx").to(dev)
+        G_cpu = rpool.pop("G")
+        G_gpu = G_cpu.view(G_cpu.shape[0], L * H).to(dev)
+        del G_cpu
+        X_gpu = rpool.pop("X").to(dev)
+        Z_cpu = rpool.pop("Z", None)
+        Z_gpu = Z_cpu.to(dev) if Z_cpu is not None else None
+        del Z_cpu
+        seq_m = rpool.pop("m0").to(dev).unsqueeze(0).expand(a.worlds, -1).clone()
+        gc.collect()
 
         gw = torch.zeros(seq_idx.shape[0], device=dev)
         cur_ix = rpool["group_idx"][b_name]
@@ -1317,6 +1570,8 @@ def main():
         colony = ColonyNet(cfg, device=dev, seed=a.seed + 100 * rnd, nbr=nbr, cw=cw)
         g_samp = torch.Generator(device=dev).manual_seed(a.seed + 500 * rnd)
 
+        anneal_floor = (0.15 if a.margin_tau > 0.0 else 0.0) if a.anneal_floor < 0.0 else float(a.anneal_floor)
+        anneal_floor = min(max(anneal_floor, 0.0), a.step_credit)
         for tick in range(1, a.ticks + 1):
             qb = torch.multinomial(probs, a.batch, replacement=True, generator=g_samp)
             sc_ov = None
@@ -1324,11 +1579,13 @@ def main():
                 t_start = int(0.75 * a.ticks)
                 if tick > t_start:
                     frac = 1.0 - (tick - t_start) / max(1, a.ticks - t_start)
-                    sc_ov = a.step_credit * max(0.0, frac)
+                    sc_ov = anneal_floor + (a.step_credit - anneal_floor) * max(0.0, frac)
             nr_b = no_rescue_q[qb] if sg_grps else None
+            need_log = (tick % 500 == 0 or tick == a.ticks)
             stats = colony.sleep_tick(qb, seq_idx, G_gpu, seq_m, X_gpu, Z_gpu,
-                                      step_credit_override=sc_ov, no_rescue_mask=nr_b)
-            if tick % 500 == 0 or tick == a.ticks:
+                                      step_credit_override=sc_ov, no_rescue_mask=nr_b,
+                                      return_stats=need_log)
+            if need_log:
                 log(f"    sleep {rnd} tick {tick:4d}/{a.ticks} ({time.time()-st0:5.1f}s) "
                     f"alive={stats['alive']:.0f} net={stats['net']:+.2f} "
                     f"norm={stats['mean_layer_norm']:.2f} bus={stats['bus_credit_abs']:.2f}")

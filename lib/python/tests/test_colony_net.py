@@ -827,6 +827,185 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         c_sm.sleep_tick(torch.tensor([0]), seq_idx, G, seq_m.clone(), X)
         self.assertGreater(float(c_sm.earned[c_sm.alive].sum()), 0.1)
 
+    def test_multi_colony_t_gt_1_replay_matches_t_eq_1_exact(self):
+        """Prove MultiColonySinglePassHook T>1 with replay_td matches T==1 KV-cached autoregressive pass bit-for-bit."""
+        from colony_world.dual_surrogate import MultiColonySinglePassHook
+        from colony_world.tools.benchmark_loop import _token_margins_live_batch
+
+        model, _ = _make_tiny_model_and_tok()
+        layers = [0, 1]
+        H = model.config.intermediate_size
+        cfg = ColonyConfig(
+            L=2, H=H, W=1, n_max=16, n0=12, species=2, s_max=12,
+            bus_dim=4, pca_dim=0, n_hops=2, step_decay=0.5, top_down=True,
+        )
+        c1 = ColonyNet(cfg, device="cpu", seed=11)
+        mu_x, sd_x = torch.zeros(2 * H), torch.ones(2 * H)
+        members = [dict(colony=c1, world_j=0, f_scale=1.0, mu_x=mu_x, sd_x=sd_x, pca_bases=None)]
+        hook = MultiColonySinglePassHook(model, members, beta=0.08, layers=layers, detach_writes=True)
+        try:
+            pid = [2, 3, 4]
+            ref = [5, 6, 7, 1]
+            # 1. Exact KV-cached T==1 pass (also records td states)
+            ms_kv, rec_tds = _token_margins_live_batch(
+                model, [(pid, ref, 1)], pad_id=0, dev=torch.device("cpu"),
+                hook=hook, batch_size=2, return_td=True,
+            )
+            # 2. Parallel T>1 pass WITH replay_td (as used in trace_round_pool!)
+            ids = torch.tensor([pid + ref[:-1]], dtype=torch.long)
+            hook.arm(start=1, replay_td=rec_tds[0])
+            with torch.no_grad():
+                hs = model.model(input_ids=ids).last_hidden_state[0, len(pid) - 1:]
+                lg = model.lm_head(hs).float()
+                rt = torch.tensor(ref, dtype=torch.long)
+                r1 = lg.gather(1, rt[:, None]).squeeze(1)
+                lg.scatter_(1, rt[:, None], -float("inf"))
+                ms_replay = (r1 - lg.max(1).values)
+            hook.disarm()
+
+            # 3. Parallel T>1 pass WITHOUT replay_td (the old buggy path)
+            hook.arm(start=1)
+            with torch.no_grad():
+                hs_no = model.model(input_ids=ids).last_hidden_state[0, len(pid) - 1:]
+                lg_no = model.lm_head(hs_no).float()
+                r1_no = lg_no.gather(1, rt[:, None]).squeeze(1)
+                lg_no.scatter_(1, rt[:, None], -float("inf"))
+                ms_no_replay = (r1_no - lg_no.max(1).values)
+            hook.disarm()
+
+            diff_replay = float((ms_replay - ms_kv[0]).abs().max())
+            diff_no_replay = float((ms_no_replay - ms_kv[0]).abs().max())
+            self.assertLess(diff_replay, 1e-5, f"replay_td mismatch: {diff_replay}")
+            self.assertGreater(diff_no_replay, 1e-5, "Expected no-replay path to diverge from T==1 recurrence")
+        finally:
+            hook.close()
+
+    def test_batched_trace_round_pool_matches_bs1_exact(self):
+        """Prove batched trace_round_pool (trace_bs=3) matches trace_bs=1 on m0, G, X, seq_idx with top_down stack."""
+        from colony_world.tools.benchmark_loop import trace_round_pool
+
+        model, tok = _make_tiny_model_and_tok()
+        layers = [0, 1]
+        H = model.config.intermediate_size
+        cfg = ColonyConfig(
+            L=2, H=H, W=1, n_max=12, n0=8, species=2, s_max=12,
+            bus_dim=4, pca_dim=0, n_hops=2, step_decay=0.5, top_down=True,
+        )
+        c1 = ColonyNet(cfg, device="cpu", seed=17)
+        mu_x, sd_x = torch.zeros(2 * H), torch.ones(2 * H)
+        stack = [dict(colony=c1, world_j=0, f_scale=0.8, mu_x=mu_x, sd_x=sd_x, pca_bases=None)]
+
+        class _Plain:
+            def encode(self, p):
+                return [int(x) for x in p.split()]
+            def prefix(self):
+                return [2]
+
+        plain = _Plain()
+        # Mix variable-length prompts + C/target groups to exercise left-padding & bucketing!
+        train_items = [
+            ("gsm8k", dict(prompt="2 3 4 5"), [6, 7, 1], 1.5, 4),
+            ("C", dict(prompt="2 4"), [5, 1], 8.0, 4),
+            ("gsm8k", dict(prompt="2 3 5 6 7 4"), [3, 4, 5, 1], 1.5, 4),
+            ("gsm8k", dict(prompt="2 6 3"), [7, 1], 1.5, 4),
+            ("C", dict(prompt="2 5 6"), [4, 1], 8.0, 4),
+        ]
+        dev = torch.device("cpu")
+        p1 = trace_round_pool(model, tok, plain, 1, dev, train_items, stack, layers, beta=0.05, pca_k=0, trace_bs=1)
+        p3 = trace_round_pool(model, tok, plain, 1, dev, train_items, stack, layers, beta=0.05, pca_k=0, trace_bs=3)
+
+        self.assertTrue(torch.equal(p1["seq_idx"], p3["seq_idx"]))
+        self.assertEqual(p1["group_idx"], p3["group_idx"])
+        self.assertLess(float((p1["m0"] - p3["m0"]).abs().max()), 1e-4)
+        self.assertLess(float((p1["G"].float() - p3["G"].float()).abs().max()), 2e-3)
+        self.assertLess(float((p1["X"].float() - p3["X"].float()).abs().max()), 2e-3)
+
+    def test_triton_kernels_match_pytorch_exact(self):
+        """Verify all 3 fused Triton kernels match PyTorch reference on CUDA (<1e-3)."""
+        from colony_world.triton_ops import (
+            HAS_TRITON,
+            gather_xg_triton,
+            sleep_backward_reduce_triton,
+        )
+        from colony_world.dual_surrogate import MultiColonySinglePassHook
+
+        if not (HAS_TRITON and torch.cuda.is_available()):
+            self.skipTest("CUDA + Triton not available")
+
+        dev = torch.device("cuda")
+        torch.manual_seed(42)
+
+        # 1. gather_xg_triton vs PyTorch indexing
+        X_step = torch.randn(32, 256, device=dev, dtype=torch.float16)
+        G_step = torch.randn(32, 256, device=dev, dtype=torch.float16)
+        rows = torch.randint(0, 32, (20,), device=dev)
+        cols = torch.randint(0, 256, (128,), device=dev)
+        xt, gt = gather_xg_triton(X_step, G_step, rows, cols)
+        xr = X_step[rows[:, None], cols[None, :]].float().T
+        gr = G_step[rows[:, None], cols[None, :]].float().T
+        self.assertLess(float((xt - xr).abs().max()), 1e-5)
+        self.assertLess(float((gt - gr).abs().max()), 1e-5)
+
+        # 2. sleep_backward_reduce_triton vs PyTorch
+        N, B_s, C, Kg, WL = 64, 48, 8, 8, 12
+        de_wl = torch.randn(WL, B_s, C, device=dev, dtype=torch.float16)
+        wl = torch.randint(0, WL, (N,), device=dev)
+        ef = torch.tanh(torch.randn(N, B_s, C, device=dev, dtype=torch.float16))
+        p_emit = torch.sigmoid(torch.randn(N, device=dev))
+        x_s = torch.randn(N, B_s, device=dev)
+        d_gate = torch.randn(N, B_s, device=dev)
+        s_read = torch.randn(N, B_s, C, device=dev, dtype=torch.float16)
+        z_s = torch.randn(N, B_s, Kg, device=dev)
+
+        sc_t, du_t, es_t, ex_t, ez_t = sleep_backward_reduce_triton(
+            de_wl, wl, ef, p_emit, x_s, d_gate, s_read, z_s, C, Kg, do_lamarck=True,
+        )
+        de_i = de_wl[wl].float()
+        ef_f = ef.float()
+        sc_r = (de_i * ef_f).sum(dim=2) * p_emit[:, None]
+        du_r = (d_gate.unsqueeze(2) * s_read.float()).sum(dim=1)
+        d_elin_r = de_i * p_emit[:, None, None] * (1.0 - ef_f * ef_f)
+        es_r = d_elin_r.sum(dim=1)
+        ex_r = (d_elin_r * x_s.unsqueeze(2)).sum(dim=1)
+        ez_r = torch.bmm(d_elin_r.transpose(1, 2), z_s)
+        self.assertLess(float((sc_t - sc_r).abs().max()), 5e-4)
+        self.assertLess(float((du_t - du_r).abs().max()), 2e-3)
+        self.assertLess(float((es_t - es_r).abs().max()), 2e-3)
+        self.assertLess(float((ex_t - ex_r).abs().max()), 5e-3)
+        self.assertLess(float((ez_t - ez_r).abs().max()), 5e-3)
+
+        # 3. colony_layer_step_triton via MultiColonySinglePassHook(use_triton=True vs False)
+        model, _ = _make_tiny_model_and_tok()
+        model = model.to(dev)
+        H = model.config.intermediate_size
+        d_mod = model.config.hidden_size
+        cfg = ColonyConfig(
+            L=2, H=H, W=1, n_max=32, n0=24, species=2, s_max=16,
+            bus_dim=8, pca_dim=4, n_hops=2, step_decay=0.5, top_down=True,
+        )
+        col = ColonyNet(cfg, device=dev, seed=7)
+        mu_x, sd_x = torch.zeros(2 * H, device=dev), torch.ones(2 * H, device=dev)
+        pca = [dict(mu=torch.zeros(d_mod, device=dev), B=torch.randn(d_mod, 4, device=dev) * 0.2, sd=torch.ones(4, device=dev)) for _ in range(2)]
+        members = [dict(colony=col, world_j=0, f_scale=0.9, mu_x=mu_x, sd_x=sd_x, pca_bases=pca)]
+        ids = torch.tensor([[2, 3, 4, 5], [3, 4, 5, 6]], device=dev)
+
+        h_pt = MultiColonySinglePassHook(model, members, beta=0.06, layers=[0, 1], use_triton=False)
+        h_tr = MultiColonySinglePassHook(model, members, beta=0.06, layers=[0, 1], use_triton=True)
+        try:
+            h_pt.arm(start=0)
+            with torch.no_grad():
+                lg_pt = model(input_ids=ids).logits.clone()
+            h_pt.disarm()
+
+            h_tr.arm(start=0)
+            with torch.no_grad():
+                lg_tr = model(input_ids=ids).logits.clone()
+            h_tr.disarm()
+            self.assertLess(float((lg_tr - lg_pt).abs().max()), 1e-4)
+        finally:
+            h_pt.close()
+            h_tr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

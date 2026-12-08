@@ -461,10 +461,14 @@ class ColonyHFEngine:
         """Format chat messages into prompt token IDs and compute `start_pos` (after system prompt) for APC."""
         if hasattr(self.tok, "apply_chat_template") and getattr(self.tok, "chat_template", None):
             ids = self.tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+            if not isinstance(ids, list):
+                ids = ids["input_ids"] if (hasattr(ids, "get") and "input_ids" in ids) else list(ids)
             # Protect shared system prefix (APC-friendly): start at first user turn if system message present
             start_pos = 0
             if messages and messages[0].get("role") == "system":
                 sys_ids = self.tok.apply_chat_template([messages[0]], tokenize=True, add_generation_prompt=False)
+                if not isinstance(sys_ids, list):
+                    sys_ids = sys_ids["input_ids"] if (hasattr(sys_ids, "get") and "input_ids" in sys_ids) else list(sys_ids)
                 start_pos = min(len(sys_ids), max(0, len(ids) - 1))
             return list(ids), start_pos
         prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
@@ -775,6 +779,8 @@ class VLLMHTTPProxyEngine:
         if msgs and msgs[0].get("role") == "system" and self.tok is not None and hasattr(self.tok, "apply_chat_template"):
             try:
                 sys_ids = self.tok.apply_chat_template([msgs[0]], tokenize=True, add_generation_prompt=False)
+                if not isinstance(sys_ids, list):
+                    sys_ids = sys_ids["input_ids"] if (hasattr(sys_ids, "get") and "input_ids" in sys_ids) else list(sys_ids)
                 return len(sys_ids)
             except Exception:
                 return 0

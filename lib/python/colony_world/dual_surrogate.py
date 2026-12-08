@@ -24,6 +24,7 @@ import math
 import torch
 
 from colony_world.colony_net import ColonyNet, density_preserving_scales
+from colony_world.triton_ops import can_use_triton_layer_step, colony_layer_step_triton
 
 
 def ref_tokens_of(tok, answer, im_end):
@@ -623,11 +624,12 @@ class MultiColonySinglePassHook:
     """
 
     def __init__(self, model, members: list, beta: float, layers=None, layer_cap: float = 1.0,
-                 detach_writes: bool = False):
+                 detach_writes: bool = False, use_triton: bool = True):
         self.model = model
         self.beta = float(beta)
         self.layer_cap = float(layer_cap)
         self.detach_writes = bool(detach_writes)
+        self.use_triton = bool(use_triton)
         self.armed = False
         self.start = 0
         self.handles = []
@@ -657,14 +659,14 @@ class MultiColonySinglePassHook:
             Kg = col.Kg if (pca_raw is not None and col.Kg > 0) else 0
             pca_bases = None
             if Kg > 0:
-                pca_bases = [
-                    dict(
-                        mu=pca_raw[i]["mu"].float().to(self.dev),
-                        B=pca_raw[i]["B"].float().to(self.dev),
-                        sd=pca_raw[i]["sd"].float().to(self.dev).clamp_min(1e-6),
-                    )
-                    for i in range(self.L)
-                ]
+                pca_bases = []
+                for i in range(self.L):
+                    mu_i = pca_raw[i]["mu"].float().to(self.dev)
+                    B_i = pca_raw[i]["B"].float().to(self.dev)
+                    sd_i = pca_raw[i]["sd"].float().to(self.dev).clamp_min(1e-6)
+                    B_scaled = (B_i / sd_i.unsqueeze(0)).contiguous()
+                    mu_proj = (mu_i @ B_scaled).contiguous()
+                    pca_bases.append(dict(mu=mu_i, B=B_i, sd=sd_i, B_scaled=B_scaled, mu_proj=mu_proj))
             s = slice(wj * col.N, (wj + 1) * col.N)
             al = col.alive[s]
             idx = torch.arange(wj * col.N, (wj + 1) * col.N, device=self.dev)[al]
@@ -693,22 +695,32 @@ class MultiColonySinglePassHook:
                 p_emit = torch.sigmoid(o_stat[ml, 2])
                 neu_l = neu[ml]
                 u_neu, inv_neu = torch.unique(neu_l, return_inverse=True)
+                u_read_l = o_stat[ml, 4:4 + col.C].contiguous()
+                wz_g_l = (wz[ml, 1].contiguous() if wz is not None else None)
+                wz_e_l = (wz[ml, 4 + col.C:4 + 2 * col.C].contiguous() if wz is not None else None)
+                n_l = len(neu_l)
                 by_layer[l_i] = dict(
                     neu=neu_l,
                     u_neu=u_neu,
                     inv_neu=inv_neu,
-                    mu_l=mu_x[l_i, neu_l],
-                    inv_sd_l=1.0 / sd_x[l_i, neu_l],
+                    n_u=len(u_neu),
+                    mu_l=mu_x[l_i, neu_l].contiguous(),
+                    inv_sd_l=(1.0 / sd_x[l_i, neu_l]).contiguous(),
                     alpha=alpha,
-                    gamma0=o_stat[ml, 1] + col.cfg.gate_bias,
-                    wx_g=wx[ml, 1],
-                    wz_g=(wz[ml, 1] if wz is not None else None),
-                    p_emit=p_emit,
-                    u_read=o_stat[ml, 4:4 + col.C],
-                    e0=o_stat[ml, 4 + col.C:4 + 2 * col.C],
-                    wx_e=wx[ml, 4 + col.C:4 + 2 * col.C],
-                    wz_e=(wz[ml, 4 + col.C:4 + 2 * col.C] if wz is not None else None),
-                    relay=torch.tanh(o_stat[ml, 4 + 2 * col.C:4 + 3 * col.C]),
+                    alpha_pre=(alpha * pre_g).contiguous(),
+                    gamma0=(o_stat[ml, 1] + col.cfg.gate_bias).contiguous(),
+                    wx_g=wx[ml, 1].contiguous(),
+                    wz_g=wz_g_l,
+                    wz_g_T=(wz_g_l.T.contiguous() if wz_g_l is not None else None),
+                    p_emit=p_emit.contiguous(),
+                    p_emit_sum=float(p_emit.sum().item()),
+                    u_read=u_read_l,
+                    u_read_T=u_read_l.T.contiguous(),
+                    e0=o_stat[ml, 4 + col.C:4 + 2 * col.C].contiguous(),
+                    wx_e=wx[ml, 4 + col.C:4 + 2 * col.C].contiguous(),
+                    wz_e=wz_e_l,
+                    wz_e_T=(wz_e_l.reshape(n_l * col.C, Kg).T.contiguous() if wz_e_l is not None else None),
+                    relay=torch.tanh(o_stat[ml, 4 + 2 * col.C:4 + 3 * col.C]).contiguous(),
                 )
             self.packed.append(dict(
                 C=col.C, Kg=Kg, f_scale=f_sc, pre_g=pre_g,
@@ -716,8 +728,12 @@ class MultiColonySinglePassHook:
                 top_down=bool(getattr(col.cfg, "top_down", False)),
                 cut=(col.cfg.channel_mode == "cut"),
                 mu_x=mu_x, sd_x=sd_x, pca_bases=pca_bases, by_layer=by_layer,
-                bus_sum=None, bus_cnt=None, prev_s_in=[None] * self.L, td_state=None, layer_z=[None] * self.L,
+                bus_sum=None, bus_cnt=0.0, prev_s_in=[None] * self.L, td_state=None, layer_z=[None] * self.L,
+                recorded_td=None, replay_td=None,
             ))
+
+        self.has_recurrence = any((p["step_decay"] > 0.0 and not p["cut"]) for p in self.packed)
+        self._recording_td = False
 
         # Precompute per-layer union of occupied neurons across stacked members (~85-170 vs 4864!)
         self.layer_union = []
@@ -743,7 +759,7 @@ class MultiColonySinglePassHook:
                     for p in self.packed:
                         if p["Kg"] > 0:
                             b = p["pca_bases"][i]
-                            p["layer_z"][i] = (((h_in - b["mu"]) @ b["B"]) / b["sd"]).clamp(-3.0, 3.0)
+                            p["layer_z"][i] = (h_in @ b["B_scaled"] - b["mu_proj"]).clamp(-3.0, 3.0)
                     return None
                 self.handles.append(model.model.layers[li].register_forward_pre_hook(z_hook))
 
@@ -755,61 +771,89 @@ class MultiColonySinglePassHook:
 
     def _layer_forward(self, l_i, x):
         B, T, _ = x.shape
+        BT = B * T
         x_src = x.detach() if self.detach_writes else x
+        x_flat = x_src.reshape(BT, -1)
         union_neu = self.layer_union[l_i]
         d_tot = (
-            torch.zeros(B, T, len(union_neu), device=x.device, dtype=torch.float32)
+            torch.zeros(BT, len(union_neu), device=x.device, dtype=torch.float32)
             if union_neu is not None else None
         )
 
         for p in self.packed:
+            C = p["C"]
             if l_i == 0:
-                p["bus_sum"] = torch.zeros(B, T, p["C"], device=x.device, dtype=torch.float32)
-                p["bus_cnt"] = torch.zeros(1, device=x.device, dtype=torch.float32)
+                p["bus_sum"] = torch.zeros(BT, C, device=x.device, dtype=torch.float32)
+                p["bus_cnt"] = 0.0
                 if T > 1:
                     p["prev_s_in"] = [None] * self.L
                     p["td_state"] = None
+                if self._recording_td and p["step_decay"] > 0.0 and not p["cut"] and p["top_down"]:
+                    if T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
+                        p["recorded_td"].append(p["td_state"].detach().clone())
+                    else:
+                        p["recorded_td"].append(torch.zeros(B, T, C, device=x.device, dtype=torch.float32))
             spec = p["by_layer"][l_i]
             if spec is not None:
-                neu = spec["neu"]
-                x_l = ((x_src[:, :, neu].float() - spec["mu_l"]) * spec["inv_sd_l"]).clamp(-3.0, 3.0)
-                z_l = p["layer_z"][l_i] if p["Kg"] > 0 else None
+                z_l = p["layer_z"][l_i].reshape(BT, p["Kg"]) if p["Kg"] > 0 else None
 
-                s_in = torch.zeros_like(p["bus_sum"]) if p["cut"] else (p["bus_sum"] / (p["bus_cnt"] + 1.0).sqrt())
+                if p["cut"]:
+                    s_in = torch.zeros(BT, C, device=x.device, dtype=torch.float32)
+                else:
+                    inv_den = 1.0 / math.sqrt(p["bus_cnt"] + 1.0)
+                    s_in = p["bus_sum"] * inv_den
                 if p["step_decay"] > 0.0 and not p["cut"]:
                     if p["top_down"]:
-                        if T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
-                            s_in = s_in + p["td_state"]
+                        if T > 1 and p["replay_td"] is not None:
+                            s_in = s_in + p["replay_td"].reshape(BT, C)
+                        elif T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
+                            s_in = s_in + p["td_state"].reshape(BT, C)
                     else:
-                        if T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
-                            s_in = p["step_decay"] * p["prev_s_in"][l_i] + s_in
-                        p["prev_s_in"][l_i] = s_in[:, -1:, :].detach()
+                        if T > 1 and p["replay_td"] is not None:
+                            s_in = p["step_decay"] * p["replay_td"][l_i].reshape(BT, C) + s_in
+                        elif T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
+                            s_in = p["step_decay"] * p["prev_s_in"][l_i].reshape(BT, C) + s_in
+                        if self._recording_td:
+                            if T == 1 and p["prev_s_in"][l_i] is not None and p["prev_s_in"][l_i].shape[0] == B:
+                                p["recorded_td"][l_i].append(p["prev_s_in"][l_i].detach().clone())
+                            else:
+                                p["recorded_td"][l_i].append(torch.zeros(B, T, C, device=x.device, dtype=torch.float32))
+                        p["prev_s_in"][l_i] = s_in.view(B, T, C)[:, -1:, :].detach()
 
-                bus_dot = torch.einsum("btc,nc->btn", s_in, spec["u_read"])
-                gamma_t = spec["gamma0"][None, None, :] + spec["wx_g"][None, None, :] * x_l + bus_dot
-                if z_l is not None and spec["wz_g"] is not None:
-                    gamma_t = gamma_t + torch.einsum("btd,nd->btn", z_l, spec["wz_g"])
-                a = spec["alpha"][None, None, :] * torch.sigmoid(gamma_t)
+                if self.use_triton and can_use_triton_layer_step(x_flat, C, p["Kg"]):
+                    d_m = colony_layer_step_triton(
+                        x_flat, z_l, s_in, p["bus_sum"], spec, C, p["Kg"], p["cut"], p["n_hops"],
+                    )
+                    if not p["cut"]:
+                        p["bus_cnt"] += spec["p_emit_sum"]
+                else:
+                    x_l = ((x_flat[:, spec["neu"]].float() - spec["mu_l"]) * spec["inv_sd_l"]).clamp(-3.0, 3.0)
+                    gamma_t = spec["gamma0"] + spec["wx_g"] * x_l + torch.mm(s_in, spec["u_read_T"])
+                    if z_l is not None and spec["wz_g_T"] is not None:
+                        gamma_t = gamma_t + torch.mm(z_l, spec["wz_g_T"])
+                    a_pre = spec["alpha_pre"] * torch.sigmoid(gamma_t)
 
-                if not p["cut"]:
-                    e_base = spec["e0"][None, None, :, :] + x_l.unsqueeze(-1) * spec["wx_e"][None, None, :, :]
-                    if z_l is not None and spec["wz_e"] is not None:
-                        e_base = e_base + torch.einsum("btd,ncd->btnc", z_l, spec["wz_e"])
-                    if p["n_hops"] >= 2:
-                        e_vec = torch.tanh(e_base + spec["relay"][None, None, :, :] * (x_l.unsqueeze(-1) * s_in.unsqueeze(2) + s_in.unsqueeze(2)))
-                    else:
-                        e_vec = torch.tanh(e_base)
-                    p["bus_sum"] = p["bus_sum"] + torch.einsum("btnc,n->btc", e_vec, spec["p_emit"])
-                    p["bus_cnt"] = p["bus_cnt"] + spec["p_emit"].sum()
+                    if not p["cut"]:
+                        e_base = spec["e0"].unsqueeze(0) + x_l.unsqueeze(2) * spec["wx_e"].unsqueeze(0)
+                        if z_l is not None and spec["wz_e_T"] is not None:
+                            e_base = e_base + torch.mm(z_l, spec["wz_e_T"]).view(BT, -1, C)
+                        if p["n_hops"] >= 2:
+                            s_u = s_in.unsqueeze(1)
+                            e_vec = torch.tanh(e_base + spec["relay"].unsqueeze(0) * (x_l.unsqueeze(2) * s_u + s_u))
+                        else:
+                            e_vec = torch.tanh(e_base)
+                        p["bus_sum"] = p["bus_sum"] + torch.matmul(e_vec.transpose(1, 2), spec["p_emit"])
+                        p["bus_cnt"] += spec["p_emit_sum"]
 
-                d_m = torch.zeros(B, T, len(spec["u_neu"]), device=x.device, dtype=torch.float32)
-                d_m.index_add_(2, spec["inv_neu"], a * p["pre_g"])
-                nrm_m = d_m.norm(dim=2, keepdim=True)
+                    d_m = torch.zeros(BT, spec["n_u"], device=x.device, dtype=torch.float32)
+                    d_m.index_add_(1, spec["inv_neu"], a_pre)
+                nrm_m = d_m.norm(dim=1, keepdim=True)
                 d_m = d_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
-                d_tot.index_add_(2, spec["union_idx"], p["f_scale"] * d_m)
+                d_tot.index_add_(1, spec["union_idx"], p["f_scale"] * d_m)
 
             if l_i == self.L - 1 and p["top_down"] and p["step_decay"] > 0.0 and not p["cut"]:
-                s_end_last = (p["bus_sum"][:, -1:, :] / (p["bus_cnt"] + 1.0).sqrt()).detach()
+                inv_end = 1.0 / math.sqrt(p["bus_cnt"] + 1.0)
+                s_end_last = (p["bus_sum"].view(B, T, C)[:, -1:, :] * inv_end).detach()
                 if T == 1 and p["td_state"] is not None and p["td_state"].shape[0] == B:
                     p["td_state"] = p["step_decay"] * (p["td_state"] + s_end_last)
                 else:
@@ -819,23 +863,31 @@ class MultiColonySinglePassHook:
             return None
 
         # Combined post-H1 homeostasis cap across the sparse union (~85-170 floats vs 4864!)
-        nrm_t = d_tot.norm(dim=2, keepdim=True)
+        nrm_t = d_tot.norm(dim=1, keepdim=True)
         d_tot = d_tot * torch.where(nrm_t > self.layer_cap, self.layer_cap / nrm_t.clamp_min(1e-12), torch.ones_like(nrm_t))
 
+        use_inplace = (not torch.is_grad_enabled())
         if T == 1 or (isinstance(self.start, int) and self.start == 0):
-            h_nrm = x_src.norm(dim=2, keepdim=True).float()
-            delta_u = (self.beta * h_nrm) * d_tot
+            h_nrm = x_flat.norm(dim=1, keepdim=True).float()
+            delta_u = ((self.beta * h_nrm) * d_tot).view(B, T, -1)
             if self.detach_writes:
                 delta_u = delta_u.detach()
+            if use_inplace:
+                x.index_add_(2, union_neu, delta_u.to(x.dtype))
+                return None
             y = x.clone()
             y.index_add_(2, union_neu, delta_u.to(x.dtype))
             return (y,)
         if isinstance(self.start, int):
             if self.start < T:
+                d_tot3 = d_tot.view(B, T, -1)[:, self.start:]
                 h_nrm = x_src[:, self.start:].norm(dim=2, keepdim=True).float()
-                delta_u = (self.beta * h_nrm) * d_tot[:, self.start:]
+                delta_u = (self.beta * h_nrm) * d_tot3
                 if self.detach_writes:
                     delta_u = delta_u.detach()
+                if use_inplace:
+                    x[:, self.start:].index_add_(2, union_neu, delta_u.to(x.dtype))
+                    return None
                 y = x.clone()
                 y[:, self.start:].index_add_(2, union_neu, delta_u.to(x.dtype))
                 return (y,)
@@ -843,22 +895,46 @@ class MultiColonySinglePassHook:
         pos_t = torch.arange(T, device=x.device)[None, :]
         mask = (pos_t >= self.start.to(x.device)[:, None]).unsqueeze(2).float()
         h_nrm = x_src.norm(dim=2, keepdim=True).float()
-        delta_u = (self.beta * h_nrm) * d_tot * mask
+        delta_u = (self.beta * h_nrm) * d_tot.view(B, T, -1) * mask
         if self.detach_writes:
             delta_u = delta_u.detach()
+        if use_inplace:
+            x.index_add_(2, union_neu, delta_u.to(x.dtype))
+            return None
         y = x.clone()
         y.index_add_(2, union_neu, delta_u.to(x.dtype))
         return (y,)
 
-    def arm(self, start=0):
+    def arm(self, start=0, record_td: bool = False, replay_td=None):
         self.start = start if isinstance(start, torch.Tensor) else int(start)
         self.armed = True
-        for p in self.packed:
+        self._recording_td = bool(record_td)
+        for idx_p, p in enumerate(self.packed):
             p["prev_s_in"] = [None] * self.L
             p["td_state"] = None
+            p["replay_td"] = (replay_td[idx_p] if replay_td is not None else None)
+            if self._recording_td:
+                p["recorded_td"] = ([] if p["top_down"] else [[] for _ in range(self.L)])
+            else:
+                p["recorded_td"] = None
+
+    def get_recorded_td(self):
+        """Return exact recorded per-token recurrence states for replay during parallel T>1 tracing."""
+        out = []
+        for p in self.packed:
+            if p["recorded_td"] is None or p["step_decay"] <= 0.0 or p["cut"]:
+                out.append(None)
+            elif p["top_down"]:
+                out.append(torch.cat(p["recorded_td"], dim=1) if p["recorded_td"] else None)
+            else:
+                out.append([torch.cat(chunks, dim=1) if chunks else None for chunks in p["recorded_td"]])
+        return out
 
     def disarm(self):
         self.armed = False
+        self._recording_td = False
+        for p in self.packed:
+            p["replay_td"] = None
 
     def close(self):
         self.armed = False

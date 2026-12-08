@@ -35,7 +35,15 @@ class BatchCache(StaticCache):
 
 def encode(tok, prompt):
     """A task's prompt as the host reads it, under the chat template."""
-    return tok.apply_chat_template([dict(role="user", content=prompt)], tokenize=True, add_generation_prompt=True)
+    out = tok.apply_chat_template([dict(role="user", content=prompt)], tokenize=True, add_generation_prompt=True)
+    if not isinstance(out, list):
+        if hasattr(out, "get") and "input_ids" in out:
+            out = out["input_ids"]
+        elif hasattr(out, "ids"):
+            out = list(out.ids)
+        else:
+            out = list(out)
+    return out
 
 
 def cache_length(tok, tasks, max_new):

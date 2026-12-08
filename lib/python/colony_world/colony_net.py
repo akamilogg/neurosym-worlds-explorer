@@ -28,6 +28,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from colony_world.triton_ops import HAS_TRITON, gather_xg_triton, sleep_backward_reduce_triton
+
 
 @dataclass
 class ColonyConfig:
@@ -173,25 +175,55 @@ def causal_bus_forward(emit_vec, emit_gate, wi, lay, W, B_s, L, mode="live", gen
     return S_in, denom
 
 
-def _apply_top_down_recurrence(S_in, S_end, same_q, rho):
+def _build_td_matrix(step_q_idx, rho, device, dtype=torch.float32):
+    """Build strictly lower-triangular within-question decay matrix M (B_s, B_s) with zero Python loops/CPU syncs.
+
+    M[i, j] = rho ** (i - j) if j < i and i, j belong to the same contiguous question run, else 0.
+    For top-down recurrence h_td(t) = rho * (h_td(t-1) + S_end(t-1)), `h_td = M @ S_end` is exact,
+    and its reverse-time adjoint is `td_grad = (M.T @ g_td) / denom_all` in a single GPU matmul!
+    """
+    B_s = int(step_q_idx.shape[0])
+    new_run = torch.zeros(B_s, dtype=torch.long, device=device)
+    if B_s > 1:
+        new_run[1:] = (step_q_idx[1:] != step_q_idx[:-1]).long()
+    run_id = new_run.cumsum(dim=0)
+    idx_t = torch.arange(B_s, device=device)
+    diff = idx_t[:, None] - idx_t[None, :]
+    mask = (run_id[:, None] == run_id[None, :]) & (diff > 0)
+    return torch.where(mask, torch.pow(float(rho), diff.clamp_min(0).to(dtype)), torch.zeros(1, device=device, dtype=dtype))
+
+
+def _build_td_matrix_from_same_q(same_q, rho, device, dtype=torch.float32):
+    """Fallback builder from legacy `same_q` bool list (used by direct callers/tests)."""
+    B_s = len(same_q) + 1
+    sq = torch.tensor(same_q, dtype=torch.bool, device=device)
+    new_run = torch.zeros(B_s, dtype=torch.long, device=device)
+    if B_s > 1:
+        new_run[1:] = (~sq).long()
+    run_id = new_run.cumsum(dim=0)
+    idx_t = torch.arange(B_s, device=device)
+    diff = idx_t[:, None] - idx_t[None, :]
+    mask = (run_id[:, None] == run_id[None, :]) & (diff > 0)
+    return torch.where(mask, torch.pow(float(rho), diff.clamp_min(0).to(dtype)), torch.zeros(1, device=device, dtype=dtype))
+
+
+def _apply_top_down_recurrence(S_in, S_end, same_q, rho, td_mat=None):
     """Add exact top-down cross-step bus state `h_td(t) = rho * (h_td(t-1) + S_end(t-1))` to all layers at step t."""
-    W, B_s, _, C = S_in.shape
-    h_td = torch.zeros(W, B_s, C, device=S_in.device, dtype=S_in.dtype)
-    for t, is_same in enumerate(same_q, start=1):
-        if is_same:
-            h_td[:, t] = rho * (h_td[:, t - 1] + S_end[:, t - 1])
+    if td_mat is None:
+        td_mat = _build_td_matrix_from_same_q(same_q, rho, S_in.device, S_in.dtype)
+    h_td = torch.matmul(td_mat.to(S_end.dtype), S_end)  # (W, B_s, C)
     return S_in + h_td.unsqueeze(2)
 
 
-def causal_bus_backward_credit(delta_bus, denom, top_down_rho=0.0, denom_all=None, same_q=None):
+def causal_bus_backward_credit(delta_bus, denom, top_down_rho=0.0, denom_all=None, same_q=None, td_mat=None):
     """Exact reverse prefix-sum propagating signed bus credit from downstream layers l > l_i to upstream layer l_i.
 
     Given delta_bus (W, B_s, L, C) = d(objective) / d(S_in[:, :, l, :]),
     returns delta_emit (W, B_s, L, C) = d(objective) / d(pub[:, :, l_i, :]).
 
-    When `top_down_rho > 0` with `denom_all` (W, 1, 1) and `same_q` (list of B_s - 1 bools), also propagates
+    When `top_down_rho > 0` with `denom_all` (W, 1, 1) and `td_mat` (or legacy `same_q`), also propagates
     EXACT cross-step top-down credit backward in time from ALL listening layers at step t (including L0!)
-    to ALL emitting layers at step t-1 (including L_{L-1}!).
+    to ALL emitting layers at step t-1 (including L_{L-1}!) in a single GPU matmul.
     """
     # S_in[:, :, l, :] = (1 / denom[:, l]) * sum_{l' < l} pub[:, :, l', :]
     # Therefore dJ/d(pub[l']) = sum_{l > l'} (delta_bus[l] / denom[l]).
@@ -201,21 +233,13 @@ def causal_bus_backward_credit(delta_bus, denom, top_down_rho=0.0, denom_all=Non
     zero_last = torch.zeros_like(scaled[:, :, :1, :])
     delta_emit = torch.cat([rev, zero_last], dim=2)  # (W, B_s, L, C)
 
-    if top_down_rho > 0.0 and denom_all is not None and same_q is not None and delta_bus.shape[1] > 1:
-        # Exact reverse-time adjoint through h_td(t) = rho * (h_td(t-1) + S_end(t-1)):
-        # g_td(t) = sum_l delta_bus[:, t, l, :];  adj(t) = g_td(t) + rho * adj(t+1) if same_q[t+1] else g_td(t)
-        # dJ/d(pub[t, l']) += (rho * adj(t+1)) / denom_all  for ALL l' in [0..L-1]!
+    if top_down_rho > 0.0 and denom_all is not None and (td_mat is not None or same_q is not None) and delta_bus.shape[1] > 1:
+        # Exact reverse-time adjoint through h_td(t) = sum_{j<t} rho^(t-j) S_end(j):
+        # dJ/d(pub[j, l']) += (1 / denom_all) * sum_{t>j} rho^(t-j) g_td(t) = (td_mat.T @ g_td) / denom_all
         g_td = delta_bus.sum(dim=2)  # (W, B_s, C)
-        B_s = delta_bus.shape[1]
-        td_grad = torch.zeros_like(g_td)
-        adj = g_td[:, B_s - 1]
-        inv_d = 1.0 / denom_all.squeeze(1)  # (W, 1)
-        for t in range(B_s - 2, -1, -1):
-            if same_q[t]:
-                td_grad[:, t] = (top_down_rho * adj) * inv_d
-                adj = g_td[:, t] + top_down_rho * adj
-            else:
-                adj = g_td[:, t]
+        if td_mat is None:
+            td_mat = _build_td_matrix_from_same_q(same_q, top_down_rho, g_td.device, g_td.dtype)
+        td_grad = torch.matmul(td_mat.to(g_td.dtype).transpose(0, 1), g_td) / denom_all  # (W, B_s, C)
         delta_emit = delta_emit + td_grad.unsqueeze(2)
 
     return delta_emit  # (W, B_s, L, C)
@@ -417,18 +441,18 @@ class ColonyNet:
             p_emit = p_emit * is_emit_l
             alpha = alpha * is_act_l
 
-        # Precompute consecutive-step mask once for temporal / top-down recurrence
-        same_q = None
+        # Precompute exact within-question Toeplitz decay matrix on GPU (0 Python loops, 0 CPU syncs!)
+        td_mat = None
         if cfg.step_decay > 0.0 and step_q_idx is not None and B_s > 1 and mode != "cut":
-            same_q = (step_q_idx[1:] == step_q_idx[:-1]).tolist()
+            td_mat = _build_td_matrix(step_q_idx, cfg.step_decay, self.dev, torch.float32)
 
         # ---- Hop 1: Local Qwen perception -> Causal Colony Bus ----
         emit1 = torch.tanh(emit_lin)  # (n, B_s, C) in ft
         S_in1, denom1, S_end1, denom_all1 = causal_bus_forward(
             emit1, p_emit, wi, lay, self.W, B_s, self.L, mode=mode, gen=self.gen, return_end=True,
         )
-        if cfg.top_down and same_q is not None:
-            S_in1 = _apply_top_down_recurrence(S_in1, S_end1, same_q, cfg.step_decay)
+        if cfg.top_down and td_mat is not None:
+            S_in1 = _apply_top_down_recurrence(S_in1, S_end1, None, cfg.step_decay, td_mat=td_mat)
 
         # ---- Hop 2 (optional): Nonlinear relay combining local perception * incoming bus ----
         if cfg.n_hops >= 2 and mode != "cut":
@@ -445,16 +469,12 @@ class ColonyNet:
         # Optional temporal recurrence across sequential answer steps of the same question:
         #   - `top_down=True`: true cross-token top-down loop `L_{0..L-1}(t-1) -> L_{0..L-1}(t)` (L0 hears L23!)
         #   - `top_down=False`: legacy per-layer recurrence `S_in(t, l) = rho * S_in(t-1, l) + S_in_local(t, l)`
-        if same_q is not None:
+        if td_mat is not None:
             if cfg.top_down:
-                S_in = _apply_top_down_recurrence(S_in, S_end, same_q, cfg.step_decay)
+                S_in = _apply_top_down_recurrence(S_in, S_end, None, cfg.step_decay, td_mat=td_mat)
             else:
-                rho = cfg.step_decay
-                S_rec = S_in.clone()
-                for t, is_same in enumerate(same_q, start=1):
-                    if is_same:
-                        S_rec[:, t] = rho * S_rec[:, t - 1] + S_rec[:, t]
-                S_in = S_rec
+                M_inc = td_mat + torch.eye(B_s, device=self.dev, dtype=S_in.dtype)
+                S_in = torch.matmul(M_inc, S_in.reshape(self.W, B_s, self.L * C)).view(self.W, B_s, self.L, C)
 
         # ---- Actuator modulation (multiplicative open-gate) ----
         S_wl = S_in.permute(0, 2, 1, 3).contiguous().view(self.W * self.L, B_s, C).to(ft)
@@ -471,7 +491,7 @@ class ColonyNet:
             alpha=alpha, p_emit=p_emit, u_read=u_read, gate=gate,
             gamma_q=gamma_q, bus_dot=bus_dot,
             emit_final=emit_final, S_in=S_in, denom=denom, denom_all=denom_all,
-            same_q=same_q, s_read=s_read,
+            td_mat=td_mat, s_read=s_read,
             x_step=x_step, z_step=z_step,
         )
         return aq, pmove, cache
@@ -507,7 +527,7 @@ class ColonyNet:
             self.W = old_W
 
     def sleep_tick(self, q_idx, seq_idx, seq_G, seq_m, X_step, Z_step=None, pay_mask=None,
-                   step_credit_override=None, no_rescue_mask=None):
+                   step_credit_override=None, no_rescue_mask=None, return_stats=True):
         """Run ONE ultra-fast vectorized sleep tick over all W worlds on batch `q_idx` (Q,).
 
         Args:
@@ -544,12 +564,15 @@ class ColonyNet:
         nd = self.node[idx]
         lay = nd // self.H
 
-        # Gather local perception per step (supports either per-step or per-question X/Z)
-        if X_step.shape[0] == seq_G.shape[0]:
-            x_s = X_step[flat_steps][:, nd].float().T  # (n, B_s)
+        # Gather local perception (and G together in one fused Triton launch on CUDA when aligned!)
+        G_s = None
+        if HAS_TRITON and dev.type == "cuda" and X_step.shape[0] == seq_G.shape[0]:
+            x_s, G_s = gather_xg_triton(X_step, seq_G, flat_steps, nd)
+        elif X_step.shape[0] == seq_G.shape[0]:
+            x_s = X_step[flat_steps[:, None], nd[None, :]].float().T  # (n, B_s)
         else:
             q_for_step = q_idx[step_q_local]
-            x_s = X_step[q_for_step][:, nd].float().T  # (n, B_s)
+            x_s = X_step[q_for_step[:, None], nd[None, :]].float().T  # (n, B_s)
 
         z_s = None
         if Z_step is not None and self.Kg > 0:
@@ -568,8 +591,8 @@ class ColonyNet:
         )
 
         # 3. Sparse dot product with Qwen's G on the active steps -> shift (W, Q, Kmax)
-        # Gather G at (flat_steps, nd): (n, B_s)
-        G_s = seq_G[flat_steps][:, nd].float().T  # (n, B_s)
+        if G_s is None:
+            G_s = seq_G[flat_steps[:, None], nd[None, :]].float().T  # (n, B_s)
         c_step = cfg.f_scale * aq * sc * G_s      # (n, B_s)
         shift_flat = torch.zeros(self.W, B_s, device=dev).index_add_(0, wi, c_step)  # (W, B_s)
 
@@ -664,13 +687,24 @@ class ColonyNet:
                 delta_bus, cache["denom"],
                 top_down_rho=(cfg.step_decay if cfg.top_down else 0.0),
                 denom_all=cache.get("denom_all"),
-                same_q=cache.get("same_q"),
+                td_mat=cache.get("td_mat"),
             )  # (W, B_s, L, C)
 
-            # Each emitter's signed directional alignment with downstream credit (1D gather on W*L)
+            # Each emitter's signed directional alignment with downstream credit (+ fused Lamarck reductions on GPU!)
             de_wl = delta_emit.permute(0, 2, 1, 3).contiguous().view(self.W * self.L, B_s, self.C).to(ft)
-            de_i = de_wl[cache["wl"]]                                                            # (n, B_s, C)
-            score_e = ((de_i * cache["emit_final"]).sum(dim=2).float() * cache["p_emit"][:, None])  # (n, B_s)
+            use_triton_bwd = (
+                HAS_TRITON and dev.type == "cuda"
+                and self.C in (4, 8, 16) and self.Kg in (0, 4, 8, 16)
+            )
+            if use_triton_bwd:
+                score_e, d_uread_t, d_emit_s_t, d_emit_x_t, d_ez_t = sleep_backward_reduce_triton(
+                    de_wl, cache["wl"], cache["emit_final"], cache["p_emit"], x_s,
+                    d_gate, cache["s_read"], z_s, self.C, self.Kg,
+                    do_lamarck=(cfg.learn_mode == "lamarck"),
+                )
+            else:
+                de_i = de_wl[cache["wl"]]                                                            # (n, B_s, C)
+                score_e = ((de_i * cache["emit_final"]).sum(dim=2).float() * cache["p_emit"][:, None])  # (n, B_s)
 
             # Contingent, strictly conserving energy transfer: each actuator only pays upstream emitters in
             # proportion to how much it actually USED the bus (`|bus_dot| / (|bus_dot| + |gamma_q| + 1)`).
@@ -702,10 +736,14 @@ class ColonyNet:
                 d_alpha = (dJda * (1.0 - cache["alpha"].unsqueeze(1) ** 2) * g_).sum(dim=1)  # (n,)
                 d_gamma_s = d_gate.sum(dim=1)                                                # (n,)
                 d_gamma_x = (d_gate * x_s).sum(dim=1)                                        # (n,)
-                d_uread = (d_gate.unsqueeze(2) * cache["s_read"].float()).sum(dim=1)         # (n, C)
-                d_elin = de_i.float() * cache["p_emit"][:, None, None] * (1.0 - cache["emit_final"].float() ** 2)
-                d_emit_s = d_elin.sum(dim=1)                                                 # (n, C)
-                d_emit_x = (d_elin * x_s.unsqueeze(2)).sum(dim=1)                            # (n, C)
+                if use_triton_bwd:
+                    d_uread, d_emit_s, d_emit_x = d_uread_t, d_emit_s_t, d_emit_x_t
+                else:
+                    d_uread = (d_gate.to(ft).unsqueeze(2) * cache["s_read"]).sum(dim=1, dtype=torch.float32)  # (n, C)
+                    ef = cache["emit_final"]
+                    d_elin = de_i * cache["p_emit"].to(ft)[:, None, None] * (1.0 - ef * ef)  # (n, B_s, C) in ft
+                    d_emit_s = d_elin.sum(dim=1, dtype=torch.float32)                         # (n, C)
+                    d_emit_x = (d_elin * x_s.to(ft).unsqueeze(2)).sum(dim=1, dtype=torch.float32)  # (n, C)
 
                 do_stat = torch.zeros(n, self.p_out, device=dev)
                 do_x = torch.zeros(n, self.p_out, device=dev)
@@ -726,7 +764,7 @@ class ColonyNet:
                     Vz = self.V[sp, :, 5:5 + self.Kg]  # (n, K, Kg)
                     d_gz = torch.einsum("ns,nsd->nd", d_gate, z_s)  # (n, Kg)
                     grad_c = grad_c + self.U[sp, :, 1] * torch.einsum("nkd,nd->nk", Vz, d_gz)
-                    d_ez = torch.bmm(d_elin.to(ft).transpose(1, 2), z_s.to(ft)).float()  # (n, C, Kg)
+                    d_ez = d_ez_t if use_triton_bwd else torch.bmm(d_elin.to(ft).transpose(1, 2), z_s.to(ft)).float()  # (n, C, Kg)
                     # sum_{c,d} U[sp, k, 4+C+c] * d_ez[n, c, d] * Vz[n, k, d]
                     Ue_d = torch.bmm(self.U[sp, :, 4 + self.C:4 + 2 * self.C], d_ez)  # (n, K, Kg)
                     grad_c = grad_c + (Ue_d * Vz).sum(dim=2)
@@ -783,6 +821,8 @@ class ColonyNet:
             self.gacc.zero_()
             self.ep_full.copy_(self.alive)
 
+        if not return_stats:
+            return None
         rescues = float((v > 0).float().sum(1).mean())
         damages = float((v < 0).float().sum(1).mean())
         return dict(
@@ -821,8 +861,7 @@ class ColonyNet:
             tgt = self.nbr[self.node[mi], choice]
             if cfg.p_jump > 0.0:
                 jmp = torch.rand(len(mi), device=dev, generator=self.gen) < cfg.p_jump
-                if bool(jmp.any()):
-                    tgt = torch.where(jmp, torch.randint(0, self.NODES, (len(mi),), device=dev, generator=self.gen), tgt)
+                tgt = torch.where(jmp, torch.randint(0, self.NODES, (len(mi),), device=dev, generator=self.gen), tgt)
             occ = torch.zeros(self.W * self.NODES, device=dev).index_add_(
                 0, self.wid[idx] * self.NODES + self.node[idx], torch.ones(len(idx), device=dev)
             )
@@ -927,7 +966,7 @@ class ColonyNet:
         rank = torch.arange(len(ks), device=keys.device) - torch.searchsorted(ks, ks)
         ok = torch.empty(len(ks), dtype=torch.bool, device=keys.device)
         ok[order] = (occ[ks] + rank) < cap
-        occ.index_add_(0, keys[ok], torch.ones(int(ok.sum()), device=keys.device, dtype=occ.dtype))
+        occ.index_add_(0, keys, ok.to(occ.dtype))
         return ok
 
     def layer_profile(self):
