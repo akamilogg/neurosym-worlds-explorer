@@ -1279,6 +1279,27 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         self.assertTrue(life_ids.isdisjoint(res_ids))
         self.assertTrue(hold_ids.isdisjoint(res_ids))
 
+    def test_teacher_rounds_and_resume_checkpoint_resolution(self):
+        """Verify --teacher-rounds parsing and numeric sorting of --resume-stack directory checkpoints."""
+        import tempfile
+        from pathlib import Path
+        from colony_world.tools.benchmark_loop import parse_teacher_rounds, resolve_resume_checkpoints
+
+        self.assertEqual(parse_teacher_rounds(""), set())
+        self.assertEqual(parse_teacher_rounds("2, 4, 6"), {2, 4, 6})
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for r in (10, 2, 1, 6):
+                (d / f"round{r}_champion.pt").write_bytes(b"x")
+            (d / "other.pt").write_bytes(b"y")
+            resolved = resolve_resume_checkpoints(str(d))
+            self.assertEqual([p.name for p in resolved], [
+                "round1_champion.pt", "round2_champion.pt", "round6_champion.pt", "round10_champion.pt"
+            ])
+            csv_res = resolve_resume_checkpoints(f"{d / 'round2_champion.pt'}, {d / 'round6_champion.pt'}")
+            self.assertEqual([p.name for p in csv_res], ["round2_champion.pt", "round6_champion.pt"])
+
 
 if __name__ == "__main__":
     unittest.main()

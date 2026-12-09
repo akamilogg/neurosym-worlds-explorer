@@ -19,6 +19,7 @@ import inspect
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -345,40 +346,80 @@ def parse_teacher_spec(spec: str):
     return out
 
 
+def parse_teacher_rounds(spec: str) -> set:
+    """Parse `--teacher-rounds` (e.g. '2,4,6') into a 1-based set of round numbers (empty = all rounds)."""
+    out = set()
+    for x in (spec or "").split(","):
+        x = x.strip()
+        if x:
+            out.add(int(x))
+    return out
+
+
+def resolve_resume_checkpoints(spec: str) -> list:
+    """Resolve `--resume-stack` (comma-separated `.pt` paths or a run dir containing `round*_champion.pt`)."""
+    if not spec or not spec.strip():
+        return []
+    out = []
+    for raw in spec.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_dir():
+            cands = list(p.glob("round*_champion.pt"))
+            def _rnum(cp):
+                m = re.search(r"round(\d+)_champion\.pt$", cp.name)
+                return int(m.group(1)) if m else 0
+            out.extend(sorted(cands, key=_rnum))
+        else:
+            out.append(p)
+    return out
+
+
 def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list, cache_dir: Path, log,
-                          day_backend: str = "hf", vllm_teacher_url: str = "", vllm_teacher_model: str = ""):
+                          day_backend: str = "hf", vllm_teacher_url: str = "", vllm_teacher_model: str = "",
+                          needed_slices: dict = None):
     """Pre-generate & cache greedy teacher traces BEFORE loading the student host (zero VRAM contention!).
 
     Supports in-process vLLM (10x-100x faster on Linux RTX 3090/3080Ti), remote/WSL2 vLLM HTTP server,
     and VRAM-aware bf16 HuggingFace fallback.
-    Returns `{bench_name: [dict(q, ok, hit_eos, len, text), ...]}` for every round benchmark that has a teacher.
+    When `needed_slices` is given (`{(b_name, sl0, sl1): tasks_slice}`), generates & caches ONLY those exact
+    slices (keyed by `(b_name, sl0, sl1)`) instead of the entire life pool.
     """
     if not teacher_spec:
         return {}
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Group unique benchmarks by teacher model path so each teacher loads at most once
+    # Group requested items by teacher model path so each teacher loads at most once
     by_model = {}
-    for b_name in dict.fromkeys(round_list):
-        t_path = teacher_spec.get(b_name) or teacher_spec.get("*")
-        if t_path:
-            by_model.setdefault(t_path, []).append(b_name)
+    if needed_slices is not None:
+        for key, tasks_sl in needed_slices.items():
+            b_name, sl0, sl1 = key
+            t_path = teacher_spec.get(b_name) or teacher_spec.get("*")
+            if t_path and tasks_sl:
+                by_model.setdefault(t_path, []).append((key, b_name, tasks_sl, f"{b_name}_{sl0}_{sl1}"))
+    else:
+        for b_name in dict.fromkeys(round_list):
+            t_path = teacher_spec.get(b_name) or teacher_spec.get("*")
+            if t_path:
+                tasks_all = bench_map[b_name]["life"]
+                by_model.setdefault(t_path, []).append((b_name, b_name, tasks_all, f"{b_name}_n{len(tasks_all)}"))
 
     traces = {}
-    for t_path, b_names in by_model.items():
+    for t_path, items in by_model.items():
         m_tag = Path(t_path).name.replace("/", "_").replace("\\", "_")
         missing = []
-        for b_name in b_names:
-            tasks = bench_map[b_name]["life"]
-            c_file = cache_dir / f"{m_tag}_{b_name}_n{len(tasks)}.json"
+        for out_key, b_name, tasks, c_stem in items:
+            c_file = cache_dir / f"{m_tag}_{c_stem}.json"
             if c_file.exists():
                 rows = json.load(open(c_file, encoding="utf-8"))
                 if len(rows) == len(tasks):
                     n_ok = sum(1 for r in rows if r["ok"])
-                    log(f"  [Teacher cache hit] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                    log(f"  [Teacher cache hit] {m_tag} on {c_stem}: {n_ok}/{len(tasks)} "
                         f"({100*n_ok/max(len(tasks),1):.1f}%) <- {c_file.name}")
-                    traces[b_name] = rows
+                    traces[out_key] = rows
                     continue
-            missing.append((b_name, tasks, c_file))
+            missing.append((out_key, b_name, tasks, c_file, c_stem))
 
         if not missing:
             continue
@@ -394,7 +435,7 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
         # Fast path A: Remote / WSL2 vLLM HTTP server for teacher
         if vllm_teacher_url:
             m_name = vllm_teacher_model or t_path
-            for b_name, tasks, c_file in missing:
+            for out_key, b_name, tasks, c_file, c_stem in missing:
                 tb = time.time()
                 max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
                 raw_prompts = [
@@ -413,17 +454,17 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                     n_ok += int(ok)
                     rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
                 json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
-                log(f"  [Teacher vLLM-HTTP] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                log(f"  [Teacher vLLM-HTTP] {m_tag} on {c_stem}: {n_ok}/{len(tasks)} "
                     f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
                     f"[{time.time()-tb:.1f}s -> {c_file.name}]")
-                traces[b_name] = rows
+                traces[out_key] = rows
             continue
 
         # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 -> Continuous Batching; skip >=3B teachers on <=16GB)
         is_large = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
         if day_backend == "vllm" and not (is_large and (prof["offload_3b"] or prof["vram_gb"] < 16.0)):
             with VLLMResidentSession(t_path, dtype="bfloat16", enforce_eager=is_large, log=log) as vsess:
-                for b_name, tasks, c_file in missing:
+                for out_key, b_name, tasks, c_file, c_stem in missing:
                     tb = time.time()
                     max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
                     prompts = [
@@ -445,32 +486,38 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                         n_ok += int(ok)
                         rows.append(dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt))
                     json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
-                    log(f"  [Teacher vLLM] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                    log(f"  [Teacher vLLM] {m_tag} on {c_stem}: {n_ok}/{len(tasks)} "
                         f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
                         f"[{time.time()-tb:.1f}s -> {c_file.name}]")
-                    traces[b_name] = rows
+                    traces[out_key] = rows
             continue
 
-        # Path C: VRAM-aware bf16 HuggingFace fallback (works everywhere including Windows 8GB RTX 4060!)
-        use_auto = is_large and prof["offload_3b"]
+        # Path C: VRAM-aware bf16 HuggingFace fallback (works everywhere including 8GB RTX 4060!)
+        has_accel = False
+        try:
+            import accelerate  # noqa: F401
+            has_accel = True
+        except Exception:
+            has_accel = False
+        use_auto = is_large and prof["offload_3b"] and has_accel
         t_dtype = torch.bfloat16 if (dev0.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
         if use_auto:
             gpu_mib = max(4000, int(prof["vram_gb"] * 1024 - 900))
             model_t = AutoModelForCausalLM.from_pretrained(
-                t_path, torch_dtype=t_dtype,
+                t_path, dtype=t_dtype, attn_implementation="sdpa",
                 device_map="auto", max_memory={0: f"{gpu_mib}MiB", "cpu": "24GiB"},
             ).eval()
-            bs = prof["teacher_bs"]
+            bs = min(16, prof["teacher_bs"])
         else:
             model_t = AutoModelForCausalLM.from_pretrained(
-                t_path, torch_dtype=t_dtype,
+                t_path, dtype=t_dtype, attn_implementation="sdpa",
             ).to(dev0).eval()
-            bs = prof["teacher_bs"] if is_large else min(64, prof["teacher_bs"] * 2)
+            bs = min(16, prof["teacher_bs"]) if is_large else min(64, prof["teacher_bs"] * 2)
         log(f"  [Teacher loaded] {m_tag} in {time.time() - t0:.1f}s "
             f"(device_map={'auto' if use_auto else str(dev0)}, vram={prof['vram_gb']:.1f}GB, bs={bs})")
 
         try:
-            for b_name, tasks, c_file in missing:
+            for out_key, b_name, tasks, c_file, c_stem in missing:
                 tb = time.time()
                 max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
                 prompts = []
@@ -510,13 +557,13 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
                         rows[qi] = dict(q=qi, ok=ok, hit_eos=hit_eos, len=len(seq), text=txt)
                     done_n = i0 + len(b)
                     if (b_idx + 1) % 5 == 0 or done_n == len(tasks):
-                        log(f"    [Teacher {m_tag} {b_name}] {done_n}/{len(tasks)} "
+                        log(f"    [Teacher {m_tag} {c_stem}] {done_n}/{len(tasks)} "
                             f"({n_ok} ok, {time.time()-tb:.1f}s)")
                 json.dump(rows, open(c_file, "w", encoding="utf-8"), indent=1)
-                log(f"  [Teacher gen] {m_tag} on {b_name}: {n_ok}/{len(tasks)} "
+                log(f"  [Teacher gen] {m_tag} on {c_stem}: {n_ok}/{len(tasks)} "
                     f"({100*n_ok/max(len(tasks),1):.1f}%), avg_len={sum(r['len'] for r in rows)/max(len(rows),1):.1f} "
                     f"[{time.time()-tb:.1f}s -> {c_file.name}]")
-                traces[b_name] = rows
+                traces[out_key] = rows
         finally:
             del model_t
             gc.collect()
@@ -1470,8 +1517,16 @@ def main():
                     help="surrogate pre-screen top-K worlds before exact autoregressive holdout verify (5x speedup!)")
     ap.add_argument("--teacher-model", default="",
                     help="optional teacher path/id or per-bench map (e.g. arc_challenge=../../runs/.models/qwen15,gsm8k=../../runs/.models/phi35)")
+    ap.add_argument("--teacher-rounds", default="",
+                    help="optional comma-separated 1-based round numbers where --teacher-model is active (empty = all rounds); lets you interleave pure on-policy & teacher rounds")
     ap.add_argument("--teacher-mode", default="hybrid", choices=("hybrid", "project", "raw"),
                     help="how to combine teacher rescues with student exploration")
+    ap.add_argument("--resume-stack", default="",
+                    help="optional comma-separated round*_champion.pt paths or run directory to preload into stack before Round 1")
+    ap.add_argument("--resume-life-offset", type=int, default=0,
+                    help="row offset into life splits when resuming after prior nights so new nights use strictly unseen train slices")
+    ap.add_argument("--resume-holdout-offset", type=int, default=0,
+                    help="row offset into holdout splits when resuming (wraps modulo split size if dataset validation is smaller)")
     ap.add_argument("--proj-samples", type=int, default=3,
                     help="sampled student dialect rewrites per teacher rescue (in addition to 1 greedy rewrite)")
     ap.add_argument("--day-backend", default="auto", choices=("auto", "hf", "compile", "vllm", "vllm_http"),
@@ -1537,7 +1592,7 @@ def main():
             n_occ_hold = max(1, all_round_benches.count(name)) if a.fresh_holdout_slices else 1
             bench_map[name] = load_benchmark(
                 name,
-                n_life=life_per_occ * n_occ_life,
+                n_life=a.resume_life_offset + life_per_occ * n_occ_life,
                 n_holdout=a.n_holdout * n_occ_hold,
                 n_reserved=a.n_reserved,
             )
@@ -1550,11 +1605,33 @@ def main():
 
     day_backend = detect_day_backend(a.day_backend, vllm_url=a.vllm_url)
 
-    # 1.5 Pre-generate & cache teacher traces BEFORE loading Qwen-0.5B (full VRAM for each!)
+    # 1.5 Pre-generate & cache teacher traces ONLY for the exact slices needed by teacher rounds!
     teacher_spec = parse_teacher_spec(a.teacher_model)
+    teacher_rounds_set = parse_teacher_rounds(a.teacher_rounds)
+    needed_teacher_slices = None
+    if teacher_spec:
+        needed_teacher_slices = {}
+        sim_occ = {}
+        for r_idx, d_targets in enumerate(round_targets, start=1):
+            use_t = (not teacher_rounds_set) or (r_idx in teacher_rounds_set)
+            for t_name in d_targets:
+                o_i = sim_occ.get(t_name, 0)
+                sim_occ[t_name] = o_i + 1
+                if not use_t:
+                    continue
+                if a.fresh_life_slices:
+                    sl0 = a.resume_life_offset + o_i * life_per_occ
+                    sl1 = sl0 + life_per_occ
+                else:
+                    sl0 = a.resume_life_offset
+                    sl1 = len(bench_map[t_name]["life"])
+                sl_tasks = bench_map[t_name]["life"][sl0:sl1]
+                if sl_tasks:
+                    needed_teacher_slices[(t_name, sl0, sl1)] = sl_tasks
     teacher_traces = ensure_teacher_traces(
         teacher_spec, bench_map, all_round_benches, Path(root) / "runs" / ".teachers", log,
         day_backend=day_backend, vllm_teacher_url=a.vllm_teacher_url, vllm_teacher_model=a.vllm_teacher_model,
+        needed_slices=needed_teacher_slices,
     )
 
     host_dt = (
@@ -1618,10 +1695,49 @@ def main():
         ]
 
     stack = []  # list of MultiColonySinglePassHook member dicts
-    cur_hold_scores = dict(base_hold)
+    resumed_ckpts = resolve_resume_checkpoints(a.resume_stack)
+    for cp in resumed_ckpts:
+        ck = torch.load(cp, map_location="cpu")
+        col_r = ColonyNet.from_state_dict(ck["colony_state"], device=dev)
+        stack.append(dict(
+            colony=col_r, world_j=int(ck["world_j"]), f_scale=float(ck["f_scale"]),
+            mu_x=ck["mu_x"], sd_x=ck["sd_x"], pca_bases=ck.get("pca_bases"),
+        ))
+    resumed_reserved = None
+    if stack:
+        tr_0 = time.time()
+        res_0, vecs_0 = eval_suite(
+            model, tok, plain, im_end, dev, judge_map, "reserved", stack, a.beta, layers, return_vec=True,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+        )
+        avg_r0 = round(sum(res_0[k]["pct"] for k in bench_map) / len(bench_map), 2)
+        zs_r0 = (round(sum(res_0[k]["pct"] for k in probe_list) / len(probe_list), 2) if probe_list else None)
+        parts_r0 = []
+        for k, v in res_0.items():
+            d0 = v["right"] - base_res[k]["right"]
+            resc = sum(1 for x, y in zip(base_vecs[k], vecs_0[k]) if (not x) and y)
+            dam = sum(1 for x, y in zip(base_vecs[k], vecs_0[k]) if x and (not y))
+            pv = _mcnemar_exact_p(resc, dam)
+            v.update(rescued=resc, damaged=dam, mcnemar_p=round(pv, 6))
+            p_s = f", +{resc}/-{dam}, p={pv:.4g}" if (resc + dam) > 0 else ""
+            parts_r0.append(f"{k}{'[ZS]' if k in probe_map else ''}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_s})")
+        zs_t0 = f" | ZS_AVG={zs_r0:.2f}% ({zs_r0 - zs_avg_base:+.2f} pts)" if zs_r0 is not None else ""
+        log(f"  [Round 0 · Resumed Stack R={len(stack)} from {[p.name for p in resumed_ckpts]} ({time.time()-tr_0:.1f}s)] " +
+            " | ".join(parts_r0) + f" || AVG={avg_r0:.2f}% ({avg_r0 - avg_base:+.2f} pts){zs_t0}")
+        resumed_reserved = dict(stack_size=len(stack), checkpoints=[str(p) for p in resumed_ckpts],
+                                reserved=res_0, avg_pct=avg_r0, zs_avg_pct=zs_r0)
+        if not a.fresh_holdout_slices:
+            cur_hold_scores = eval_suite(
+                model, tok, plain, im_end, dev, bench_map, "holdout", stack, a.beta, layers,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            )
+    else:
+        cur_hold_scores = dict(base_hold)
+
     report = dict(
         args=vars(a), rounds_seq=round_list, always=always_list, zero_shot_probes=probe_list,
         stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+        resumed_initial=resumed_reserved,
         baseline_reserved=base_res, baseline_avg_pct=avg_base, baseline_zs_avg_pct=zs_avg_base, rounds=[],
     )
 
@@ -1644,20 +1760,28 @@ def main():
         life_by_target = {}
         t_rows_by_target = {}
         slice_tags = []
+        use_teacher_rnd = bool(teacher_spec) and ((not teacher_rounds_set) or (rnd in teacher_rounds_set))
         for t_name in day_targets:
             occ_i = occ_by_target[t_name]
             if a.fresh_life_slices:
-                sl0, sl1 = occ_i * life_per_occ, (occ_i + 1) * life_per_occ
+                sl0 = a.resume_life_offset + occ_i * life_per_occ
+                sl1 = sl0 + life_per_occ
                 life_by_target[t_name] = bench_map[t_name]["life"][sl0:sl1]
-                t_rows_all = teacher_traces.get(t_name)
-                t_rows_by_target[t_name] = t_rows_all[sl0:sl1] if t_rows_all is not None else None
                 slice_tags.append(f"{t_name}[{sl0}..{sl1}]")
             else:
-                life_by_target[t_name] = bench_map[t_name]["life"]
-                t_rows_by_target[t_name] = teacher_traces.get(t_name)
+                sl0 = a.resume_life_offset
+                sl1 = len(bench_map[t_name]["life"])
+                life_by_target[t_name] = bench_map[t_name]["life"][sl0:sl1]
+            if use_teacher_rnd:
+                t_rows_by_target[t_name] = teacher_traces.get((t_name, sl0, sl1))
+                if t_rows_by_target[t_name] is None and t_name in teacher_traces:
+                    t_rows_by_target[t_name] = teacher_traces[t_name][sl0:sl1]
+            else:
+                t_rows_by_target[t_name] = None
         slice_tag = (" [fresh: " + ", ".join(slice_tags) + "]") if slice_tags else ""
         joint_tag = " [JOINT MULTI-DOMAIN]" if is_joint else ""
-        log(f"\n--- ROUND {rnd}/{len(round_targets)}{joint_tag}: DAY={b_name}{slice_tag}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
+        t_tag = " [TEACHER]" if use_teacher_rnd else (" [ON-POLICY]" if teacher_spec else "")
+        log(f"\n--- ROUND {rnd}/{len(round_targets)}{joint_tag}{t_tag}: DAY={b_name}{slice_tag}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
 
         # ---------------- DAY r + TRACE r (with optional stack=0 disk cache for instant re-runs!) ----------------
         pool_cache_file = None
@@ -1837,15 +1961,22 @@ def main():
         if a.fresh_holdout_slices:
             active_bench_map = {}
             for g in active_groups:
-                if g in occ_by_target:
+                hold_all = bench_map[g]["holdout"]
+                n_ha = len(hold_all)
+                if g in occ_by_target and n_ha > 0:
                     occ_i = occ_by_target[g]
-                    h0, h1 = occ_i * a.n_holdout, (occ_i + 1) * a.n_holdout
+                    h0 = (a.resume_holdout_offset + occ_i * a.n_holdout) % n_ha
+                    h1 = h0 + a.n_holdout
+                    if h1 <= n_ha:
+                        h_slice = hold_all[h0:h1]
+                    else:
+                        h_slice = (hold_all[h0:] + hold_all[:h1 - n_ha])[:a.n_holdout]
                     b_copy = dict(bench_map[g])
-                    b_copy["holdout"] = bench_map[g]["holdout"][h0:h1]
+                    b_copy["holdout"] = h_slice
                     active_bench_map[g] = b_copy
                 else:
                     b_copy = dict(bench_map[g])
-                    b_copy["holdout"] = bench_map[g]["holdout"][:a.n_holdout]
+                    b_copy["holdout"] = hold_all[:a.n_holdout]
                     active_bench_map[g] = b_copy
             # Evaluate the UNBIASED current stack baseline on this round's fresh holdout slice!
             rnd_hold_scores = eval_suite(

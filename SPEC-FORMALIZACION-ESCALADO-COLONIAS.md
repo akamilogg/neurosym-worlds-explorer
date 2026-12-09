@@ -258,6 +258,26 @@ Sobre `Qwen2.5-1.5B-Instruct` (`bfloat16 + SDPA + Triton`, RTX 4060 8 GB en WSL2
    - **Nuevo récord global en los 8 benchmarks (`1.300` preguntas reservadas):** **`76.70% (+3.70 pts · +44 netas)`**, superando al secuencial de 6 noches (`76.42% · +41 netas`) con el mismo tamaño final de stack ($R=4$).
    - **Autobalanceo natural + 7/7 benchmarks de razonamiento simultáneamente en positivo:** `linear_cot 139 (+21, p=1.0e-4)` · `gsm8k 66 (+9)` · `commonsense_qa 108 (+6, p=0.11; pico R5 109, +7)` · `openbookqa 109 (+1)` · `svamp[ZS] 103 (+6)` · `arc_easy[ZS] 133 (+1)` · `arc_challenge[ZS] 113 (+1)` · `C 249/250 (99.6%, -1 en R6 tras 5 rondas en 250/250)`.
    - **Transferencia 0-shot pura 4× mayor que en secuencial:** `ZS_AVG(3) = 77.56% (+1.78 pts)` sobre `svamp`, `arc_easy` y `arc_challenge` (los 3 nunca entrenados) frente a `+0.44 pts` en el secuencial.
+6. **Test 1 superado · 12 noches totales ($R = 0 \to 8$) intercalando maestro `Qwen2.5-3B-Instruct` (`--resume-stack` + `--teacher-rounds 1,3,5` + `--stack-budget sqrt --stack-cap-max 3.0`, `runs/v2-joint-resume-teacher3b-6n-q15`, `4/6` aceptadas `N7,N10,N11,N12`):**
+   - **Refuta el techo hipotético `43–45%` en `Qwen-1.5B` ($\beta = 0.04$, pesos 100 % congelados):** **`gsm8k` salta de `38.0%` (`57/150`) a `51.3%` (`77/150`, `+20`, `+13.3 pts`, `+30/-10`, McNemar `p = 0.0017` en N11 / `p = 0.0022` en N12)** — casi 3× el techo antiguo de `+4–5 pts`.
+   - **Sinergia del currículo intercalado `TEACHER 3B → ON-POLICY`:** N11 (`TEACHER 3B`, $R=7$) dispara `gsm8k` `+12` en una noche (`65 → 77`), lleva `commonsense_qa` a `110/150 (73.3%, +8, p=0.057)`, `svamp[ZS]` a `105/150 (70.0%, +8)` y media global 8 benchmarks a **`77.62% (+4.62 pts · +55 netas)`**; N12 (`ON-POLICY`, $R=8$, `eff_stack_cap=2.83`) consolida `gsm8k = 77 (+20)` y `linear_cot = 140 (93.3%, +22, p=2.7e-5)`, devuelve `openbookqa` a `109 (+1)`, lleva **`AVG(5) = 77.87% (+6.54 pts)`** y **sana `C` de vuelta a `250/250 (100.0%, +0)`** con solo `~4.8 MB` totales (`0.15%` del tamaño del host).
+   - **Comando reproducible:**
+     ```bash
+     PYTHONPATH=lib/python python -u -m colony_world.tools.benchmark_loop runs/v2-joint-resume-teacher3b-6n-q15 \
+       --host-model runs/.models/qwen15 --host-dtype auto --day-backend hf \
+       --resume-stack runs/v2-joint-multidomain-6n-q15 --resume-life-offset 2880 --resume-holdout-offset 20 \
+       --teacher-model runs/.models/qwen3b --teacher-mode hybrid --teacher-rounds 1,3,5 --proj-samples 3 \
+       --rounds linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k \
+       --always C --safeguard-only --zero-shot-probes svamp,arc_easy,arc_challenge \
+       --stack-budget sqrt --stack-cap-max 3.0 --fresh-life-slices --fresh-holdout-slices \
+       --damage-mult 1.0 --n-life 120 --min-discoveries 24 --max-life 340 --n-life-c 160 \
+       --n-holdout 80 --n-reserved 150 --n-reserved-c 250 --rehearsal-cap 64 \
+       --samples 8 --temperature 0.6 --max-bifs 10 --min-margin -6.0 --max-steps 12 \
+       --worlds 12 --ticks 3000 --batch 28 --verify-scales 0.5,0.8,1.0 --top-k-verify 4 \
+       --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
+       --mode live --learn lamarck --step-decay 0.5 --seed 100
+     ```
+
 
 
 
