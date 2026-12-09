@@ -282,3 +282,30 @@ Sobre `Qwen2.5-1.5B-Instruct` (`bfloat16 + SDPA + Triton`, RTX 4060 8 GB en WSL2
 
 
 
+
+## 8. Contraste con el protocolo estándar de gsm8k (09/12/2026)
+
+`lib/python/colony_world/tools/gsm8k_standard_eval.py` mide el test oficial completo (1.319 preguntas) de
+`Qwen2.5-1.5B-Instruct` base, en bf16, greedy y sin ejemplos, con dos protocolos (`runs/gsm8k-standard`):
+
+| protocolo | prompt | límite | acierto | longitud media | cortadas |
+|---|---|---|---|---|---|
+| **estándar** (el de Qwen2.5 para matemáticas) | "Please reason step by step, and put your final answer within \boxed{}." | 768 | **981/1319 = 74,4 %** | 304,5 tokens | 7 |
+| del proyecto (`benchmark_loop`) | "Be concise (2-4 short lines, no LaTeX). End with 'Answer: <number>'." | 192 | 484/1319 = 36,7 % | 50,2 tokens | 5 |
+
+- **Las mediciones reproducen las conocidas.**
+  - En las 150 primeras preguntas, el protocolo del proyecto da 57/150 = 38,0 %, exactamente la base de todos los
+    runs V2.
+  - El estándar coincide con el 73,2 % publicado por Qwen.
+- **El protocolo conciso le cuesta a Qwen-1.5B unos 38 puntos.** De las 1.319 preguntas:
+  - 542 se aciertan sólo razonando;
+  - 45 se aciertan sólo con el conciso;
+  - 439 con ambos.
+- **Consecuencia para §7.** El mejor resultado de la colonia (51,3 % en gsm8k, 12 noches, maestro 3B) está medido bajo
+  el protocolo conciso. Recupera unos 13 de los 38 puntos que cuesta la concisión, y queda 23 puntos por debajo del
+  modelo base con el protocolo estándar.
+  - Lo que está demostrado es la mejora *a igual protocolo*: razonar mejor con pocos tokens, sin tocar pesos.
+  - No está demostrado que la colonia supere la capacidad normal del modelo.
+- **Prueba pendiente, decisiva para publicar:** medir la pila de 12 noches con el mismo script y `--stack`, con los
+  dos protocolos, emparejada pregunta a pregunta con `gsm8k_host.json`. Si además se quiere mejorar el protocolo
+  estándar, los días tienen que entrenarse con ese prompt.
