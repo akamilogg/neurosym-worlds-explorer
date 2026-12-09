@@ -255,7 +255,7 @@ def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved
         return dict(
             name=name, verifier="number", max_new_tokens=128,
             life=wrap(stream("life", ["linear"], n_life, start=LIFE_START)),
-            holdout=wrap(stream("life", ["linear"], n_holdout, start=LIFE_START + 1000)),
+            holdout=wrap(stream("life", ["linear"], n_holdout, start=LIFE_START + max(1000, n_life))),
             reserved=wrap(stream("confirmation", ["linear"], n_reserved, start=3000)),
         )
 
@@ -266,7 +266,7 @@ def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved
         return dict(
             name="C", verifier="exact", max_new_tokens=8,
             life=wrap_c(stream("life", DEFAULT_C_FAMS, n_life, start=LIFE_START)),
-            holdout=wrap_c(stream("life", DEFAULT_C_FAMS, n_holdout, start=LIFE_START + 1000)),
+            holdout=wrap_c(stream("life", DEFAULT_C_FAMS, n_holdout, start=LIFE_START + max(1000, n_life))),
             reserved=wrap_c(stream("confirmation", DEFAULT_C_FAMS, n_reserved, start=3000)),
         )
 

@@ -1246,6 +1246,39 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         self.assertEqual(len(kept), 8)
         self.assertEqual(st["chunks"], 3)
 
+    def test_joint_multidomain_round_parsing_weights_and_disjoint_large_life(self):
+        """Verify '+' Joint Multi-Domain round parsing, balanced Sleep group weights, and disjoint linear_cot >1000."""
+        from colony_world.benchmarks import load_benchmark
+        from colony_world.tools.benchmark_loop import compute_sleep_group_weights, parse_round_specs
+
+        specs = parse_round_specs("linear_cot+gsm8k+openbookqa, arc_challenge, linear_cot+gsm8k+linear_cot")
+        self.assertEqual(specs, [["linear_cot", "gsm8k", "openbookqa"], ["arc_challenge"], ["linear_cot", "gsm8k"]])
+
+        # 3 joint domains with unequal counts (2, 4, 1) + safeguard C (2 qs: 1 passing, 1 failing)
+        group_idx = dict(linear_cot=[0, 1], gsm8k=[2, 3, 4, 5], openbookqa=[6], C=[7, 8])
+        seq_idx = torch.arange(9, dtype=torch.long).unsqueeze(1)
+        seq_m = torch.tensor([[-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, +2.0, -0.5]])
+        gw = compute_sleep_group_weights(
+            group_idx, ["linear_cot", "gsm8k", "openbookqa"], ["C"], ["C"], seq_idx, seq_m, torch.device("cpu")
+        )
+        self.assertAlmostEqual(float(gw.sum()), 1.0, places=5)
+        # Joint safeguard-only gives 0.75 split equally (0.25 each) across the 3 target domains
+        self.assertAlmostEqual(float(gw[group_idx["linear_cot"]].sum()), 0.25, places=5)
+        self.assertAlmostEqual(float(gw[group_idx["gsm8k"]].sum()), 0.25, places=5)
+        self.assertAlmostEqual(float(gw[group_idx["openbookqa"]].sum()), 0.25, places=5)
+        # Safeguard C puts 100% of its 0.25 mass on passing q7, 0 on already-failing q8
+        self.assertAlmostEqual(float(gw[7]), 0.25, places=5)
+        self.assertAlmostEqual(float(gw[8]), 0.0, places=5)
+
+        # Verify linear_cot life/holdout remain strictly disjoint even when n_life > 1000
+        b_lin = load_benchmark("linear_cot", n_life=1200, n_holdout=50, n_reserved=20)
+        life_ids = {t["id"] for t in b_lin["life"]}
+        hold_ids = {t["id"] for t in b_lin["holdout"]}
+        res_ids = {t["id"] for t in b_lin["reserved"]}
+        self.assertTrue(life_ids.isdisjoint(hold_ids))
+        self.assertTrue(life_ids.isdisjoint(res_ids))
+        self.assertTrue(hold_ids.isdisjoint(res_ids))
+
 
 if __name__ == "__main__":
     unittest.main()

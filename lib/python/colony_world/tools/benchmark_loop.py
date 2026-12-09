@@ -1370,10 +1370,57 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
     return (out, vecs) if return_vec else out
 
 
+def parse_round_specs(rounds_str: str) -> list:
+    """Parse `--rounds` into per-round target lists; '+' joins multiple domains in a Joint Multi-Domain Sleep night."""
+    out = []
+    for raw in rounds_str.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        targets = list(dict.fromkeys(x.strip() for x in raw.split("+") if x.strip()))
+        if targets:
+            out.append(targets)
+    return out
+
+
+def compute_sleep_group_weights(group_idx: dict, day_targets: list, other_grps: list, sg_grps: list,
+                                seq_idx: torch.Tensor, seq_m: torch.Tensor, dev) -> torch.Tensor:
+    """Compute balanced per-question Sleep sampling weights across 1 or more joint `day_targets` + rehearsal/safeguard."""
+    gw = torch.zeros(seq_idx.shape[0], device=dev)
+    active_targets = [t for t in day_targets if t in group_idx and len(group_idx[t]) > 0]
+    if not active_targets:
+        return gw
+    is_joint = (len(active_targets) > 1)
+    if other_grps:
+        cur_share = 0.75 if (is_joint and sg_grps) else (0.70 if sg_grps else 0.50)
+        per_t = cur_share / len(active_targets)
+        for t in active_targets:
+            t_ix = group_idx[t]
+            gw[t_ix] = per_t / len(t_ix)
+        for g in other_grps:
+            g_ix = group_idx[g]
+            if g in sg_grps:
+                sg_rows = seq_idx[g_ix]
+                sg_ok = sg_rows >= 0
+                sg_m = torch.where(sg_ok, seq_m[0, sg_rows.clamp_min(0)], torch.full_like(sg_rows, 1e9, dtype=torch.float32))
+                pass_ix = [q for q, mp in zip(g_ix, sg_m.min(dim=1).values.tolist()) if mp > 0.0]
+                use_ix = pass_ix if pass_ix else g_ix
+                gw[use_ix] = ((1.0 - cur_share) / len(other_grps)) / len(use_ix)
+            else:
+                gw[g_ix] = ((1.0 - cur_share) / len(other_grps)) / len(g_ix)
+    else:
+        per_t = 1.0 / len(active_targets)
+        for t in active_targets:
+            t_ix = group_idx[t]
+            gw[t_ix] = per_t / len(t_ix)
+    return gw
+
+
 def main():
     ap = argparse.ArgumentParser(prog="colony_world.tools.benchmark_loop")
     ap.add_argument("out", help="output directory for logs, stack checkpoints, and benchmark_report.json")
-    ap.add_argument("--rounds", required=True, help="comma-separated benchmark sequence, e.g. linear_cot,arc_easy,gsm8k")
+    ap.add_argument("--rounds", required=True,
+                    help="comma-separated rounds; use '+' inside a round for Joint Multi-Domain Sleep (e.g. linear_cot+commonsense_qa+openbookqa+gsm8k)")
     ap.add_argument("--always", default="C", help="safeguard benchmark always rehearsed (empty to disable)")
     ap.add_argument("--zero-shot-probes", default="",
                     help="comma-separated held-out benchmarks evaluated on reserved every round for pure zero-shot transfer (never trained/rehearsed)")
@@ -1469,9 +1516,11 @@ def main():
         logf.flush()
 
     t_all = time.time()
-    round_list = [x.strip() for x in a.rounds.split(",") if x.strip()]
+    round_targets = parse_round_specs(a.rounds)
+    round_list = ["+".join(ts) for ts in round_targets]
+    all_round_benches = [b for ts in round_targets for b in ts]
     always_list = [x.strip() for x in a.always.split(",") if x.strip()]
-    unique_benches = list(dict.fromkeys(round_list + always_list))
+    unique_benches = list(dict.fromkeys(all_round_benches + always_list))
     probe_list = [x.strip() for x in a.zero_shot_probes.split(",") if x.strip() and x.strip() not in unique_benches]
 
     # 1. Load all benchmarks (strictly disjoint life / holdout / reserved)
@@ -1484,8 +1533,8 @@ def main():
         if name == "C":
             bench_map[name] = load_benchmark("C", n_life=a.n_life_c, n_holdout=a.n_holdout, n_reserved=a.n_reserved_c)
         else:
-            n_occ_life = max(1, round_list.count(name)) if a.fresh_life_slices else 1
-            n_occ_hold = max(1, round_list.count(name)) if a.fresh_holdout_slices else 1
+            n_occ_life = max(1, all_round_benches.count(name)) if a.fresh_life_slices else 1
+            n_occ_hold = max(1, all_round_benches.count(name)) if a.fresh_holdout_slices else 1
             bench_map[name] = load_benchmark(
                 name,
                 n_life=life_per_occ * n_occ_life,
@@ -1504,7 +1553,7 @@ def main():
     # 1.5 Pre-generate & cache teacher traces BEFORE loading Qwen-0.5B (full VRAM for each!)
     teacher_spec = parse_teacher_spec(a.teacher_model)
     teacher_traces = ensure_teacher_traces(
-        teacher_spec, bench_map, round_list, Path(root) / "runs" / ".teachers", log,
+        teacher_spec, bench_map, all_round_benches, Path(root) / "runs" / ".teachers", log,
         day_backend=day_backend, vllm_teacher_url=a.vllm_teacher_url, vllm_teacher_model=a.vllm_teacher_model,
     )
 
@@ -1578,25 +1627,37 @@ def main():
 
     cand_scales = [float(x) for x in a.verify_scales.split(",") if float(x) > 0.0]
 
-    # 3. Successive Day -> Sleep -> Consolidate -> Judge rounds
+    # 3. Successive Day -> Sleep -> Consolidate -> Judge rounds (single-domain or Joint Multi-Domain '+'!)
     occ_counter = {}
-    for rnd, b_name in enumerate(round_list, start=1):
+    for rnd, day_targets in enumerate(round_targets, start=1):
         rt0 = time.time()
-        occ_idx = occ_counter.get(b_name, 0)
-        occ_counter[b_name] = occ_idx + 1
-        seen_earlier = [g for g in dict.fromkeys(round_list[:rnd - 1] + always_list) if g != b_name]
-        active_groups = [b_name] + seen_earlier
-        if a.fresh_life_slices:
-            sl0, sl1 = occ_idx * life_per_occ, (occ_idx + 1) * life_per_occ
-            life_tasks_rnd = bench_map[b_name]["life"][sl0:sl1]
-            t_rows_all = teacher_traces.get(b_name)
-            t_rows_rnd = t_rows_all[sl0:sl1] if t_rows_all is not None else None
-            slice_tag = f" [fresh slice {occ_idx + 1}: {sl0}..{sl1}]"
-        else:
-            life_tasks_rnd = bench_map[b_name]["life"]
-            t_rows_rnd = teacher_traces.get(b_name)
-            slice_tag = ""
-        log(f"\n--- ROUND {rnd}/{len(round_list)}: DAY={b_name}{slice_tag}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
+        b_name = "+".join(day_targets)
+        is_joint = (len(day_targets) > 1)
+        occ_by_target = {}
+        for t_name in day_targets:
+            occ_by_target[t_name] = occ_counter.get(t_name, 0)
+            occ_counter[t_name] = occ_by_target[t_name] + 1
+        prior_benches = [b for prev in round_targets[:rnd - 1] for b in prev]
+        seen_earlier = [g for g in dict.fromkeys(prior_benches + always_list) if g not in day_targets]
+        active_groups = list(day_targets) + seen_earlier
+
+        life_by_target = {}
+        t_rows_by_target = {}
+        slice_tags = []
+        for t_name in day_targets:
+            occ_i = occ_by_target[t_name]
+            if a.fresh_life_slices:
+                sl0, sl1 = occ_i * life_per_occ, (occ_i + 1) * life_per_occ
+                life_by_target[t_name] = bench_map[t_name]["life"][sl0:sl1]
+                t_rows_all = teacher_traces.get(t_name)
+                t_rows_by_target[t_name] = t_rows_all[sl0:sl1] if t_rows_all is not None else None
+                slice_tags.append(f"{t_name}[{sl0}..{sl1}]")
+            else:
+                life_by_target[t_name] = bench_map[t_name]["life"]
+                t_rows_by_target[t_name] = teacher_traces.get(t_name)
+        slice_tag = (" [fresh: " + ", ".join(slice_tags) + "]") if slice_tags else ""
+        joint_tag = " [JOINT MULTI-DOMAIN]" if is_joint else ""
+        log(f"\n--- ROUND {rnd}/{len(round_targets)}{joint_tag}: DAY={b_name}{slice_tag}, REHEARSAL={seen_earlier} (stack={len(stack)}) ---")
 
         # ---------------- DAY r + TRACE r (with optional stack=0 disk cache for instant re-runs!) ----------------
         pool_cache_file = None
@@ -1604,7 +1665,8 @@ def main():
             key_dict = dict(
                 host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
                 samples=a.samples, temp=a.temperature, max_bifs=a.max_bifs, min_m=a.min_margin,
-                m_cut=a.margin_cutoff, max_s=a.max_steps, t_mod=teacher_spec.get(b_name, teacher_spec.get("*", "")),
+                m_cut=a.margin_cutoff, max_s=a.max_steps,
+                t_mod={t: teacher_spec.get(t, teacher_spec.get("*", "")) for t in day_targets} if is_joint else teacher_spec.get(b_name, teacher_spec.get("*", "")),
                 t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
                 seed=a.seed + 1000 * rnd,
             )
@@ -1613,50 +1675,68 @@ def main():
                 key_dict["max_life"] = life_per_occ
             if a.fresh_life_slices:
                 key_dict["fresh"] = True
-                key_dict["slice_idx"] = occ_idx
+                key_dict["slice_idx"] = occ_by_target if is_joint else occ_by_target[day_targets[0]]
             key_str = json.dumps(key_dict, sort_keys=True)
             h_hex = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
             p_dir = Path(root) / "runs" / ".pools"
             p_dir.mkdir(parents=True, exist_ok=True)
-            pool_cache_file = p_dir / f"{student_model_path.name}_{b_name}_{h_hex}.pt"
+            safe_b = b_name.replace("+", "_")[:48]
+            pool_cache_file = p_dir / f"{student_model_path.name}_{safe_b}_{h_hex}.pt"
 
         if pool_cache_file is not None and pool_cache_file.exists():
             cached_p = torch.load(pool_cache_file, map_location="cpu")
-            kept_cur, day_stats, rpool = cached_p["kept_cur"], cached_p["day_stats"], cached_p["rpool"]
+            kept_by_target = cached_p.get("kept_by_target")
+            if kept_by_target is None:
+                kept_by_target = {day_targets[0]: cached_p["kept_cur"]}
+            day_stats, rpool = cached_p["day_stats"], cached_p["rpool"]
             del cached_p
-            rehearsal_bank[b_name] = kept_cur
+            for t_name, k_t in kept_by_target.items():
+                rehearsal_bank[t_name] = k_t
             ts = rpool["trace_stats"]
             log(f"  [Pool cache hit] {pool_cache_file.name}: kept={day_stats['kept']}/{day_stats['total']}, "
                 f"{len(rpool['m0'])} steps, bifs={ts['neg_bifs']}")
         else:
-            dt0 = time.time()
-            kept_cur, day_stats = sample_day_traces_adaptive(
-                model, tok, plain, life_tasks_rnd, im_end, dev,
-                stack_members=stack, beta=a.beta, layers=layers,
-                chunk_size=a.n_life, min_discoveries=a.min_discoveries,
-                samples=a.samples, temperature=a.temperature,
-                max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd,
-                teacher_rows=t_rows_rnd, teacher_mode=a.teacher_mode,
-                proj_samples=a.proj_samples, day_backend=day_backend,
-                student_model_path=student_model_path, vllm_url=a.vllm_url,
-                vllm_model=a.vllm_model, log=log,
-                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            kept_by_target = {}
+            by_domain_stats = {}
+            tot_day = dict(
+                total=0, greedy_ok=0, newly_discovered=0, kept=0,
+                teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
             )
-            rehearsal_bank[b_name] = kept_cur
-            log(f"  Day {rnd} ({b_name}, {time.time()-dt0:.1f}s): greedy={day_stats['greedy_ok']}/{day_stats['total']}, "
-                f"discovered={day_stats['newly_discovered']} (t_proj={day_stats['teacher_proj']}, t_raw={day_stats['teacher_raw']}), "
-                f"kept={day_stats['kept']}/{day_stats['total']} "
-                f"({100*day_stats['kept']/max(day_stats['total'],1):.1f}%, "
-                f"filtered trunc={day_stats['dropped_trunc']}/unreach={day_stats['dropped_unreach']}/lucky={day_stats['dropped_lucky']})")
+            for ti, t_name in enumerate(day_targets):
+                dt0 = time.time()
+                kept_t, st_t = sample_day_traces_adaptive(
+                    model, tok, plain, life_by_target[t_name], im_end, dev,
+                    stack_members=stack, beta=a.beta, layers=layers,
+                    chunk_size=a.n_life, min_discoveries=a.min_discoveries,
+                    samples=a.samples, temperature=a.temperature,
+                    max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd + 37 * ti,
+                    teacher_rows=t_rows_by_target[t_name], teacher_mode=a.teacher_mode,
+                    proj_samples=a.proj_samples, day_backend=day_backend,
+                    student_model_path=student_model_path, vllm_url=a.vllm_url,
+                    vllm_model=a.vllm_model, log=log,
+                    stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                )
+                kept_by_target[t_name] = kept_t
+                rehearsal_bank[t_name] = kept_t
+                by_domain_stats[t_name] = st_t
+                for k_st in tot_day:
+                    tot_day[k_st] += int(st_t[k_st])
+                log(f"  Day {rnd} ({t_name}, {time.time()-dt0:.1f}s): greedy={st_t['greedy_ok']}/{st_t['total']}, "
+                    f"discovered={st_t['newly_discovered']} (t_proj={st_t['teacher_proj']}, t_raw={st_t['teacher_raw']}), "
+                    f"kept={st_t['kept']}/{st_t['total']} "
+                    f"({100*st_t['kept']/max(st_t['total'],1):.1f}%, "
+                    f"filtered trunc={st_t['dropped_trunc']}/unreach={st_t['dropped_unreach']}/lucky={st_t['dropped_lucky']})")
 
-            if not kept_cur:
+            day_stats = (dict(tot_day, by_domain=by_domain_stats) if is_joint else by_domain_stats[day_targets[0]])
+            if not any(kept_by_target.values()):
                 log(f"  Day {rnd}: 0 verified traces discovered on {b_name}; skipping round.")
                 continue
 
-            # Build round training items: current benchmark + rehearsal of earlier benchmarks & C
+            # Build round training items: all current round target benchmarks + rehearsal of earlier benchmarks & C
             train_items = []
-            for t, ref in kept_cur:
-                train_items.append((b_name, t, ref, a.margin_cutoff, a.max_steps))
+            for t_name in day_targets:
+                for t, ref in kept_by_target[t_name]:
+                    train_items.append((t_name, t, ref, a.margin_cutoff, a.max_steps))
             for g in seen_earlier:
                 items_g = rehearsal_bank.get(g, [])
                 if g == "C":
@@ -1676,7 +1756,7 @@ def main():
             log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
                 f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']})")
             if pool_cache_file is not None:
-                torch.save(dict(kept_cur=kept_cur, day_stats=day_stats, rpool=rpool), pool_cache_file)
+                torch.save(dict(kept_by_target=kept_by_target, day_stats=day_stats, rpool=rpool), pool_cache_file)
 
         # ---------------- SLEEP r (24L ColonyNet, W parallel worlds) ----------------
         st0 = time.time()
@@ -1695,32 +1775,14 @@ def main():
         seq_m = rpool.pop("m0").to(dev).unsqueeze(0).expand(a.worlds, -1).clone()
         gc.collect()
 
-        gw = torch.zeros(seq_idx.shape[0], device=dev)
-        cur_ix = rpool["group_idx"][b_name]
         other_grps = [g for g in seen_earlier if g in rpool["group_idx"]]
-        sg_grps = [g for g in always_list if g != b_name and g in rpool["group_idx"]] if a.safeguard_only else []
+        sg_grps = [g for g in always_list if g not in day_targets and g in rpool["group_idx"]] if a.safeguard_only else []
         no_rescue_q = torch.zeros(seq_idx.shape[0], dtype=torch.bool, device=dev)
         if sg_grps:
             for g in sg_grps:
                 no_rescue_q[rpool["group_idx"][g]] = True
 
-        if other_grps:
-            cur_share = 0.70 if sg_grps else 0.50
-            gw[cur_ix] = cur_share / len(cur_ix)
-            for g in other_grps:
-                g_ix = rpool["group_idx"][g]
-                if g in sg_grps:
-                    # Sample only currently-passing safeguard questions (vulnerable to damage!)
-                    sg_rows = seq_idx[g_ix]
-                    sg_ok = sg_rows >= 0
-                    sg_m = torch.where(sg_ok, seq_m[0, sg_rows.clamp_min(0)], torch.full_like(sg_rows, 1e9, dtype=torch.float32))
-                    pass_ix = [q for q, mp in zip(g_ix, sg_m.min(dim=1).values.tolist()) if mp > 0.0]
-                    use_ix = pass_ix if pass_ix else g_ix
-                    gw[use_ix] = ((1.0 - cur_share) / len(other_grps)) / len(use_ix)
-                else:
-                    gw[g_ix] = ((1.0 - cur_share) / len(other_grps)) / len(g_ix)
-        else:
-            gw[cur_ix] = 1.0 / len(cur_ix)
+        gw = compute_sleep_group_weights(rpool["group_idx"], day_targets, other_grps, sg_grps, seq_idx, seq_m, dev)
         prio_w = prioritized_question_probs(seq_idx, seq_m, prio_temp=a.prio_temp, prio_floor=0.15)
         probs = (gw * prio_w)
         probs = probs / probs.sum().clamp_min(1e-12)
@@ -1770,13 +1832,14 @@ def main():
         if prof["offload_sleep"]:
             model.to(dev)
 
-        # ---------------- CONSOLIDATE r (2-Stage Early-Abort Holdout Champion in REAL Free-Greedy!) ----------------
+        # ---------------- CONSOLIDATE r (2-Stage Holdout Champion in REAL Free-Greedy!) ----------------
         vt0 = time.time()
         if a.fresh_holdout_slices:
             active_bench_map = {}
             for g in active_groups:
-                if g == b_name:
-                    h0, h1 = occ_idx * a.n_holdout, (occ_idx + 1) * a.n_holdout
+                if g in occ_by_target:
+                    occ_i = occ_by_target[g]
+                    h0, h1 = occ_i * a.n_holdout, (occ_i + 1) * a.n_holdout
                     b_copy = dict(bench_map[g])
                     b_copy["holdout"] = bench_map[g]["holdout"][h0:h1]
                     active_bench_map[g] = b_copy
@@ -1794,9 +1857,10 @@ def main():
             rnd_hold_scores = cur_hold_scores
         base_bal = sum(rnd_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
         best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(rnd_hold_scores)
-        target_floor = rnd_hold_scores[b_name]["pct"]
+        target_floor = sum(rnd_hold_scores[t]["pct"] for t in day_targets) / len(day_targets)
         best_tgt = target_floor
         n_evals, n_aborts = 0, 0
+        early_abort_spec = None if is_joint else (day_targets[0], target_floor, a.strict_target)
 
         def _try_cand(w_c, s_c):
             nonlocal best_w, best_s, best_bal, best_tgt, best_h_detail, n_evals, n_aborts
@@ -1808,23 +1872,27 @@ def main():
             h_res = eval_suite(
                 model, tok, plain, im_end, dev, active_bench_map, "holdout",
                 stack + [cand_member], a.beta, layers,
-                early_abort_target=(b_name, target_floor, a.strict_target),
+                early_abort_target=early_abort_spec,
                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
             )
             if h_res is None:
                 n_aborts += 1
                 return
             bal = sum(h_res[g]["pct"] for g in active_groups) / len(active_groups)
+            tgt_p = sum(h_res[t]["pct"] for t in day_targets) / len(day_targets)
+            tgt_ok = (tgt_p > target_floor + 1e-6) if a.strict_target else (tgt_p >= target_floor - 1e-6)
+            if not tgt_ok:
+                n_aborts += 1
+                return
             if sg_grps:
                 # Safeguard-only selection: require do-no-harm on safeguard (<=2.5% tolerance on holdout),
-                # non-regression on overall active hold_bal, and maximize target benchmark FIRST!
+                # non-regression on overall active hold_bal, and maximize target benchmark(s) FIRST!
                 sg_ok = all(h_res[g]["pct"] >= rnd_hold_scores[g]["pct"] - 2.5 - 1e-6 for g in sg_grps)
                 bal_ok = (bal >= base_bal - 1e-6)
-                tgt_p = h_res[b_name]["pct"]
                 if sg_ok and bal_ok and ((tgt_p > best_tgt + 1e-6) or (abs(tgt_p - best_tgt) <= 1e-6 and bal > best_bal + 1e-6)):
                     best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, tgt_p, h_res
             elif bal > best_bal + 1e-6:
-                best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, h_res[b_name]["pct"], h_res
+                best_w, best_s, best_bal, best_tgt, best_h_detail = w_c, s_c, bal, tgt_p, h_res
 
         if a.full_consolidate or len(cand_scales) <= 1:
             for w in top_ws:
@@ -1862,14 +1930,18 @@ def main():
                         )
                     )
             torch.save(dict(
-                round=rnd, benchmark=b_name, world_j=best_w, f_scale=best_s,
+                round=rnd, benchmark=b_name, benchmarks=list(day_targets), world_j=best_w, f_scale=best_s,
                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],
                 pca_bases=rpool["pca_bases"],
             ), out / f"round{rnd}_champion.pt")
-        tgt_after = best_h_detail[b_name]["pct"]
+        tgt_after = sum(best_h_detail[t]["pct"] for t in day_targets) / len(day_targets)
+        joint_detail = (
+            " [" + ", ".join(f"{t}:{rnd_hold_scores[t]['pct']:.1f}->{best_h_detail[t]['pct']:.1f}%" for t in day_targets) + "]"
+            if is_joint else ""
+        )
         log(f"  Consolidate {rnd} ({time.time()-vt0:.1f}s, evals={n_evals}, aborts={n_aborts}, strict={a.strict_target}, "
-            f"top_ws={top_ws}, sur={sur_scores}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}% | "
+            f"top_ws={top_ws}, sur={sur_scores}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}%{joint_detail} | "
             f"hold_bal {base_bal:.2f}% -> {best_bal:.2f}% | accepted={accepted} (w*={best_w}, s*={best_s})")
 
         # ---------------- JUDGE r (ALL Reserved Benchmarks + Zero-Shot Probes in REAL Free-Greedy!) ----------------

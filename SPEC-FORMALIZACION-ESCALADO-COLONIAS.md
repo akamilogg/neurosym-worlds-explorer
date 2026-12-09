@@ -235,5 +235,25 @@ Sobre `Qwen2.5-1.5B-Instruct` (`bfloat16 + SDPA + Triton`, RTX 4060 8 GB en WSL2
        --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
        --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
      ```
+4. **Joint Multi-Domain Sleep (`+` en `--rounds`, co-evolución simultánea de 4 dominios en cada tick · `runs/v2-joint-multidomain-3n-q15`, 3 noches, 3/3 aceptadas monótonamente, 57,1 min):**
+   - **Progresión monótona en `AVG(5)` (`linear_cot, commonsense_qa, openbookqa, gsm8k, C`):** `71.33% → 73.87% (+2.54) → 74.80% (+3.47) → 76.13% (+4.80 pts)`, manteniendo **`C = 250/250 (100.0%)`** en las 3 rondas.
+   - **R1 sola (1 colonia generalista de ~600 KB):** alcanzó significancia estadística simultánea en `linear_cot` (`129/150, +11, p=0.0074`) y `commonsense_qa` (`109/150, +7/-0, p=0.0156`, cero daño), más `+2` en `gsm8k`, `+2` en `svamp[ZS]` y `+1/-0` en `arc_easy[ZS]`.
+   - **Eliminación de la interferencia `openbookqa ↔ svamp[ZS]`:** en R3 ($R=3$), `openbookqa` pasó por primera vez a claramente positivo (`108 → 112/150 = 74.7%, +4/-0`), `linear_cot` llegó a `141 (+23, p=1.5e-5)`, `gsm8k` a `66 (+9, p=0.078)` y **`svamp[ZS]` se mantuvo positivo (`101/150, +4`)** junto a `arc_easy[ZS]` (`133/150, +1/-0`) sin sufrir el colapso `-10` del entrenamiento secuencial.
+   - **Contraste 1:1 en los mismos 8 benchmarks (`1.300` preguntas reservadas):** empate técnico entre Joint (`76.33%, +40` netas, 3 colonias, 57 min, `arc_challenge` 0-shot) y Secuencial (`76.42%, +41` netas, 4 colonias, 71 min), con 25 % menos colonias y 20 % menos tiempo en Joint; único trade-off observado: deriva de `commonsense_qa` (`109 → 106 → 102`) en R2–R3 al optimizar solo la media de los 4 dominios sin cota de no-regresión por dominio.
+   - **Comando reproducible:**
+     ```bash
+     PYTHONPATH=lib/python python -u -m colony_world.tools.benchmark_loop runs/v2-joint-multidomain-3n-q15 \
+       --host-model runs/.models/qwen15 --host-dtype auto --day-backend hf \
+       --rounds linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k,linear_cot+commonsense_qa+openbookqa+gsm8k \
+       --always C --safeguard-only --zero-shot-probes svamp,arc_easy,arc_challenge \
+       --stack-budget sqrt --stack-cap-max 2.5 --fresh-life-slices --fresh-holdout-slices \
+       --damage-mult 1.0 --n-life 120 --min-discoveries 24 --max-life 480 --n-life-c 160 \
+       --n-holdout 100 --n-reserved 150 --n-reserved-c 250 --rehearsal-cap 64 \
+       --samples 8 --temperature 0.6 --max-bifs 10 --min-margin -6.0 --max-steps 12 \
+       --worlds 12 --ticks 3000 --batch 28 --verify-scales 0.5,0.8,1.0 --top-k-verify 4 \
+       --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
+       --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
+     ```
+
 
 
