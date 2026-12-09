@@ -254,6 +254,11 @@ Sobre `Qwen2.5-1.5B-Instruct` (`bfloat16 + SDPA + Triton`, RTX 4060 8 GB en WSL2
        --step-credit 0.5 --margin-tau 1.0 --anneal-credit --anneal-floor 0.15 --prefix-credit \
        --mode live --learn lamarck --step-decay 0.5 --cache-pool --seed 0
      ```
+5. **Joint Multi-Domain Sleep a 6 noches en igualdad con el secuencial (`runs/v2-joint-multidomain-6n-q15`, `--n-holdout 80`, `4/6` aceptadas `R1,R2,R5,R6`, `107,5 min`, sin reglas por dominio):**
+   - **Nuevo récord global en los 8 benchmarks (`1.300` preguntas reservadas):** **`76.70% (+3.70 pts · +44 netas)`**, superando al secuencial de 6 noches (`76.42% · +41 netas`) con el mismo tamaño final de stack ($R=4$).
+   - **Autobalanceo natural + 7/7 benchmarks de razonamiento simultáneamente en positivo:** `linear_cot 139 (+21, p=1.0e-4)` · `gsm8k 66 (+9)` · `commonsense_qa 108 (+6, p=0.11; pico R5 109, +7)` · `openbookqa 109 (+1)` · `svamp[ZS] 103 (+6)` · `arc_easy[ZS] 133 (+1)` · `arc_challenge[ZS] 113 (+1)` · `C 249/250 (99.6%, -1 en R6 tras 5 rondas en 250/250)`.
+   - **Transferencia 0-shot pura 4× mayor que en secuencial:** `ZS_AVG(3) = 77.56% (+1.78 pts)` sobre `svamp`, `arc_easy` y `arc_challenge` (los 3 nunca entrenados) frente a `+0.44 pts` en el secuencial.
+
 
 
 

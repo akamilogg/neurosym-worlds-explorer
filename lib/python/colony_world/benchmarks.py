@@ -15,6 +15,7 @@ synthetic families from `parasite_world.tasks`, and arbitrary custom `jsonl:<pat
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 import requests
@@ -76,26 +77,50 @@ def verify_answer(text: str, gold: str, verifier: str = "number") -> bool:
 
 
 def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
-    """Fetch `n_rows` from HuggingFace datasets-server JSON API and cache locally under `runs/.benchmarks/`."""
+    """Fetch `n_rows` from HuggingFace datasets-server JSON API and cache locally under `runs/.benchmarks/`.
+
+    Reuses the longest existing local prefix cache for `(dataset, config, split)` to avoid redundant requests,
+    and handles HTTP 429/5xx rate limits with automatic backoff.
+    """
     if n_rows <= 0:
         return []
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    safe = f"{dataset.replace('/', '_')}__{config}__{split}__{n_rows}.jsonl"
-    cache_path = CACHE_DIR / safe
+    prefix = f"{dataset.replace('/', '_')}__{config}__{split}"
+    cache_path = CACHE_DIR / f"{prefix}__{n_rows}.jsonl"
+
+    # Reuse the longest existing local cache for this (dataset, config, split)
+    rows = []
     if cache_path.exists():
         rows = [json.loads(line) for line in open(cache_path, encoding="utf-8") if line.strip()]
         if len(rows) >= n_rows or len(rows) > 0:
             return rows[:n_rows]
+    best_cached = []
+    for cand in sorted(CACHE_DIR.glob(f"{prefix}__*.jsonl")):
+        try:
+            c_rows = [json.loads(line) for line in open(cand, encoding="utf-8") if line.strip()]
+            if len(c_rows) > len(best_cached):
+                best_cached = c_rows
+        except Exception:
+            continue
+    if len(best_cached) >= n_rows:
+        return best_cached[:n_rows]
+    rows = list(best_cached)
+    offset = len(rows)
 
-    rows = []
-    offset = 0
     while len(rows) < n_rows:
         length = min(100, n_rows - len(rows))
-        resp = requests.get(
-            "https://datasets-server.huggingface.co/rows",
-            params=dict(dataset=dataset, config=config, split=split, offset=offset, length=length),
-            timeout=30,
-        )
+        resp = None
+        for attempt in range(8):
+            resp = requests.get(
+                "https://datasets-server.huggingface.co/rows",
+                params=dict(dataset=dataset, config=config, split=split, offset=offset, length=length),
+                timeout=30,
+            )
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                break
+            retry_after = resp.headers.get("Retry-After")
+            wait_s = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else min(60.0, 2.0 * (2 ** attempt))
+            time.sleep(max(1.0, wait_s))
         resp.raise_for_status()
         batch = resp.json().get("rows", [])
         if not batch:
@@ -104,6 +129,8 @@ def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
         offset += len(batch)
         if len(batch) < length:
             break
+        if len(rows) < n_rows:
+            time.sleep(0.25)
 
     with open(cache_path, "w", encoding="utf-8") as f:
         for r in rows:
