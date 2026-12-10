@@ -1,0 +1,461 @@
+{
+ "tasks": [
+  "gsm8k",
+  "linear_cot",
+  "commonsense_qa",
+  "openbookqa"
+ ],
+ "n_vectors": 200,
+ "stage1": {
+  "host": {
+   "gsm8k": 41.67,
+   "linear_cot": 88.33,
+   "commonsense_qa": 73.33,
+   "openbookqa": 78.33,
+   "avg": 70.41
+  },
+  "L3_s-0.1": {
+   "layer": 3,
+   "s": -0.1,
+   "gsm8k": 38.33,
+   "linear_cot": 91.67,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 70.42
+  },
+  "L3_s-0.05": {
+   "layer": 3,
+   "s": -0.05,
+   "gsm8k": 40.0,
+   "linear_cot": 90.0,
+   "commonsense_qa": 73.33,
+   "openbookqa": 76.67,
+   "avg": 70.0
+  },
+  "L3_s0.05": {
+   "layer": 3,
+   "s": 0.05,
+   "gsm8k": 38.33,
+   "linear_cot": 90.0,
+   "commonsense_qa": 75.0,
+   "openbookqa": 78.33,
+   "avg": 70.41
+  },
+  "L3_s0.1": {
+   "layer": 3,
+   "s": 0.1,
+   "gsm8k": 30.0,
+   "linear_cot": 86.67,
+   "commonsense_qa": 78.33,
+   "openbookqa": 78.33,
+   "avg": 68.33
+  },
+  "L6_s-0.1": {
+   "layer": 6,
+   "s": -0.1,
+   "gsm8k": 50.0,
+   "linear_cot": 68.33,
+   "commonsense_qa": 75.0,
+   "openbookqa": 78.33,
+   "avg": 67.91
+  },
+  "L6_s-0.05": {
+   "layer": 6,
+   "s": -0.05,
+   "gsm8k": 46.67,
+   "linear_cot": 83.33,
+   "commonsense_qa": 75.0,
+   "openbookqa": 78.33,
+   "avg": 70.83
+  },
+  "L6_s0.05": {
+   "layer": 6,
+   "s": 0.05,
+   "gsm8k": 35.0,
+   "linear_cot": 88.33,
+   "commonsense_qa": 73.33,
+   "openbookqa": 76.67,
+   "avg": 68.33
+  },
+  "L6_s0.1": {
+   "layer": 6,
+   "s": 0.1,
+   "gsm8k": 43.33,
+   "linear_cot": 88.33,
+   "commonsense_qa": 73.33,
+   "openbookqa": 76.67,
+   "avg": 70.41
+  },
+  "L9_s-0.1": {
+   "layer": 9,
+   "s": -0.1,
+   "gsm8k": 36.67,
+   "linear_cot": 73.33,
+   "commonsense_qa": 76.67,
+   "openbookqa": 76.67,
+   "avg": 65.84
+  },
+  "L9_s-0.05": {
+   "layer": 9,
+   "s": -0.05,
+   "gsm8k": 41.67,
+   "linear_cot": 81.67,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 68.75
+  },
+  "L9_s0.05": {
+   "layer": 9,
+   "s": 0.05,
+   "gsm8k": 36.67,
+   "linear_cot": 90.0,
+   "commonsense_qa": 73.33,
+   "openbookqa": 76.67,
+   "avg": 69.17
+  },
+  "L9_s0.1": {
+   "layer": 9,
+   "s": 0.1,
+   "gsm8k": 38.33,
+   "linear_cot": 91.67,
+   "commonsense_qa": 76.67,
+   "openbookqa": 75.0,
+   "avg": 70.42
+  },
+  "L12_s-0.1": {
+   "layer": 12,
+   "s": -0.1,
+   "gsm8k": 41.67,
+   "linear_cot": 81.67,
+   "commonsense_qa": 71.67,
+   "openbookqa": 75.0,
+   "avg": 67.5
+  },
+  "L12_s-0.05": {
+   "layer": 12,
+   "s": -0.05,
+   "gsm8k": 46.67,
+   "linear_cot": 85.0,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 70.84
+  },
+  "L12_s0.05": {
+   "layer": 12,
+   "s": 0.05,
+   "gsm8k": 33.33,
+   "linear_cot": 86.67,
+   "commonsense_qa": 76.67,
+   "openbookqa": 76.67,
+   "avg": 68.34
+  },
+  "L12_s0.1": {
+   "layer": 12,
+   "s": 0.1,
+   "gsm8k": 33.33,
+   "linear_cot": 83.33,
+   "commonsense_qa": 76.67,
+   "openbookqa": 76.67,
+   "avg": 67.5
+  },
+  "L15_s-0.1": {
+   "layer": 15,
+   "s": -0.1,
+   "gsm8k": 26.67,
+   "linear_cot": 13.33,
+   "commonsense_qa": 75.0,
+   "openbookqa": 75.0,
+   "avg": 47.5
+  },
+  "L15_s-0.05": {
+   "layer": 15,
+   "s": -0.05,
+   "gsm8k": 35.0,
+   "linear_cot": 50.0,
+   "commonsense_qa": 76.67,
+   "openbookqa": 76.67,
+   "avg": 59.59
+  },
+  "L15_s0.05": {
+   "layer": 15,
+   "s": 0.05,
+   "gsm8k": 43.33,
+   "linear_cot": 90.0,
+   "commonsense_qa": 73.33,
+   "openbookqa": 78.33,
+   "avg": 71.25
+  },
+  "L15_s0.1": {
+   "layer": 15,
+   "s": 0.1,
+   "gsm8k": 45.0,
+   "linear_cot": 88.33,
+   "commonsense_qa": 78.33,
+   "openbookqa": 76.67,
+   "avg": 72.08
+  },
+  "L18_s-0.1": {
+   "layer": 18,
+   "s": -0.1,
+   "gsm8k": 31.67,
+   "linear_cot": 18.33,
+   "commonsense_qa": 76.67,
+   "openbookqa": 76.67,
+   "avg": 50.84
+  },
+  "L18_s-0.05": {
+   "layer": 18,
+   "s": -0.05,
+   "gsm8k": 36.67,
+   "linear_cot": 58.33,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 61.67
+  },
+  "L18_s0.05": {
+   "layer": 18,
+   "s": 0.05,
+   "gsm8k": 40.0,
+   "linear_cot": 88.33,
+   "commonsense_qa": 76.67,
+   "openbookqa": 78.33,
+   "avg": 70.83
+  },
+  "L18_s0.1": {
+   "layer": 18,
+   "s": 0.1,
+   "gsm8k": 36.67,
+   "linear_cot": 86.67,
+   "commonsense_qa": 78.33,
+   "openbookqa": 78.33,
+   "avg": 70.0
+  },
+  "L21_s-0.1": {
+   "layer": 21,
+   "s": -0.1,
+   "gsm8k": 43.33,
+   "linear_cot": 73.33,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 67.08
+  },
+  "L21_s-0.05": {
+   "layer": 21,
+   "s": -0.05,
+   "gsm8k": 38.33,
+   "linear_cot": 86.67,
+   "commonsense_qa": 75.0,
+   "openbookqa": 76.67,
+   "avg": 69.17
+  },
+  "L21_s0.05": {
+   "layer": 21,
+   "s": 0.05,
+   "gsm8k": 38.33,
+   "linear_cot": 90.0,
+   "commonsense_qa": 76.67,
+   "openbookqa": 78.33,
+   "avg": 70.83
+  },
+  "L21_s0.1": {
+   "layer": 21,
+   "s": 0.1,
+   "gsm8k": 40.0,
+   "linear_cot": 85.0,
+   "commonsense_qa": 73.33,
+   "openbookqa": 78.33,
+   "avg": 69.16
+  },
+  "L24_s-0.1": {
+   "layer": 24,
+   "s": -0.1,
+   "gsm8k": 40.0,
+   "linear_cot": 38.33,
+   "commonsense_qa": 71.67,
+   "openbookqa": 76.67,
+   "avg": 56.67
+  },
+  "L24_s-0.05": {
+   "layer": 24,
+   "s": -0.05,
+   "gsm8k": 36.67,
+   "linear_cot": 81.67,
+   "commonsense_qa": 71.67,
+   "openbookqa": 76.67,
+   "avg": 66.67
+  },
+  "L24_s0.05": {
+   "layer": 24,
+   "s": 0.05,
+   "gsm8k": 40.0,
+   "linear_cot": 90.0,
+   "commonsense_qa": 76.67,
+   "openbookqa": 78.33,
+   "avg": 71.25
+  },
+  "L24_s0.1": {
+   "layer": 24,
+   "s": 0.1,
+   "gsm8k": 46.67,
+   "linear_cot": 90.0,
+   "commonsense_qa": 78.33,
+   "openbookqa": 78.33,
+   "avg": 73.33
+  }
+ },
+ "stage2": {
+  "host": {
+   "gsm8k": 40.0,
+   "linear_cot": 85.33,
+   "commonsense_qa": 74.0,
+   "openbookqa": 68.0,
+   "avg": 66.83
+  },
+  "L24_s-0.2": {
+   "layer": 24,
+   "s": -0.2,
+   "gsm8k": 38.0,
+   "linear_cot": 42.0,
+   "commonsense_qa": 72.67,
+   "openbookqa": 66.67,
+   "avg": 54.84
+  },
+  "L24_s-0.1": {
+   "layer": 24,
+   "s": -0.1,
+   "gsm8k": 38.0,
+   "linear_cot": 45.33,
+   "commonsense_qa": 72.0,
+   "openbookqa": 68.67,
+   "avg": 56.0
+  },
+  "L24_s-0.05": {
+   "layer": 24,
+   "s": -0.05,
+   "gsm8k": 38.67,
+   "linear_cot": 80.67,
+   "commonsense_qa": 73.33,
+   "openbookqa": 68.0,
+   "avg": 65.17
+  },
+  "L24_s-0.025": {
+   "layer": 24,
+   "s": -0.025,
+   "gsm8k": 38.0,
+   "linear_cot": 84.67,
+   "commonsense_qa": 73.33,
+   "openbookqa": 68.67,
+   "avg": 66.17
+  },
+  "L24_s0.025": {
+   "layer": 24,
+   "s": 0.025,
+   "gsm8k": 42.67,
+   "linear_cot": 86.67,
+   "commonsense_qa": 75.33,
+   "openbookqa": 66.67,
+   "avg": 67.84
+  },
+  "L24_s0.05": {
+   "layer": 24,
+   "s": 0.05,
+   "gsm8k": 42.0,
+   "linear_cot": 86.67,
+   "commonsense_qa": 74.67,
+   "openbookqa": 64.67,
+   "avg": 67.0
+  },
+  "L24_s0.1": {
+   "layer": 24,
+   "s": 0.1,
+   "gsm8k": 39.33,
+   "linear_cot": 86.0,
+   "commonsense_qa": 78.0,
+   "openbookqa": 64.67,
+   "avg": 67.0
+  },
+  "L24_s0.2": {
+   "layer": 24,
+   "s": 0.2,
+   "gsm8k": 46.0,
+   "linear_cot": 88.0,
+   "commonsense_qa": 77.33,
+   "openbookqa": 63.33,
+   "avg": 68.66
+  },
+  "L15_s-0.2": {
+   "layer": 15,
+   "s": -0.2,
+   "gsm8k": 15.33,
+   "linear_cot": 4.0,
+   "commonsense_qa": 71.33,
+   "openbookqa": 64.67,
+   "avg": 38.83
+  },
+  "L15_s-0.1": {
+   "layer": 15,
+   "s": -0.1,
+   "gsm8k": 29.33,
+   "linear_cot": 11.33,
+   "commonsense_qa": 74.0,
+   "openbookqa": 64.67,
+   "avg": 44.83
+  },
+  "L15_s-0.05": {
+   "layer": 15,
+   "s": -0.05,
+   "gsm8k": 32.67,
+   "linear_cot": 50.67,
+   "commonsense_qa": 74.0,
+   "openbookqa": 65.33,
+   "avg": 55.67
+  },
+  "L15_s-0.025": {
+   "layer": 15,
+   "s": -0.025,
+   "gsm8k": 38.67,
+   "linear_cot": 78.0,
+   "commonsense_qa": 74.0,
+   "openbookqa": 67.33,
+   "avg": 64.5
+  },
+  "L15_s0.025": {
+   "layer": 15,
+   "s": 0.025,
+   "gsm8k": 38.67,
+   "linear_cot": 89.33,
+   "commonsense_qa": 71.33,
+   "openbookqa": 68.0,
+   "avg": 66.83
+  },
+  "L15_s0.05": {
+   "layer": 15,
+   "s": 0.05,
+   "gsm8k": 43.33,
+   "linear_cot": 88.67,
+   "commonsense_qa": 73.33,
+   "openbookqa": 68.0,
+   "avg": 68.33
+  },
+  "L15_s0.1": {
+   "layer": 15,
+   "s": 0.1,
+   "gsm8k": 42.67,
+   "linear_cot": 88.67,
+   "commonsense_qa": 75.33,
+   "openbookqa": 67.33,
+   "avg": 68.5
+  },
+  "L15_s0.2": {
+   "layer": 15,
+   "s": 0.2,
+   "gsm8k": 35.33,
+   "linear_cot": 77.33,
+   "commonsense_qa": 66.67,
+   "openbookqa": 62.0,
+   "avg": 60.33
+  }
+ },
+ "best_avg": "L24_s0.2",
+ "best_gsm8k": "L24_s0.2"
+}

@@ -1,0 +1,91 @@
+{
+ "selection": "holdout",
+ "n": 150,
+ "skip_life": 200,
+ "tasks": [
+  "gsm8k",
+  "linear_cot",
+  "commonsense_qa",
+  "openbookqa"
+ ],
+ "table": {
+  "host": {
+   "gsm8k": 40.0,
+   "linear_cot": 85.33,
+   "commonsense_qa": 74.0,
+   "openbookqa": 68.0,
+   "avg": 66.83
+  },
+  "learned": {
+   "gsm8k": 56.0,
+   "linear_cot": 96.0,
+   "commonsense_qa": 78.0,
+   "openbookqa": 64.67,
+   "avg": 73.67
+  },
+  "caa_x-2": {
+   "gsm8k": 36.67,
+   "linear_cot": 52.0,
+   "commonsense_qa": 71.33,
+   "openbookqa": 68.67,
+   "avg": 57.17
+  },
+  "caa_x-1": {
+   "gsm8k": 38.0,
+   "linear_cot": 68.67,
+   "commonsense_qa": 70.0,
+   "openbookqa": 67.33,
+   "avg": 61.0
+  },
+  "caa_x-0.5": {
+   "gsm8k": 40.0,
+   "linear_cot": 78.67,
+   "commonsense_qa": 73.33,
+   "openbookqa": 67.33,
+   "avg": 64.83
+  },
+  "caa_x-0.25": {
+   "gsm8k": 38.0,
+   "linear_cot": 81.33,
+   "commonsense_qa": 73.33,
+   "openbookqa": 68.0,
+   "avg": 65.16
+  },
+  "caa_x0.25": {
+   "gsm8k": 40.0,
+   "linear_cot": 86.67,
+   "commonsense_qa": 73.33,
+   "openbookqa": 66.67,
+   "avg": 66.67
+  },
+  "caa_x0.5": {
+   "gsm8k": 36.67,
+   "linear_cot": 88.0,
+   "commonsense_qa": 72.67,
+   "openbookqa": 66.0,
+   "avg": 65.84
+  },
+  "caa_x1": {
+   "gsm8k": 36.0,
+   "linear_cot": 88.67,
+   "commonsense_qa": 72.67,
+   "openbookqa": 66.0,
+   "avg": 65.84
+  },
+  "caa_x2": {
+   "gsm8k": 31.33,
+   "linear_cot": 87.33,
+   "commonsense_qa": 69.33,
+   "openbookqa": 62.67,
+   "avg": 62.66
+  }
+ },
+ "best_avg": {
+  "label": "caa_x0.25",
+  "multiplier": 0.25
+ },
+ "best_gsm8k": {
+  "label": "caa_x-0.5",
+  "multiplier": -0.5
+ }
+}

@@ -641,6 +641,10 @@ class MultiColonySinglePassHook:
         self.armed = False
         self.start = 0
         self.handles = []
+        # Optional read-only observer: sink(l_i, B, T, x_flat, union_neu, members, d_tot), called once per hooked
+        # layer before the write, with members = [(member index, f_scale * capped d_m, pre-cap ||d_m||)] and d_tot
+        # after the stack cap. None (default) costs nothing.
+        self.sink = None
 
         if not members:
             self.L = model.config.num_hidden_layers
@@ -796,7 +800,8 @@ class MultiColonySinglePassHook:
             if union_neu is not None else None
         )
 
-        for p in self.packed:
+        sink_members = [] if self.sink is not None else None
+        for k_m, p in enumerate(self.packed):
             C = p["C"]
             if l_i == 0:
                 p["bus_sum"] = torch.zeros(BT, C, device=x.device, dtype=torch.float32)
@@ -866,6 +871,10 @@ class MultiColonySinglePassHook:
                 nrm_m = d_m.norm(dim=1, keepdim=True)
                 d_m = d_m * torch.where(nrm_m > self.layer_cap, self.layer_cap / nrm_m.clamp_min(1e-12), torch.ones_like(nrm_m))
                 d_tot.index_add_(1, spec["union_idx"], p["f_scale"] * d_m)
+                if sink_members is not None:
+                    c_m = torch.zeros_like(d_tot)
+                    c_m.index_add_(1, spec["union_idx"], p["f_scale"] * d_m)
+                    sink_members.append((k_m, c_m, nrm_m[:, 0]))
 
             if l_i == self.L - 1 and p["top_down"] and p["step_decay"] > 0.0 and not p["cut"]:
                 inv_end = 1.0 / math.sqrt(p["bus_cnt"] + 1.0)
@@ -885,6 +894,8 @@ class MultiColonySinglePassHook:
             self.eff_stack_cap / nrm_t.clamp_min(1e-12),
             torch.ones_like(nrm_t),
         )
+        if sink_members is not None:
+            self.sink(l_i, B, T, x_flat, union_neu, sink_members, d_tot)
 
         use_inplace = (not torch.is_grad_enabled())
         if T == 1 or (isinstance(self.start, int) and self.start == 0):
