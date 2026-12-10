@@ -24,6 +24,25 @@ sys.path.insert(0, os.path.join(root, "lib", "python"))
 from colony_world.tools.constant_direction_ablation import ConstantWriteHook, mcnemar  # noqa: E402
 
 
+STACK_MODES = ("stack", "stack_notd", "stack_cut")
+
+
+def set_stack_mode(hook, mode):
+    """Inference-only ablations of the stack's state, same members and weights.
+
+    stack       as trained (bus inside each token + top-down recurrence across tokens)
+    stack_notd  no recurrence across tokens: step_decay = 0 (the bus inside each token is kept)
+    stack_cut   no bus at all: every gate reads s = 0 and nobody emits (hence no recurrence either)
+    """
+    for p in hook.packed:
+        if "_orig" not in p:
+            p["_orig"] = (p["step_decay"], p["cut"])
+        rho, cut = p["_orig"]
+        p["step_decay"] = 0.0 if mode in ("stack_notd", "stack_cut") else rho
+        p["cut"] = True if mode == "stack_cut" else cut
+    hook.has_recurrence = any((p["step_decay"] > 0.0 and not p["cut"]) for p in hook.packed)
+
+
 def evaluate(model, tok, plain, im_end, dev, tasks, hook, batch_size, label, verify, chunk_batches=4):
     """batched_greedy_bench in chunks of consecutive batches of its own length order (same batches), with progress."""
     from colony_world.tools.benchmark_loop import batched_greedy_bench
@@ -59,7 +78,8 @@ def main():
     ap.add_argument("--batch-size", type=int, default=48)
     ap.add_argument("--ref-dir", default="runs/gsm8k-standard")
     ap.add_argument("--ref-tag", default="stack12n")
-    ap.add_argument("--variants", default="host,stack,constant", help="which of host,stack,constant to run")
+    ap.add_argument("--variants", default="host,stack,constant",
+                    help="which of host,stack,constant,stack_notd,stack_cut to run (see set_stack_mode)")
     ap.add_argument("--label", default="constant", help="name of the fixed-direction variant in the results")
     ap.add_argument("--ref-json", default="",
                     help="earlier constant_transfer JSONs (comma-separated) whose per-question results are reused for "
@@ -92,6 +112,8 @@ def main():
     hooks = dict(stack=MultiColonySinglePassHook(model, stack, beta=a.beta, layers=hs["layers"],
                                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max)) \
         if stack else {}
+    if stack:
+        hooks["stack_notd"] = hooks["stack_cut"] = hooks["stack"]
     saved = torch.load(a.vectors, weights_only=False) if not a.lora else {}
     if a.lora:  # the adapter runs inside the model: the variant needs no hook
         from colony_world.tools.lora_train import apply_lora
@@ -142,6 +164,8 @@ def main():
             label = a.label if var == "constant" else var
             if label in refs:
                 continue
+            if var in STACK_MODES:
+                set_stack_mode(hooks[var], var)
             vec, mlen, secs = evaluate(model, tok, plain, im_end, dev, tasks, hooks[var], a.batch_size,
                                        f"{name}/{label}", verify)
             r["variants"][label] = dict(right=sum(vec), pct=round(100 * sum(vec) / len(vec), 2), mean_len=mlen,
@@ -152,7 +176,7 @@ def main():
                 r["variants"][var] = dict(right=sum(vec), pct=round(100 * sum(vec) / len(vec), 2), reused=True,
                                           vec=vec)
         v = {k: x["vec"] for k, x in r["variants"].items()}
-        names = [k for k in (a.label, "learned", "stack", "host") if k in v]
+        names = [k for k in ("stack_notd", "stack_cut", a.label, "learned", "stack", "host") if k in v]
         r["pairs"] = {f"{x}_vs_{y}": mcnemar(v[x], v[y]) for i, x in enumerate(names) for y in names[i + 1:]}
         res["tasks"][name] = r
         line = " | ".join(f"{k} {x['right']}/{r['n']} = {x['pct']}%" for k, x in r["variants"].items())

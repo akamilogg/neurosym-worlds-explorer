@@ -10,7 +10,7 @@ la salida greedy) y se contrastan con **McNemar exacto**. Los datos por pregunta
 
 ---
 
-## 0. Resumen en siete líneas
+## 0. Resumen en ocho puntos
 
 1. La pila escribe en cada capa `‖Δh‖/‖h‖ ≈ 5.7 %` (p99 7.8 %, nunca toca el techo de 11.3 %) y **en una dirección casi constante**:
    coseno de cada token con la dirección media 0.93–0.99, igual en todas las tareas (coseno entre tareas ≥ 0.93).
@@ -28,6 +28,8 @@ la salida greedy) y se contrastan con **McNemar exacto**. Los datos por pregunta
    LoRA gana algo en las MCQ entrenadas (CSQA +1.5, OBQA +1.4, n.s.) y no paga el coste de arc_challenge (+2.7 sobre el evolucionado).
 7. La dirección evolucionada y la de gradiente son **ortogonales** (|cos| ≤ 0.10 en las 28 capas): la ganancia en razonamiento no la dan ni
    los datos ni la parametrización, sino la búsqueda evolutiva con verificador.
+8. El estado de la pila no aporta en inferencia: anular la recurrencia *top-down* no cambia ninguna tarea (p ≥ 0.23), y cortar todo el
+   bus solo resta en linear_cot y commonsense_qa (−0.8, n.s.) y deja gsm8k igual que el vector fijo (§4).
 
 ---
 
@@ -78,6 +80,37 @@ Vector por capa `v_l = media(d) · (media‖d‖ / ‖media d‖)` calibrado en 
 | dirección aleatoria (misma norma) | 477 = 36.16 % | +98/−114, p = 0.30 | +73/−239, p = 10⁻²¹ |
 
 La parte dependiente del estado (bus, colonias, top-down) no aporta en gsm8k: la media fija iguala o supera a la pila.
+
+**Ablación directa del estado** (`constant_direction_transfer.py --variants stack_notd,stack_cut`, test completo, mismo troceado). Los
+mismos 8 miembros y pesos, cambiando solo en inferencia:
+- **sin *top-down***: `step_decay = 0`. Se quita la recurrencia entre tokens (`td ← ρ·(td + S_end)`, que lleva el resumen del bus de la
+  última capa en *t−1* a todas las capas en *t*). Se mantiene el bus entre capas dentro de cada token.
+- **bus cortado**: ninguna compuerta lee el bus (s = 0) y nadie emite. Tampoco hay, por tanto, recurrencia.
+
+| tarea (n) | pila | sin top-down | bus cortado | vector fijo | sin top-down vs pila | bus cortado vs pila |
+|---|---|---|---|---|---|---|
+| gsm8k conciso (1319) | 48.75 | 49.20 | 50.49 | 50.49 | +57/−51, 0.63 | +116/−93, 0.13 |
+| linear_cot (1000) | 94.70 | 95.10 | 93.90 | 94.90 | +7/−3, 0.34 | +10/−18, 0.19 |
+| commonsense_qa (1221) | 72.48 | 72.48 | 71.66 | 72.32 | +3/−3, 1.0 | +7/−17, 0.064 |
+| openbookqa (500) | 73.80 | 73.60 | 73.20 | 73.80 | +1/−2, 1.0 | +2/−5, 0.45 |
+| C (500) | 99.60 | 99.60 | 99.60 | 99.60 | +0/−0 | +0/−0 |
+| arc_challenge (1172) | 75.00 | 74.57 | 74.66 | 74.40 | +3/−8, 0.23 | +9/−13, 0.52 |
+| svamp (300) | 68.33 | 68.67 | 69.67 | 66.33 | +9/−8, 1.0 | +16/−12, 0.57 |
+| arc_easy (2376) | 89.81 | 89.81 | 89.65 | 90.19 | +4/−4, 1.0 | +12/−16, 0.57 |
+
+- **La recurrencia *top-down* no tiene efecto medible en ninguna tarea.** Fuera de gsm8k cambia como mucho 11 respuestas de cada
+  500–2376, sin dirección consistente, y en gsm8k p = 0.63. Tampoco explica el alargamiento de las respuestas: en gsm8k da 69.8 tokens
+  de media sin *top-down* frente a 69.2 con él; con el bus cortado, 77.6.
+- **El bus dentro de cada token aporta poco y solo en algunas tareas.** Sin *top-down*, frente al bus cortado: linear_cot +15/−3
+  (p = 0.0075) y commonsense_qa +17/−7 (p = 0.064). En gsm8k va al revés (−1.3, n.s.). Con el bus cortado, gsm8k coincide exactamente con
+  el vector fijo (666 aciertos, +90/−90).
+- Alcance: es una ablación en inferencia de colonias **entrenadas** con *top-down*. Muestra que el estado que usan al generar no lleva
+  información que cambie los aciertos. No descarta que el *top-down* influya durante el entrenamiento, al guiar qué miembros selecciona la
+  evolución. Esa comparación (entrenar con y sin él) solo existe en el A/B M1 (Qwen-0.5B, una noche). Allí, en linear_cot la media de
+  los 8 mundos fue +24.6 ± 14.2 con *top-down* frente a +8.9 ± 11.8 sin él (diferencia de ~1 error típico), y en gsm8k + C la ventaja del
+  campeón (+20 frente a +5) vino de C (gsm8k −3.75 frente a −2.5 de media). En el 1.5B, C está al 99.8 %. El Teorema 2 de
+  SPEC-FORMALIZACION-ESCALADO-COLONIAS (separación de expresividad) sigue siendo cierto como propiedad de la clase de funciones, pero
+  en esta pila no se traduce en aciertos.
 
 ## 5. Transferencia del vector aprendido y comparación con CAA (test completo)
 
@@ -203,6 +236,8 @@ OBQA 369 vs 369 de aciertos).
 4. **Coste**: ~13.900 valores (1.300× menos que LoRA r=16), pesos intactos, un vector por capa que se puede guardar fuera del modelo.
 5. **Mecanismo**: la ganancia no viene de los datos ni de la parametrización sino de la búsqueda (evolución con verificador): el gradiente
    sobre las mismas trazas encuentra una dirección ortogonal y peor.
+6. **Lo que se usa en inferencia es la dirección, no el estado**: la recurrencia *top-down* y el bus no cambian los aciertos de la pila
+   entrenada (§4). El argumento de expresividad frente a PEFT/steering estático (Teorema 2) no es, en esta pila, la fuente de la ventaja.
 
 **Qué no se puede afirmar todavía**
 - Un solo huésped (1.5B) y una sola semilla por método. LoRA con un único rango y lr (solo se eligió la época): un barrido de LoRA es la
@@ -249,6 +284,7 @@ $PY lib/python/colony_world/tools/gsm8k_standard_eval.py runs/gsm8k-standard --s
 $PY lib/python/colony_world/tools/write_magnitude_probe.py runs/write-magnitude --stack $STACK
 $PY lib/python/colony_world/tools/write_direction_probe.py runs/write-direction --stack $STACK
 $PY lib/python/colony_world/tools/constant_direction_ablation.py runs/constant-direction --stack $STACK
+$PY lib/python/colony_world/tools/constant_direction_transfer.py runs/topdown-ablation --stack $STACK     --tasks gsm8k:1319,linear_cot:1000,commonsense_qa:1221,openbookqa:500,C:500,arc_challenge:1172,svamp:300,arc_easy:2376     --variants host,stack,stack_notd,stack_cut     --ref-json runs/constant-transfer/constant_transfer_stack12n.json,runs/lora-baseline/constant_transfer_trained3.json
 $PY lib/python/colony_world/tools/constant_direction_transfer.py runs/constant-transfer --stack $STACK \
     --tasks C:500,svamp:300,arc_challenge:1172,arc_easy:2376,gsm8k_std:1319
 $PY lib/python/colony_world/tools/caa_vectors.py runs/caa
