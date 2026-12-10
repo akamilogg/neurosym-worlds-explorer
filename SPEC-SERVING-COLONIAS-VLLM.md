@@ -262,6 +262,30 @@ Vector `v_l = mean(d)·mean‖d‖/‖mean d‖` aplicado con `ConstantWriteHook
 - **Para el serving**, con el kernel fusionado (Experimento 6) la colonia viva cuesta prácticamente lo mismo que el vector; el vector deja de ser
   necesario por rendimiento y queda como explicación (el especialista M0 actúa como una dirección fija) y como alternativa sin estado recurrente.
 
+**Opción en el bucle evolutivo: Consolidación con el vector** (`benchmark_loop.py --consolidate-vector`, calibración en
+`lib/python/colony_world/tools/stack_vector.py`). Con la opción, Consolidate puntúa la pila actual y cada candidato (pila + candidato a la escala `s`)
+por su vector medio de escritura (`ConstantWriteHook`), calibrado en proceso sobre `--cv-n` preguntas `life` (lado de entrenamiento, disjuntas del
+holdout) del benchmark del día, en lugar de ejecutar la colonia viva; línea base y candidatos se miden con el mismo instrumento. El Juez y el campeón
+guardado siguen siendo la colonia viva; el `roundN_champion.pt` guarda además `stack_vector` (capas, neuronas, vector) para servirlo o analizarlo.
+`--cv-mode generate` (el huésped responde con la pila viva; validado arriba) o `prefill` (una pasada *teacher-forced* sobre los prompts);
+`--cv-confirm` reevalúa en vivo la pila aceptada sobre el mismo holdout y registra vector → vivo.
+
+Comprobación (pila gsm8k de 3 miembros, 16 preguntas de calibración, `stack_vector.py`; `E:/neurosym-runs/specialist-vectors-m0/stack_vector_check.json`):
+
+| calibración | coste | coseno con el vector de 128 preg. (Exp. 7) | gsm8k reservado (300) | tiempo de evaluación |
+|---|---|---|---|---|
+| — huésped | — | — | 34.7 % | 28.0 s |
+| — colonia viva | — | — | 40.3 % | 56.7 s |
+| `generate` | 16.8 s | 0.9987 | 40.0 % | 29.5 s |
+| `prefill` | **0.57 s** | 0.976 | 39.3 % | 31.1 s |
+
+Coste por candidato en Consolidate: vivo ≈ 1 evaluación con la pila; `generate` ≈ 1 generación de calibración (su duración la fija la respuesta más
+larga, ~15 s con 8 preguntas, no el número de preguntas) + 1 evaluación a coste de huésped: apenas ahorra; `prefill` ≈ 0.3–0.6 s + 1 evaluación a
+coste de huésped: ~45 % menos por candidato en HF. Prueba de extremo a extremo (1 noche reducida, `--resume-stack` gsm8k R1, holdout 40): ambos
+modos aceptan campeón, guardan su vector y `--cv-confirm` reproduce el holdout en vivo (52.5 → 52.5 % con `generate`). Con el kernel fusionado del
+serving la colonia viva ya no es cara al servir; la opción sirve para seleccionar en Consolidate exactamente la dirección que se desplegaría como
+vector y para abaratar la Consolidación en HF (donde el hook de entrenamiento no usa el kernel fusionado).
+
 #### Experimento 6 · Kernel Triton fusionado por capa (Fase 3, primera entrega) — 10/12/2026
 Diagnóstico: la colonia apenas calcula (cientos de agentes × (C + Kg) por token, ~0.1 % del MLP del huésped); el coste del runtime *eager* era de
 orquestación: ~30 lanzamientos por miembro y capa (pila gsm8k: +3.200 lanzamientos por paso de decode), una copia `(tokens, H)` por capa para la

@@ -1440,6 +1440,48 @@ class TestColonyServing(unittest.TestCase):
                     self.assertEqual(len(fz._free), n_free + 1)
                     self.assertIsNone(fz.td_state(rids[0]))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for the fused Triton path")
+    def test_22_fused_stack_hook_matches_multi_colony_hook(self):
+        """FusedStackHook (Day sampling through the fused serving kernel) == MultiColonySinglePassHook."""
+        from colony_world.tools.fused_stack_hook import FusedStackHook
+        L, H, d_model = 4, 32, 16
+        dev = torch.device("cuda")
+        cols = [_make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=True, seed=s) for s in (61, 71)]
+        members = [
+            dict(colony=ColonyNet.from_state_dict(c.state_dict(), device=dev), world_j=0, f_scale=fs, mu_x=mu, sd_x=sd,
+                 pca_bases=pca)
+            for (c, mu, sd, pca), fs in zip(cols, (0.8, 0.6))
+        ]
+        torch.manual_seed(2026)
+        h_pre = torch.randn(2, 5, d_model, device=dev)
+        h_decs = [torch.randn(2, 1, d_model, device=dev) for _ in range(3)]
+        starts = torch.tensor([1, 3], dtype=torch.long, device=dev)
+        for budget in ("shared", "sqrt"):
+            with self.subTest(budget=budget):
+                outs = {}
+                for kind in ("hook", "fused"):
+                    model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=51).to(dev)
+                    if kind == "hook":
+                        hk = MultiColonySinglePassHook(model, members, beta=0.04, stack_budget=budget, stack_cap_max=2.5)
+                    else:
+                        hk = FusedStackHook(model, members, 0.04, None, budget, 2.5)
+                        self.assertTrue(hk.fused and hk.has_recurrence)
+                    try:
+                        hk.arm(start=starts)
+                        with torch.no_grad():
+                            outs[kind] = [model(h_pre)] + [model(hd) for hd in h_decs]
+                        hk.disarm()
+                    finally:
+                        hk.close()
+                    with torch.no_grad():
+                        host = model(h_pre)
+                for step, (a, b) in enumerate(zip(outs["hook"], outs["fused"])):
+                    diff = float((a - b).abs().max())
+                    self.assertLess(diff, 2e-5, f"{budget} step {step}: |hook - fused| = {diff}")
+                self.assertGreater(float((outs["hook"][0] - host).abs().max()), 1e-4)
+                # after close() the model is unpatched and clean
+                self.assertFalse(getattr(model, "_colony_patched", False))
+
     def test_20_plugin_hooks_installed_vllm_runner(self):
         """With real vLLM installed, the plugin MUST hook a GPU model runner (guards against silent no-op)."""
         try:

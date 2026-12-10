@@ -50,6 +50,7 @@ from colony_world.day_backend import (  # noqa: E402
 )
 from colony_world.dual_surrogate import MultiColonySinglePassHook, prioritized_question_probs  # noqa: E402
 from colony_world.tools.colony_sleep import _start_of, load_full_host  # noqa: E402
+from colony_world.tools.stack_vector import calibrate_stack_vector, vector_hook, vector_to_cpu  # noqa: E402
 from colony_world.tools.parasite_ps1 import graph  # noqa: E402
 
 
@@ -576,8 +577,11 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
                       day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None,
-                      stack_budget="shared", stack_cap_max=2.5, discovered_only=False):
+                      stack_budget="shared", stack_cap_max=2.5, discovered_only=False, day_hook=None):
     """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
+
+    `day_hook` (optional, caller-owned) replaces the live MultiColonySinglePassHook for every HF generation and
+    margin pass: FusedStackHook (same stack through the fused serving kernel) or the stack's mean write vector.
 
     Applies three 100% task-agnostic quality filters:
       1. Exact generated token IDs (zero BPE decode->encode drift).
@@ -606,7 +610,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     vllm_sess = None
     offloaded_student = False
 
-    hook = (
+    own_hook = day_hook is None
+    hook = day_hook if day_hook is not None else (
         MultiColonySinglePassHook(
             model, stack_members, beta=beta, layers=layers,
             stack_budget=stack_budget, stack_cap_max=stack_cap_max,
@@ -968,7 +973,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
             vllm_sess.close()
         if offloaded_student:
             model.to(dev)
-        if hook is not None:
+        if own_hook and hook is not None:
             hook.close()
 
     kept = [
@@ -1368,7 +1373,7 @@ def _mcnemar_exact_p(rescued: int, damaged: int) -> float:
 
 
 def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers,
-               early_abort_target=None, return_vec=False, stack_budget="shared", stack_cap_max=2.5):
+               early_abort_target=None, return_vec=False, stack_budget="shared", stack_cap_max=2.5, hook=None):
     """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved').
 
     When `early_abort_target=(target_name, min_pct)` or `(target_name, min_pct, strict)` is supplied,
@@ -1376,15 +1381,20 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
       - `strict=True`: requires strictly positive target gain (`pct > min_pct + 1e-6`), blocking false
         accepts that tie `+0` on the day's benchmark while harvesting cheap points on `C`.
       - `strict=False`: non-regression (`pct >= min_pct - 1e-6`).
+
+    `hook` (optional) replaces the live stack with any arm/disarm hook (e.g. the stack's mean write vector,
+    ConstantWriteHook); the caller keeps ownership and closes it.
     """
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
-    hook = (
-        MultiColonySinglePassHook(
-            model, stack_members, beta=beta, layers=layers,
-            stack_budget=stack_budget, stack_cap_max=stack_cap_max,
+    own_hook = hook is None
+    if own_hook:
+        hook = (
+            MultiColonySinglePassHook(
+                model, stack_members, beta=beta, layers=layers,
+                stack_budget=stack_budget, stack_cap_max=stack_cap_max,
+            )
+            if stack_members else None
         )
-        if stack_members else None
-    )
     out = {}
     vecs = {}
     names = list(bench_map.keys())
@@ -1412,7 +1422,7 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
                 if failed:
                     return None
     finally:
-        if hook is not None:
+        if own_hook and hook is not None:
             hook.close()
     return (out, vecs) if return_vec else out
 
@@ -1556,6 +1566,22 @@ def main():
                     help="when a benchmark repeats across nights, give each night a fresh disjoint slice of n_life train tasks")
     ap.add_argument("--fresh-holdout-slices", action="store_true",
                     help="when a benchmark repeats across nights, give each night a fresh disjoint holdout slice to prevent adaptive selection overfitting (winner's curse)")
+    ap.add_argument("--day-hook", default="live", choices=("live", "fused", "vector"),
+                    help="how the consolidated stack acts during Day sampling and margins (stack >= 1): live "
+                         "(MultiColonySinglePassHook), fused (same stack through colony_serving's fused Triton "
+                         "kernel; exact up to bf16 summation order) or vector (its mean write vector, calibrated "
+                         "with --cv-n/--cv-mode on the day's life questions). Trace, Sleep and the Judge stay live")
+    ap.add_argument("--consolidate-vector", action="store_true",
+                    help="Consolidate scores the current stack and every candidate (stack + candidate at scale s) by "
+                         "their mean write vector (ConstantWriteHook), calibrated in-process on --cv-n training-side "
+                         "(life) questions of the day's benchmark(s), instead of running the live colony; the Judge "
+                         "and the saved champion stay the live colony (the champion .pt also stores its vector)")
+    ap.add_argument("--cv-n", type=int, default=16, help="calibration questions per vector (--consolidate-vector)")
+    ap.add_argument("--cv-mode", default="generate", choices=("generate", "prefill"),
+                    help="vector calibration: greedy answers with the stack live (validated) or one teacher-forced "
+                         "forward over the prompts (cheaper)")
+    ap.add_argument("--cv-confirm", action="store_true",
+                    help="with --consolidate-vector, re-evaluate the accepted stack LIVE on the same holdout and log it")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -1826,6 +1852,22 @@ def main():
                 total=0, greedy_ok=0, newly_discovered=0, kept=0,
                 teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
             )
+            day_hook_obj, day_hook_tag = None, ""
+            if stack and a.day_hook != "live":
+                hk0 = time.time()
+                if a.day_hook == "fused":
+                    from colony_world.tools.fused_stack_hook import FusedStackHook
+                    day_hook_obj = FusedStackHook(model, stack, a.beta, layers, a.stack_budget, a.stack_cap_max)
+                    day_hook_tag = f" [day hook: fused{'' if day_hook_obj.fused else ' (eager fallback)'}, " \
+                                   f"{time.time() - hk0:.1f}s]"
+                else:
+                    per_t = max(1, a.cv_n // len(day_targets))
+                    cal_d = [t for g in day_targets for t in life_by_target[g][:per_t]]
+                    cv_d = calibrate_stack_vector(model, tok, plain, im_end, dev, stack, cal_d, a.beta, layers,
+                                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                                                  batch_size=prof["eval_bs"], mode=a.cv_mode)
+                    day_hook_obj = vector_hook(model, cv_d, a.beta)
+                    day_hook_tag = f" [day hook: vector {a.cv_mode}, {len(cal_d)} q, {time.time() - hk0:.1f}s]"
             for ti, t_name in enumerate(day_targets):
                 dt0 = time.time()
                 kept_t, st_t = sample_day_traces_adaptive(
@@ -1838,19 +1880,21 @@ def main():
                     proj_samples=a.proj_samples, day_backend=day_backend,
                     student_model_path=student_model_path, vllm_url=a.vllm_url,
                     vllm_model=a.vllm_model, log=log,
-                    stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                    stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, day_hook=day_hook_obj,
                 )
                 kept_by_target[t_name] = kept_t
                 rehearsal_bank[t_name] = kept_t
                 by_domain_stats[t_name] = st_t
                 for k_st in tot_day:
                     tot_day[k_st] += int(st_t[k_st])
-                log(f"  Day {rnd} ({t_name}, {time.time()-dt0:.1f}s): greedy={st_t['greedy_ok']}/{st_t['total']}, "
+                log(f"  Day {rnd} ({t_name}, {time.time()-dt0:.1f}s){day_hook_tag}: greedy={st_t['greedy_ok']}/{st_t['total']}, "
                     f"discovered={st_t['newly_discovered']} (t_proj={st_t['teacher_proj']}, t_raw={st_t['teacher_raw']}), "
                     f"kept={st_t['kept']}/{st_t['total']} "
                     f"({100*st_t['kept']/max(st_t['total'],1):.1f}%, "
                     f"filtered trunc={st_t['dropped_trunc']}/unreach={st_t['dropped_unreach']}/lucky={st_t['dropped_lucky']})")
 
+            if day_hook_obj is not None:
+                day_hook_obj.close()
             day_stats = (dict(tot_day, by_domain=by_domain_stats) if is_joint else by_domain_stats[day_targets[0]])
             if not any(kept_by_target.values()):
                 log(f"  Day {rnd}: 0 verified traces discovered on {b_name}; skipping round.")
@@ -1958,6 +2002,37 @@ def main():
 
         # ---------------- CONSOLIDATE r (2-Stage Holdout Champion in REAL Free-Greedy!) ----------------
         vt0 = time.time()
+        cv_stats = dict(seconds=0.0, n=0, tokens=0)
+        cv_by_cand = {}
+        cv_cal_tasks = []
+        if a.consolidate_vector:
+            per_t = max(1, a.cv_n // len(day_targets))
+            cv_cal_tasks = [t for g in day_targets for t in bench_map[g]["life"][:per_t]]
+
+        def _cv_hook(members):
+            """Mean-write-vector hook of `members` (None for an empty stack = host alone)."""
+            if not members:
+                return None, None
+            cv = calibrate_stack_vector(
+                model, tok, plain, im_end, dev, members, cv_cal_tasks, a.beta, layers,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                batch_size=prof["eval_bs"], mode=a.cv_mode,
+            )
+            cv_stats["seconds"] += cv["seconds"]
+            cv_stats["n"] += 1
+            cv_stats["tokens"] += cv["tokens"]
+            return vector_hook(model, cv, a.beta), cv
+
+        def _hold_eval(members, bmap, **kw):
+            if not a.consolidate_vector or not members:
+                return eval_suite(model, tok, plain, im_end, dev, bmap, "holdout", members, a.beta, layers,
+                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, **kw), None
+            vh, cv = _cv_hook(members)
+            try:
+                return eval_suite(model, tok, plain, im_end, dev, bmap, "holdout", members, a.beta, layers,
+                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, hook=vh, **kw), cv
+            finally:
+                vh.close()
         if a.fresh_holdout_slices:
             active_bench_map = {}
             for g in active_groups:
@@ -1979,13 +2054,14 @@ def main():
                     b_copy["holdout"] = hold_all[:a.n_holdout]
                     active_bench_map[g] = b_copy
             # Evaluate the UNBIASED current stack baseline on this round's fresh holdout slice!
-            rnd_hold_scores = eval_suite(
-                model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers,
-                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
-            )
+            rnd_hold_scores, _ = _hold_eval(stack, active_bench_map)
         else:
             active_bench_map = {g: bench_map[g] for g in active_groups}
             rnd_hold_scores = cur_hold_scores
+            if a.consolidate_vector and stack:
+                # Same instrument for baseline and candidates: the current stack scored by its own vector.
+                rnd_hold_scores = dict(cur_hold_scores)
+                rnd_hold_scores.update(_hold_eval(stack, active_bench_map)[0])
         base_bal = sum(rnd_hold_scores[g]["pct"] for g in active_groups) / len(active_groups)
         best_w, best_s, best_bal, best_h_detail = -1, 0.0, base_bal, dict(rnd_hold_scores)
         target_floor = sum(rnd_hold_scores[t]["pct"] for t in day_targets) / len(day_targets)
@@ -2000,12 +2076,9 @@ def main():
                 colony=colony, world_j=w_c, f_scale=s_c,
                 mu_x=rpool["mu_x"], sd_x=rpool["sd_x"], pca_bases=rpool["pca_bases"],
             )
-            h_res = eval_suite(
-                model, tok, plain, im_end, dev, active_bench_map, "holdout",
-                stack + [cand_member], a.beta, layers,
-                early_abort_target=early_abort_spec,
-                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
-            )
+            h_res, cv = _hold_eval(stack + [cand_member], active_bench_map, early_abort_target=early_abort_spec)
+            if cv is not None:
+                cv_by_cand[(w_c, s_c)] = cv
             if h_res is None:
                 n_aborts += 1
                 return
@@ -2054,26 +2127,35 @@ def main():
                 # never compare against stale Round-0 baselines!
                 unseen_benches = {g: bench_map[g] for g in bench_map if g not in best_h_detail}
                 if unseen_benches:
-                    cur_hold_scores.update(
-                        eval_suite(
-                            model, tok, plain, im_end, dev, unseen_benches, "holdout", stack, a.beta, layers,
-                            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
-                        )
-                    )
+                    cur_hold_scores.update(_hold_eval(stack, unseen_benches)[0])
             torch.save(dict(
                 round=rnd, benchmark=b_name, benchmarks=list(day_targets), world_j=best_w, f_scale=best_s,
                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
                 colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"],
                 pca_bases=rpool["pca_bases"],
+                stack_vector=(vector_to_cpu(cv_by_cand[(best_w, best_s)])
+                              if (best_w, best_s) in cv_by_cand else None),
             ), out / f"round{rnd}_champion.pt")
         tgt_after = sum(best_h_detail[t]["pct"] for t in day_targets) / len(day_targets)
         joint_detail = (
             " [" + ", ".join(f"{t}:{rnd_hold_scores[t]['pct']:.1f}->{best_h_detail[t]['pct']:.1f}%" for t in day_targets) + "]"
             if is_joint else ""
         )
+        cv_tag = ""
+        if a.consolidate_vector:
+            cv_tag = (f", VECTOR[{a.cv_mode}, {len(cv_cal_tasks)} q]: {cv_stats['n']} calibrations "
+                      f"{cv_stats['seconds']:.1f}s")
         log(f"  Consolidate {rnd} ({time.time()-vt0:.1f}s, evals={n_evals}, aborts={n_aborts}, strict={a.strict_target}, "
-            f"top_ws={top_ws}, sur={sur_scores}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}%{joint_detail} | "
+            f"top_ws={top_ws}, sur={sur_scores}{cv_tag}): {b_name}_hold {target_floor:.2f}% -> {tgt_after:.2f}%{joint_detail} | "
             f"hold_bal {base_bal:.2f}% -> {best_bal:.2f}% | accepted={accepted} (w*={best_w}, s*={best_s})")
+        cv_confirm = None
+        if a.consolidate_vector and a.cv_confirm and accepted:
+            ct0 = time.time()
+            live = eval_suite(model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers,
+                              stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max)
+            cv_confirm = {g: dict(vector=best_h_detail[g]["pct"], live=live[g]["pct"]) for g in active_groups}
+            log(f"  [Vector confirm R{rnd} ({time.time()-ct0:.1f}s)] holdout vector -> live: " +
+                " | ".join(f"{g}: {v['vector']:.1f}% -> {v['live']:.1f}%" for g, v in cv_confirm.items()))
 
         # ---------------- JUDGE r (ALL Reserved Benchmarks + Zero-Shot Probes in REAL Free-Greedy!) ----------------
         jt0 = time.time()
@@ -2113,6 +2195,8 @@ def main():
             day_stats=day_stats, trace_stats=ts,
             holdout_before=round(base_bal, 2), holdout_after=round(best_bal, 2),
             accepted=accepted, champion_w=best_w, champion_s=best_s, stack_size=len(stack),
+            consolidate_vector=(dict(mode=a.cv_mode, questions=len(cv_cal_tasks), **cv_stats, confirm=cv_confirm)
+                                if a.consolidate_vector else None),
             reserved=res_r, avg_pct=avg_r, delta_avg_pct=round(avg_r - avg_base, 2),
             zs_avg_pct=zs_avg_r,
             delta_zs_avg_pct=(round(zs_avg_r - zs_avg_base, 2) if zs_avg_r is not None else None),

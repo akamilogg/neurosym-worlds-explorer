@@ -53,6 +53,7 @@ class ColonyRegistry:
         self._lock = threading.RLock()
         self._registered: Dict[str, _RegisteredColony] = {}
         self._stacks: Dict[str, List[Tuple[str, Optional[float]]]] = {}
+        self._stack_cfg: Dict[str, Dict[str, Any]] = {}
         self._gpu_lru: "OrderedDict[str, ColonyRuntimeOp]" = OrderedDict()
         self._req_states: Dict[str, Dict[str, Any]] = {}
         self._req_colony: Dict[str, Optional[str]] = {}
@@ -158,6 +159,8 @@ class ColonyRegistry:
         *,
         domain_tags: Optional[List[str]] = None,
         warm_gpu: bool = False,
+        stack_budget: str = "shared",
+        stack_cap_max: float = 2.5,
     ) -> Dict[str, Any]:
         """Register a named multi-colony stack composed from already-registered member colonies."""
         parsed: List[Tuple[str, Optional[float]]] = []
@@ -174,6 +177,7 @@ class ColonyRegistry:
                 raise ValueError("Stack requires at least 1 member colony.")
             self._gpu_lru.pop(stack_id, None)
             self._stacks[str(stack_id)] = parsed
+            self._stack_cfg[str(stack_id)] = dict(stack_budget=str(stack_budget), stack_cap_max=float(stack_cap_max))
             manifest = self._build_stack_manifest(str(stack_id), parsed, domain_tags=domain_tags)
         if warm_gpu:
             self.get_op(str(stack_id))
@@ -275,7 +279,7 @@ class ColonyRegistry:
                     op_m = self.get_op(cid_m)
                     eff_fs = op_m.default_f_scale if fs_m is None else float(fs_m)
                     member_ops.append((op_m, eff_fs))
-                op = StackedColonyOp(colony_id, member_ops)
+                op = StackedColonyOp(colony_id, member_ops, **self._stack_cfg.get(colony_id, {}))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 self._last_load_ms = dt_ms
                 self._total_load_ms += dt_ms
