@@ -46,7 +46,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--host-model", default="runs/.models/qwen15")
-    ap.add_argument("--stack", required=True)
+    ap.add_argument("--stack", default="", help="needed to run the 'stack' variant")
+    ap.add_argument("--lora", default="", help="lora_train.py adapter (loaded unmerged); run with "
+                    "--variants constant --label <name> (host/stack/learned then come from --ref-json)")
     ap.add_argument("--stack-budget", default="sqrt", choices=("shared", "sqrt", "independent"))
     ap.add_argument("--stack-cap-max", type=float, default=3.0)
     ap.add_argument("--beta", type=float, default=0.04)
@@ -88,15 +90,21 @@ def main():
                           world_j=int(ck["world_j"]), f_scale=float(ck["f_scale"]), mu_x=ck["mu_x"],
                           sd_x=ck["sd_x"], pca_bases=ck.get("pca_bases")))
     hooks = dict(stack=MultiColonySinglePassHook(model, stack, beta=a.beta, layers=hs["layers"],
-                                                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max))
-    saved = torch.load(a.vectors, weights_only=False)
-    if saved.get("kind") == "residual":  # caa_residual.py: one vector on the residual stream at one layer
+                                                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max)) \
+        if stack else {}
+    saved = torch.load(a.vectors, weights_only=False) if not a.lora else {}
+    if a.lora:  # the adapter runs inside the model: the variant needs no hook
+        from colony_world.tools.lora_train import apply_lora
+        model = apply_lora(model, a.lora)
+        hooks["constant"] = None
+    elif saved.get("kind") == "residual":  # caa_residual.py: one vector on the residual stream at one layer
         from colony_world.tools.caa_residual import ResidualAddHook
         hooks["constant"] = ResidualAddHook(model, saved["layer"], saved["vec"])
     else:
         hooks["constant"] = ConstantWriteHook(model, layers, saved["union"], saved["constant"], a.beta)
     hooks["host"] = None
-    print(f"stack {len(stack)}; constant vectors {a.vectors}; {time.time() - t0:.0f}s", flush=True)
+    print(f"stack {len(stack)}; {'lora ' + a.lora if a.lora else 'constant vectors ' + a.vectors}; "
+          f"{time.time() - t0:.0f}s", flush=True)
 
     prior = {}  # task -> variant -> vec, from earlier runs of this script
     for p in filter(None, a.ref_json.split(",")):
