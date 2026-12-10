@@ -1259,6 +1259,198 @@ class TestColonyServing(unittest.TestCase):
             mock_vllm.shutdown()
             mock_vllm.server_close()
 
+    def test_19_vllm_v2_runner_hooks_follow_input_batch_layout(self):
+        """V2 runner (vLLM 0.34): colony applied only to its request's rows, in the runner's own token order,
+        with padding rows and clean-host rows untouched; dummy runs stay clean; finished requests are freed."""
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import numpy as np
+
+        from colony_serving.vllm_plugin import get_active_colony_context, install_v2_runner_hooks
+
+        L, H, d_model = 4, 32, 16
+        model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=191)
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=True, seed=192)
+
+        class _FakeV2Runner:
+            """Mimics `vllm.v1.worker.gpu.model_runner.GPUModelRunner`: execute_model -> prepare_inputs -> forward."""
+
+            def __init__(self, host):
+                self._host = host
+                self.model = None
+
+            def load_model(self, *args, **kwargs):
+                self.model = self._host
+
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+                return batch_req_state
+
+            def execute_model(self, scheduler_output, input_batch=None, x=None, dummy_run=False):
+                if not dummy_run:
+                    input_batch = self.prepare_inputs(scheduler_output, input_batch, None, 0)
+                with torch.no_grad():
+                    return self.model(x)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            export_colony_bundle(
+                root / "c1.colony", "c1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                pca_bases=pca_bases, f_scale=1.0, beta=0.04, dtype=torch.float32,
+            )
+            bridge = ColonyVLLMBridge()
+            self.assertTrue(install_v2_runner_hooks(_FakeV2Runner, bridge))
+            self.assertTrue(install_v2_runner_hooks(_FakeV2Runner, bridge))  # idempotent
+            self.assertEqual(len(bridge.hooked_runners), 1)
+            try:
+                runner = _FakeV2Runner(model)
+                with mock.patch.dict(os.environ, {"VLLM_COLONY_DIR": str(root)}):
+                    runner.load_model()
+                self.assertIsNotNone(bridge.registry)
+                self.assertTrue(bridge.registry.has("c1"))
+                self.assertIsInstance(model.model.layers[0].mlp.down_proj, ColonyDownProjWrapper)
+
+                rid_a = f"cmpl-{encode_colony_request_id('c1', 1.0, 0, 'v2a')}-0"
+                rid_b = "cmpl-plain-request-0"  # no colony protocol -> clean host
+                # Runner order puts the clean request FIRST (2 tokens), then the colony request (3), then 1 pad row.
+                ib = SimpleNamespace(
+                    req_ids=[rid_b, rid_a], num_reqs=2,
+                    num_scheduled_tokens=np.array([2, 3], dtype=np.int32),
+                    num_computed_tokens_np=np.array([0, 0], dtype=np.int32),
+                    prefill_len_np=np.array([2, 3], dtype=np.int32),
+                    is_prefilling_np=np.array([True, True]),
+                    num_tokens=5, num_tokens_after_padding=6,
+                )
+                spans, n_rows = bridge.spans_from_input_batch(ib)
+                self.assertEqual(spans, [(rid_b, 2, 0, 2, False), (rid_a, 3, 0, 3, False)])
+                self.assertEqual(n_rows, 6)
+
+                torch.manual_seed(5)
+                x = torch.randn(6, d_model)
+                with torch.no_grad():
+                    y_clean = model(x)
+                sched = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=None)
+                y = runner.execute_model(sched, ib, x)
+                self.assertIsNone(get_active_colony_context())
+
+                torch.testing.assert_close(y[0:2], y_clean[0:2], rtol=0, atol=0)  # clean request
+                torch.testing.assert_close(y[5:6], y_clean[5:6], rtol=0, atol=0)  # padding row
+                self.assertGreater(float((y[2:5] - y_clean[2:5]).abs().max()), 1e-6)  # colony request changed
+
+                # Reference: same 3 tokens of request A alone as a dense HF batch through the same registry.
+                ref_rid = "dense-ref-a"
+                bridge.registry.alloc_request(ref_rid, "c1")
+                plan = DenseBatchPlan(colony_ids=["c1"], req_ids=[ref_rid], f_scales=[1.0], start_per_row=[0])
+                with torch.no_grad(), colony_forward_context(bridge.registry, dense_plan=plan):
+                    y_ref = model(x[2:5].unsqueeze(0))[0]
+                bridge.registry.free_request(ref_rid)
+                torch.testing.assert_close(y[2:5], y_ref, rtol=1e-5, atol=1e-5)
+                self.assertIsNotNone(bridge.registry.get_request_state(rid_a))
+
+                # Dummy/profile run: prepare_inputs is skipped -> clean host output.
+                y_dummy = runner.execute_model(sched, None, x, dummy_run=True)
+                torch.testing.assert_close(y_dummy, y_clean, rtol=0, atol=0)
+
+                # Finished request is released at the start of the next step.
+                runner.execute_model(SimpleNamespace(finished_req_ids={rid_a}, preempted_req_ids=set()), None, x, dummy_run=True)
+                self.assertIsNone(bridge.registry.get_request_state(rid_a))
+                self.assertNotIn(rid_a, bridge.req_routes)
+            finally:
+                unpatch_model_for_colonies(model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for the fused Triton path")
+    def test_21_fused_triton_stack_matches_eager_runtime(self):
+        """The fused per-layer Triton kernel reproduces the eager runtime (single, stack, mixed batch; td bank)."""
+        import os
+        from unittest import mock
+        from colony_serving.fused import HAS_TRITON, get_fused
+        if not HAS_TRITON:
+            self.skipTest("Triton not available")
+        L, H, d_model, B = 4, 32, 16, 3
+        dev = torch.device("cuda")
+        cols = [_make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=True, seed=s) for s in (61, 71)]
+        cases = {
+            "stack": (["c1@0.8+c2@0.6"] * B, torch.float32, 2e-5),
+            "single": (["c1"] * B, torch.float32, 2e-5),
+            "mixed": (["c1@0.8+c2@0.6", None, "c2"], torch.float32, 2e-5),
+            "stack_bf16": (["c1@0.8+c2@0.6"] * B, torch.bfloat16, 0.0),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            dirs = [
+                export_colony_bundle(
+                    Path(td) / f"c{i + 1}.colony", f"c{i + 1}", colony=c, world_j=0, mu_x=mu, sd_x=sd,
+                    pca_bases=pca, f_scale=0.8, beta=0.04, dtype=torch.float32,
+                )
+                for i, (c, mu, sd, pca) in enumerate(cols)
+            ]
+            for name, (cids, dt, tol) in cases.items():
+                with self.subTest(case=name):
+                    torch.manual_seed(2026)
+                    h_pre = torch.randn(B, 5, d_model, device=dev, dtype=dt)
+                    h_decs = [torch.randn(B, 1, d_model, device=dev, dtype=dt) for _ in range(3)]
+                    rids = [f"r{b}" for b in range(B)]
+                    outs, regs = {}, {}
+                    for fused in ("0", "1"):
+                        with mock.patch.dict(os.environ, {"COLONY_FUSED": fused}):
+                            model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=51).to(device=dev, dtype=dt)
+                            if fused == "0":
+                                with torch.no_grad():
+                                    host = [model(h_pre)] + [model(hd) for hd in h_decs]
+                            reg = ColonyRegistry(dev, host_L=L, host_H=H, host_d_model=d_model)
+                            for d in dirs:
+                                reg.register(d)
+                            for r, c in zip(rids, cids):
+                                reg.alloc_request(r, c)
+                            plan = DenseBatchPlan(colony_ids=cids, req_ids=rids, f_scales=[1.0, 0.7, 1.0],
+                                                  start_per_row=[1, 2, 0])
+                            patch_model_for_colonies(model)
+                            try:
+                                with torch.no_grad(), colony_forward_context(reg, dense_plan=plan):
+                                    outs[fused] = [model(h_pre)] + [model(hd) for hd in h_decs]
+                            finally:
+                                unpatch_model_for_colonies(model)
+                            used = [get_fused(reg.get_op(c)) is not None for c in sorted({c for c in cids if c})]
+                            self.assertTrue(all(used) if fused == "1" else not any(used), f"fused={fused}: {used}")
+                            regs[fused] = reg
+                    for step, (a, b, h0) in enumerate(zip(outs["0"], outs["1"], host)):
+                        effect = float((a.float() - h0.float()).abs().max())
+                        self.assertGreater(effect, 1e-4, f"{name} step {step}: colony has no effect")
+                        diff = float((a.float() - b.float()).abs().max())
+                        # bf16: same rounding of the write as index_add; tolerate a few last-place flips
+                        bound = tol if tol > 0 else 0.05 * effect
+                        self.assertLessEqual(diff, bound, f"{name} step {step}: |eager - fused| = {diff}")
+                    # top-down bank == eager per-request state after the 3 decode steps
+                    for r, c in zip(rids, cids):
+                        if c is None:
+                            continue
+                        fz = get_fused(regs["1"].get_op(c))
+                        st = regs["0"].get_request_state(r)
+                        ref = ([m["td_state"] for m in st["member_states"]] if "member_states" in st
+                               else [st["td_state"]])
+                        got = fz.td_state(r)
+                        self.assertIsNotNone(got)
+                        tdiff = float((torch.stack(ref).float() - got).abs().max())
+                        self.assertLess(tdiff, 1e-4 if dt == torch.float32 else 5e-2, f"{name} {r} td diff {tdiff}")
+                    # releasing a request frees its slot
+                    c0 = next(c for c in cids if c)
+                    fz = get_fused(regs["1"].get_op(c0))
+                    n_free = len(fz._free)
+                    regs["1"].free_request(rids[0])
+                    self.assertEqual(len(fz._free), n_free + 1)
+                    self.assertIsNone(fz.td_state(rids[0]))
+
+    def test_20_plugin_hooks_installed_vllm_runner(self):
+        """With real vLLM installed, the plugin MUST hook a GPU model runner (guards against silent no-op)."""
+        try:
+            import vllm  # noqa: F401
+        except Exception:
+            self.skipTest("vllm not installed")
+        from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, register_vllm_colony_plugin
+
+        self.assertTrue(register_vllm_colony_plugin(), "colony_serving could not hook any vLLM GPU model runner")
+        self.assertTrue(GLOBAL_VLLM_BRIDGE.hooked_runners)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,7 +216,8 @@ def collect(a):
                 meta["pos"] += ss.tolist()
                 meta["phase"] += [1] * len(ss)
             rec.start(None)
-        acc[name] = dict(right=right, n=len(ts), pct=round(100 * right / len(ts), 1))
+        acc[name] = dict(right=right, n=len(ts), pct=round(100 * right / len(ts), 1),
+                         seconds=round(time.time() - t1, 2))
         print(f"  {name}: {right}/{len(ts)} = {acc[name]['pct']}%; {time.time() - t1:.0f}s", flush=True)
     hook.close()
     raw = dict(names=names, members=members, vec_layers=vec_layers, layer_cap=hook.layer_cap,

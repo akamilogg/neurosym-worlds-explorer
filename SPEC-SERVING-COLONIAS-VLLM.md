@@ -1,6 +1,6 @@
 # SPEC · Serving de Colonias Especializadas en Producción (Router + Banco de Colonias + Integración vLLM)
 
-Estado (06/12/2026): **PENDIENTE DE IMPLEMENTAR** (especificación de arquitectura e ingeniería para llevar las Colonias V2 validadas en [SPEC-ARQUITECTURA-COLONIAS-V2](SPEC-ARQUITECTURA-COLONIAS-V2.md) a tráfico real de producción sobre modelos *open-weights* con **vLLM**).
+Estado (10/12/2026): Fase 1 validada (M0); **Fase 2 *eager* funcionando en vLLM 0.34** con daño cero sin colonia y sin diferencias significativas frente a HF (§5.1, Experimento 5); Fase 3 en curso: **kernel Triton fusionado por capa para colonias y pilas** (Experimento 6: throughput con colonias ×2,6–4,3, de 263–307 a 694–1119 tok/s; falta CUDA Graphs y el lanzamiento único multi-colonia). El efecto de cada especialista M0 cabe en un vector constante (Experimento 7). Especificación original (06/12/2026) (especificación de arquitectura e ingeniería para llevar las Colonias V2 validadas en [SPEC-ARQUITECTURA-COLONIAS-V2](SPEC-ARQUITECTURA-COLONIAS-V2.md) a tráfico real de producción sobre modelos *open-weights* con **vLLM**).
 
 ---
 
@@ -231,6 +231,118 @@ python -m colony_world.tools.benchmark_loop ../../runs/v2-m2-qwen15-multi-3r \
 #### Experimento 3 · Cerrar Hito M0 (Router + colonias especialistas independientes vs stack compartido) — ✅ COMPLETADO (08/12/2026)
 - Noche dedicada `arc_challenge + C` (`E:/neurosym-runs/v2-m0-qwen15-arc-spec`, `334.1 s` = `5.5 min` con `vLLM` Day 1): `Qwen-1.5B` ya parte de `81.25%` en holdout (`74.0%` reservado, solo `42` bifurcaciones) y `Consolidate` protegió correctamente al huésped (`accepted=False`), activando abstención al huésped limpio en producción.
 - Exportados los bundles `.colony` (`linear_cot_q15`, stack 3-noches `gsm8k_q15` y stack compartido `exp2_shared_q15`) y evaluados vía `lib/python/colony_serving/scripts/eval_m0.py` (`E:/neurosym-runs/v2-m0-qwen15-eval/m0_report.json`): **Router A (`p50 = 0.80 ms`, `99.0%` accuracy)** alcanza **`75.50%`** (empate exacto con el Oracle) y **Router B (firmas embebidas sin entrenamiento)** alcanza **`75.83%`**, superando ambos ampliamente al stack compartido (**`74.00%`**) y a la base limpia (**`72.84%`**) con **`C = 250/250 (100.0%)`**.
+
+#### Experimento 7 · ¿Cabe cada especialista M0 en un vector medio y cuánto cuesta calibrarlo? — 10/12/2026
+Herramienta: `lib/python/colony_world/tools/specialist_vectors.py` (salida `E:/neurosym-runs/specialist-vectors-m0/`, copia en
+`resultados/vector-especialistas-m0/specialist_vectors.json`). Cada especialista escribe con su presupuesto de servicio (`shared`) mientras el
+huésped responde preguntas `life` de su dominio; por capa se registra `d_tot` en el prompt (32 posiciones) y en cada token generado.
+Vector `v_l = mean(d)·mean‖d‖/‖mean d‖` aplicado con `ConstantWriteHook` (`Δh = β‖h‖·v_l`, mismas neuronas). Especialistas: `lin` =
+`v2-m2-qwen15-multi-3r/round1_champion.pt` (= `linear_cot_q15`), `gsm` = pila `v2-m2-qwen15-gsm8k-3n-v2/round{1,2,3}`.
+
+- **Sí cabe.** Consistencia `‖mean d‖/mean‖d‖` (media ponderada por capa) `0.992` (`lin`) y `0.970` (`gsm`); energía en la media `0.978` / `0.939`;
+  coseno de cada token con la media `0.990` / `0.969` (p10 `0.986` / `0.948`). La escritura apenas depende de la tarea: sobre el *otro* dominio el
+  vector medio tiene coseno `0.999` (`lin` en gsm8k) y `0.998` (`gsm` en linear_cot) con el propio, con la misma norma (±1 %).
+- **Los especialistas son direcciones distintas.** `cos(lin, gsm) = −0.004`, soporte compartido `1.4 %` de las neuronas escritas; frente a la
+  dirección de la pila conjunta de 12 noches: `0.012` y `0.002`. Una media *entre* especialistas no tiene sentido; una media *por* especialista sí.
+- **Test pareado (McNemar exacto, conjuntos completos, prompt conciso):**
+
+| especialista | huésped | colonia viva | vector (128 preg.) | vector (8 preg.) | vector vs colonia | colonia vs huésped |
+|---|---|---|---|---|---|---|
+| `lin` · linear_cot (1000) | 83.0 % | 86.7 % | **87.0 %** | 86.3 % | +8/−5, p = 0.58 | +49/−12, p = 2e-6 |
+| `gsm` · gsm8k (1319) | 35.6 % | 41.1 % | **40.6 %** | 40.6 % | +41/−47, p = 0.59 | +125/−53, p = 7e-8 |
+
+  El vector reproduce a la colonia (ninguna diferencia significativa) y ambos ganan claramente al huésped. Nota: con el test completo la pila gsm8k
+  **sí** mejora gsm8k (+5.5 pts), cosa que con `n = 150` (Experimento 5) no se podía afirmar.
+- **Coste de calibración** (huésped ya residente, misma GPU): 128 preguntas = `12.3 s` (`lin`, 0.10 s/preg.) y `65.5 s` (pila `gsm`, 0.51 s/preg.).
+  Curva coseno con el vector de 128 preguntas: `n = 1` → `0.998`, `n = 4` → `0.999`, `n = 8` → `0.9996`, `n = 16` → `0.9999` (`gsm`; `lin` aún más
+  estable). Con 8 preguntas (≈ 4 s para la pila) el vector rinde igual que el completo en el test (536 vs 536 en gsm8k).
+- **¿Compensa recalibrar cada noche?** Sí, es casi gratis: frente a una noche de la pila gsm8k en esta GPU (Día `631–754 s`, Trace `211–225 s`,
+  Sueño `~180 s`, Consolidación `131–189 s`), 8–16 preguntas cuestan `4–8 s` (< 1 % de la noche) y 128 preguntas `~65 s` (~5 %). Además el Día ya
+  genera con la pila viva cientos de preguntas: el vector puede registrarse sin coste extra durante el propio Día.
+- **Para el serving**, con el kernel fusionado (Experimento 6) la colonia viva cuesta prácticamente lo mismo que el vector; el vector deja de ser
+  necesario por rendimiento y queda como explicación (el especialista M0 actúa como una dirección fija) y como alternativa sin estado recurrente.
+
+#### Experimento 6 · Kernel Triton fusionado por capa (Fase 3, primera entrega) — 10/12/2026
+Diagnóstico: la colonia apenas calcula (cientos de agentes × (C + Kg) por token, ~0.1 % del MLP del huésped); el coste del runtime *eager* era de
+orquestación: ~30 lanzamientos por miembro y capa (pila gsm8k: +3.200 lanzamientos por paso de decode), una copia `(tokens, H)` por capa para la
+escritura y recorridos Python de todas las peticiones en cada capa y miembro. Ya existía un kernel Triton por miembro en el hook de entrenamiento HF,
+y aun así la pila tardaba 2× el vector: no basta con fusionar la aritmética de un miembro.
+
+Implementación (`lib/python/colony_serving/fused.py`, activo por defecto en CUDA + Triton, `COLONY_FUSED=0` lo desactiva; si la colonia no encaja
+—TP > 1, sin PCA, bus por capa no top-down, canal `cut`— se usa el runtime *eager*):
+- por capa, **un `addmm`** con las bases PCA de todos los miembros concatenadas y **un programa Triton por token** que hace toda la pila: gather y
+  estandarización, compuerta, emisiones de 1–2 saltos y bus de cada miembro, suma de agentes duplicados por neurona, tope L2 de cada miembro,
+  combinación con su `f_scale`, tope de pila y suma `β·f·‖h‖·d_tot` **in place** sobre la entrada de `down_proj` (redondeo idéntico a `index_add`);
+- bus *top-down* por petición en un **banco GPU por slot** (leído dentro del kernel, *latch* vectorizado al final del paso; el registro libera el
+  slot en `free_request`).
+
+Validación: `test_21_fused_triton_stack_matches_eager_runtime` (colonia sola, pila, lote mixto con petición limpia, bf16; prefill + 3 decodes;
+salidas ≤ 2e-5 en fp32 y estado *top-down* idéntico); suite de serving 21/21.
+
+Benchmark HF (`lib/python/colony_serving/scripts/bench_fused.py`, Qwen-1.5B bf16, ms por token de decode, mediana de 5; `resultados/kernel-fusionado/bench_hf.json`):
+
+| config | B = 1 | B = 16 | B = 64 | lanzamientos/paso |
+|---|---|---|---|---|
+| huésped | 56.0 | 52.4 | 45.0 | ~1.270 |
+| `linear_cot_q15` eager / **fusionado** / vector | 86.8 / **69.2** / 51.8 | 93.1 / **64.1** / 52.0 | 95.5 / **62.2** / 63.3 | 2.330 / **1.393** |
+| pila gsm8k eager / **fusionado** / vector | 171.9 / **58.8** / 61.0 | 170.2 / **59.0** / 61.3 | 181.0 / **65.9** / 54.2 | 4.489 / **1.393** |
+
+HF en WSL está limitado por CPU (el huésped solo ya lanza ~1.270 kernels por paso) y las diferencias < 15 % son ruido; la señal firme es que la colonia
+fusionada añade ~100 lanzamientos por paso con 1 o 3 miembros y cuesta lo mismo que el vector. Greedy eager vs fusionado (32 prompts × 128 tokens):
+27/32 y 22/32 secuencias idénticas, prefijo común 95–96 % (orden de sumas bf16).
+
+`vllm serve` (mismo protocolo que el Experimento 5, `--enforce-eager`, 64 en vuelo; `E:/neurosym-runs/v2-m0-qwen15-vllm034/vllm_fused.json`):
+
+| config | tok/s eager (Exp. 5) | tok/s **fusionado** | aciertos fusionado (lin / arc / gsm / C) | textos idénticos vs eager |
+|---|---|---|---|---|
+| base (sin colonia) | 1891 | 1577 | 119 / 111 / 60 / 250 | 94.4 % |
+| stack compartido | 307 | **1041** (×3.4) | 128 / 110 / 57 / 250 | 92.3 % |
+| oracle | 267 | **694** (×2.6) | 127 / 111 / 61 / 250 | 89.7 % |
+| Router A | 265 | **896** (×3.4) | 130 / 111 / 60 / 250 | 92.4 % |
+| Router B | 263 | **1119** (×4.3) | 128 / 114 / 62 / 250 | 92.9 % |
+
+Dos pasadas idénticas de vLLM vanilla coinciden en el 92.6 % de los textos: el kernel no cambia la calidad (aciertos ±3 de 150, ruido). La base
+(primera configuración, ~9 s) incluye el calentamiento del servidor; su caída respecto a 1891 no se atribuye al kernel sin repetirla. Lo que queda
+hasta el objetivo ≤ 12 %: (1) lotes heterogéneos (oracle, varias colonias por paso) hacen un `index_select` y un lanzamiento por grupo → un único
+lanzamiento multi-colonia con un banco de colonias empaquetado (`ColonyPoolGPU`); (2) dos hooks Python por capa y la suma `h + residual` → captura
+con CUDA Graphs (requiere metadatos en búferes estáticos).
+
+#### Experimento 5 · Hito M0 servido por `vllm serve` real (vLLM 0.34, Fase 2 *eager*) — 10/12/2026
+Entorno: RTX 3080 Ti 12 GB, WSL2 `Ubuntu-VLLM` (`torch 2.14+cu130`, `vLLM 0.34.0`), `Qwen2.5-1.5B` bf16, `--enforce-eager --generation-config vllm`,
+bundles M0 (`linear_cot_q15`, stack `gsm8k_r1..r3`, stack compartido `exp2_r1..r3`). Script: `lib/python/colony_serving/scripts/eval_m0_vllm.py`
+(fase `hf` → mismas rutas y mismos tokens → fase `vllm` vía `X-Request-Id` con las 700 peticiones en vuelo a la vez → `report`). Salida en
+`E:/neurosym-runs/v2-m0-qwen15-vllm034/` (informe copiado en `resultados/m0-vllm034/`).
+
+- **El plugin no actuaba en vLLM 0.34.** Parcheaba `vllm.v1.worker.gpu_model_runner` (desaparecido) y `model_loader.get_model` (ya no se
+  llama), y aun así `register_vllm_colony_plugin()` devolvía `True`: toda petición con colonia se servía con el huésped limpio sin aviso.
+  Arreglado con ganchos sobre el runner V2 (`vllm.v1.worker.gpu.model_runner.GPUModelRunner`): `execute_model` abre el contexto y libera
+  peticiones terminadas/preemptadas; `prepare_inputs` lee el `InputBatch` (orden real de tokens tras `sort_batch_req_ids`, `num_computed_tokens`,
+  `prefill_len`, relleno hasta `num_tokens_after_padding`). Se mantiene el gancho V1 para vLLM ≤ 0.14. Tests 19 (runner V2 simulado: orden,
+  relleno, mezcla colonia + huésped, ejecuciones *dummy*, liberación) y 20 (con vLLM instalado, el plugin **debe** enganchar un runner).
+- **Daño cero sin colonia:** sin APC y con concurrencia 1, vanilla y plugin dan **240/240 textos idénticos** (60 por benchmark; dos pasadas del
+  plugin también 240/240). Con concurrencia 64 o APC la coincidencia baja a ~92–93 % **también entre dos pasadas de vanilla** (92.6 %): es el no
+  determinismo de vLLM bf16 según la composición del batch y la caché de prefijos, no el plugin.
+- **Exactitud (700 reservadas, mismas rutas en ambos motores):**
+
+| config | motor | linear_cot | arc_challenge | gsm8k | C | AVG |
+|---|---|---|---|---|---|---|
+| base | HF / vLLM | 78.67 / 79.33 | 74.67 / 74.67 | 38.00 / 41.33 | 100 / 100 | 72.83 / 73.83 |
+| stack compartido | HF / vLLM | 85.33 / 85.33 | 72.00 / 74.67 | 38.67 / 40.00 | 100 / 100 | 74.00 / 75.00 |
+| oracle | HF / vLLM | 86.00 / 86.00 | 74.67 / 74.00 | 41.33 / 38.67 | 100 / 100 | 75.50 / 74.67 |
+| Router A | HF / vLLM | 86.00 / 85.33 | 74.67 / 74.00 | 42.00 / 39.33 | 100 / 100 | 75.67 / 74.67 |
+| Router B | HF / vLLM | 86.00 / 86.00 | 76.00 / 76.00 | 41.33 / 40.00 | 100 / 100 | 75.83 / 75.50 |
+
+  HF vs vLLM pareado: ninguna diferencia significativa (McNemar global p ≥ 0.15 en las 5 configuraciones; textos idénticos 88–91 %, en gsm8k
+  59–75 % por respuestas largas). Dentro de vLLM frente a su base: **linear_cot +6.0 a +6.7 pts, significativo** (+10/−0, p = 0.002 en oracle;
+  Router B +11/−1, p = 0.006); `C` 250/250 en todas; **gsm8k no mejora** (38.7–40.0 vs 41.3, +6/−10, p = 0.45). La ganancia gsm8k de M0 en HF
+  (+4–5 de 150) es del tamaño del ruido de ejecución: dos pasadas idénticas de vLLM vanilla dan 57 y 56, y la base con plugin 62; con `n = 150` no
+  se puede afirmar ni negar. Hace falta el test completo (1319) para el especialista gsm8k.
+- **Router (decidido en HF, reproducido en vLLM):** Router A `route_acc 99.0 %` (p50 0.88 ms, p95 1.31 ms; 7 gsm8k → huésped). Router B
+  `70.9 %`: 51 arc → gsm8k y **151/250 de `C` a una colonia** (sin daño en C gracias a la salvaguarda, pero no abstiene); p50 25.8 ms medido en
+  lotes HF de 128 (no es la latencia por petición).
+- **Rendimiento (eager, ganchos Python, 64 en vuelo):** base 1891 tok/s con plugin vs 1903 vanilla (−0.6 %); con colonias activas
+  **263–307 tok/s (≈ 6–7× más lento)**. Con concurrencia 1, el tráfico limpio con plugin cuesta ~10–14 % por la construcción de metadatos por
+  paso. La Fase 3 (kernel Triton fusionado + CUDA Graphs) sigue siendo imprescindible para el objetivo ≤ 12 %.
 
 #### Experimento 4 · Escalado a `Qwen2.5-3B-Instruct` (`36L`, `~6.2 GB` en `bf16`)
 En la **RTX 3080 Ti (12 GB)** (con `offload_sleep = True` automático) o en la **RTX 3090 (24 GB)** (todo residente en GPU), repetir el Experimento 1 pasando `--host-model <ruta_qwen3b>` para confirmar la ley de escalado `0.5B → 1.5B → 3B` antes de abrir la **Fase 2 (Plugin vLLM)**.

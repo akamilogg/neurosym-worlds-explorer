@@ -1,0 +1,163 @@
+{
+  "base": {
+    "HF": {
+      "acc": {
+        "linear_cot": 78.66666666666667,
+        "arc_challenge": 74.66666666666667,
+        "gsm8k": 38.0,
+        "C": 100.0
+      },
+      "avg": 72.83333333333334,
+      "elapsed_s": 32.3
+    },
+    "vLLM": {
+      "acc": {
+        "linear_cot": 79.33333333333333,
+        "arc_challenge": 74.66666666666667,
+        "gsm8k": 41.333333333333336,
+        "C": 100.0
+      },
+      "avg": 73.83333333333333,
+      "elapsed_s": 7.8
+    }
+  },
+  "shared_stack": {
+    "HF": {
+      "acc": {
+        "linear_cot": 85.33333333333333,
+        "arc_challenge": 72.0,
+        "gsm8k": 38.666666666666664,
+        "C": 100.0
+      },
+      "avg": 74.0,
+      "elapsed_s": 121.4
+    },
+    "vLLM": {
+      "acc": {
+        "linear_cot": 85.33333333333333,
+        "arc_challenge": 74.66666666666667,
+        "gsm8k": 40.0,
+        "C": 100.0
+      },
+      "avg": 75.0,
+      "elapsed_s": 50.0
+    }
+  },
+  "oracle": {
+    "HF": {
+      "acc": {
+        "linear_cot": 86.0,
+        "arc_challenge": 74.66666666666667,
+        "gsm8k": 41.333333333333336,
+        "C": 100.0
+      },
+      "avg": 75.5,
+      "elapsed_s": 84.6
+    },
+    "vLLM": {
+      "acc": {
+        "linear_cot": 86.0,
+        "arc_challenge": 74.0,
+        "gsm8k": 38.666666666666664,
+        "C": 100.0
+      },
+      "avg": 74.66666666666667,
+      "elapsed_s": 59.6
+    }
+  },
+  "router_a": {
+    "HF": {
+      "acc": {
+        "linear_cot": 86.0,
+        "arc_challenge": 74.66666666666667,
+        "gsm8k": 42.0,
+        "C": 100.0
+      },
+      "avg": 75.66666666666667,
+      "elapsed_s": 93.7
+    },
+    "vLLM": {
+      "acc": {
+        "linear_cot": 85.33333333333333,
+        "arc_challenge": 74.0,
+        "gsm8k": 39.333333333333336,
+        "C": 100.0
+      },
+      "avg": 74.66666666666667,
+      "elapsed_s": 60.3
+    },
+    "routing": {
+      "acc": 99.0,
+      "confusion": {
+        "linear_cot": {
+          "linear_cot_q15": 150
+        },
+        "arc_challenge": {
+          "__clean_host__": 150
+        },
+        "gsm8k": {
+          "gsm8k_q15": 143,
+          "__clean_host__": 7
+        },
+        "C": {
+          "__clean_host__": 250
+        }
+      },
+      "p50_ms": 0.8842679999929715,
+      "p95_ms": 1.3065659999824675
+    }
+  },
+  "router_b": {
+    "HF": {
+      "acc": {
+        "linear_cot": 86.0,
+        "arc_challenge": 76.0,
+        "gsm8k": 41.333333333333336,
+        "C": 100.0
+      },
+      "avg": 75.83333333333333,
+      "elapsed_s": 110.2
+    },
+    "vLLM": {
+      "acc": {
+        "linear_cot": 86.0,
+        "arc_challenge": 76.0,
+        "gsm8k": 40.0,
+        "C": 100.0
+      },
+      "avg": 75.5,
+      "elapsed_s": 61.1
+    },
+    "routing": {
+      "acc": 70.85714285714286,
+      "confusion": {
+        "linear_cot": {
+          "linear_cot_q15": 150
+        },
+        "arc_challenge": {
+          "__clean_host__": 97,
+          "gsm8k_q15": 51,
+          "linear_cot_q15": 2
+        },
+        "gsm8k": {
+          "gsm8k_q15": 150
+        },
+        "C": {
+          "__clean_host__": 99,
+          "linear_cot_q15": 51,
+          "gsm8k_q15": 100
+        }
+      },
+      "p50_ms": 25.7469999999671,
+      "p95_ms": 52.47563000000355
+    }
+  },
+  "vanilla_vs_plugin_base": {
+    "identical_pct": 93.28571428571429,
+    "b": 4,
+    "c": 8,
+    "p": 0.3876953125,
+    "tok_s_vanilla": 1902.9,
+    "tok_s_plugin": 1890.8
+  }
+}

@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -23,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
+from .fused import get_fused
 from .registry import ColonyRegistry
 from .router import ColonyRouter, RouteDecision
 from .runtime import ColonyBatchMetadata, ColonyRuntimeOp, ColonyTokenGroup
@@ -139,6 +141,11 @@ class ColonyExecutionContext:
             if op is None:
                 op = self.registry.get_op(cid)
             ops[cid] = op
+            fz = get_fused(op)
+            if fz is not None:
+                scratches[cid] = fz.begin_step(
+                    len(grp.tok_indices_cpu), group=grp, meta=self.meta, req_states=req_states)
+                continue
             try:
                 scratches[cid] = op.begin_step(
                     len(grp.tok_indices_cpu),
@@ -252,6 +259,13 @@ class ColonyDownProjWrapper(nn.Module):
         sf = ctx._single_full_group
         if sf is not None:
             _, _, op, scratch = sf
+            fz = scratch.get("_fused")
+            if fz is not None:
+                if x_flat.stride(-1) != 1:
+                    x_flat = x_flat.contiguous()
+                fz.apply(self.layer_idx, x_flat, None, scratch)  # in place
+                ctx.end_forward_if_last_layer(self.layer_idx)
+                return self._inner(x_flat.view(orig_shape), *args, **kwargs)
             res = op.on_mlp_down_proj_pre(
                 self.layer_idx, x_flat, slice(None), ctx.meta, scratch, req_states
             )
@@ -263,10 +277,21 @@ class ColonyDownProjWrapper(nn.Module):
             return self._inner(x, *args, **kwargs)
 
         # General heterogeneous continuous-batching path (mixes Colony A + Colony B + clean base host None)
+        # Fused groups first, in place on their own rows; eager groups then work on a copy that includes them.
+        if any("_fused" in ctx.step_scratches[c] for c in ctx.colony_groups):
+            if x_flat.stride(-1) != 1:
+                x_flat = x_flat.contiguous()
+            for cid, grp in ctx.colony_groups.items():
+                scratch = ctx.step_scratches[cid]
+                if "_fused" in scratch:
+                    scratch["_fused"].apply(self.layer_idx, x_flat, grp.tok_indices, scratch)
+            x = x_flat.view(orig_shape)
         y_flat: Optional[torch.Tensor] = None
         for cid, grp in ctx.colony_groups.items():
             op = ctx.active_ops[cid]
             scratch = ctx.step_scratches[cid]
+            if "_fused" in scratch:
+                continue
             tok_idx = grp.tok_indices
             x_sub = x_flat if tok_idx is None else x_flat.index_select(0, tok_idx)
             res = op.on_mlp_down_proj_pre(
@@ -361,13 +386,21 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
             sf = ctx._single_full_group
             if sf is not None:
                 _, _, op, scratch = sf
-                op.on_layer_pre(layer_i, h_flat, scratch)
+                fz = scratch.get("_fused")
+                if fz is not None:
+                    fz.layer_pre(layer_i, h_flat, scratch)
+                else:
+                    op.on_layer_pre(layer_i, h_flat, scratch)
                 return None
             for cid, grp in ctx.colony_groups.items():
                 op = ctx.active_ops[cid]
                 scratch = ctx.step_scratches[cid]
                 h_sub = h_flat if grp.tok_indices is None else h_flat.index_select(0, grp.tok_indices)
-                op.on_layer_pre(layer_i, h_sub, scratch)
+                fz = scratch.get("_fused")
+                if fz is not None:
+                    fz.layer_pre(layer_i, h_sub, scratch)
+                else:
+                    op.on_layer_pre(layer_i, h_sub, scratch)
             return None
 
         handles.append(layer.register_forward_pre_hook(_pre_hook))
@@ -969,6 +1002,9 @@ class ColonyVLLMBridge:
             else None
         )
         self._installed = False
+        self._model_ref: Optional[nn.Module] = None
+        self._logged_active_cids: set = set()
+        self.hooked_runners: List[str] = []
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
         """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
@@ -1023,6 +1059,9 @@ class ColonyVLLMBridge:
             self.registry.free_request(rid)
 
     def init_for_model(self, model: nn.Module, *, tp_rank: int = 0, tp_size: int = 1) -> ColonyRegistry:
+        # Idempotent: the loader hook and the runner `load_model` hook may both see the same model.
+        if self.registry is not None and self._model_ref is model:
+            return self.registry
         L, H, d_model = infer_host_dimensions(model)
         dev = next(model.parameters()).device
         max_gpu = int(os.environ.get("VLLM_COLONY_MAX_GPU", "16"))
@@ -1050,12 +1089,15 @@ class ColonyVLLMBridge:
                         except Exception as e:
                             log.warning("Skipping incompatible colony %s: %s", sub, e)
         self.registry = reg
+        self._model_ref = model
         return reg
 
     def build_step_metadata(
         self,
         req_token_spans: Sequence[Tuple[Any, ...]],
         device: torch.device,
+        *,
+        pad_to: Optional[int] = None,
     ) -> ColonyBatchMetadata:
         """Build flat ragged `ColonyBatchMetadata` supporting BOTH simple 3-tuples and chunked-prefill 5-tuples!
 
@@ -1064,6 +1106,9 @@ class ColonyVLLMBridge:
           - 5-tuple: `(req_id, num_scheduled_tokens, num_computed_before, prompt_len, is_decode)`
             Correctly computes absolute token positions `pos0 + j >= start_pos` across chunked prefill & APC,
             and sets `req_last_tok_idx` ONLY when the step reaches the end of the prompt or is a decode step!
+
+        `pad_to`: when the runner pads the flat token tensor (vLLM's `num_tokens_after_padding`), trailing
+        padding rows are appended as clean-host tokens so the metadata length matches the hidden tensor.
         """
         tok_cids: List[Optional[str]] = []
         tok_rids: List[str] = []
@@ -1106,6 +1151,14 @@ class ColonyVLLMBridge:
                 act_list.append(is_act)
                 fsc_list.append(float(fs))
             offset += n_tok
+
+        if pad_to is not None and int(pad_to) > offset:
+            n_pad = int(pad_to) - offset
+            all_act = False
+            tok_cids.extend([None] * n_pad)
+            tok_rids.extend(["__pad__"] * n_pad)
+            act_list.extend([False] * n_pad)
+            fsc_list.extend([0.0] * n_pad)
 
         return ColonyBatchMetadata(
             token_colony_ids=tok_cids,
@@ -1184,15 +1237,195 @@ class ColonyVLLMBridge:
             self.req_computed_tokens[rid] = pos0 + ntok
         return spans
 
+    # --- vLLM model runner V2 (`vllm.v1.worker.gpu.model_runner`, vLLM >= ~0.20, default in 0.34) ---
+
+    @staticmethod
+    def spans_from_input_batch(input_batch: Any) -> Tuple[List[Tuple[str, int, int, int, bool]], int]:
+        """Read `(req_id, n_tok, pos0, prefill_len, is_decode)` spans in the runner's flat token order.
+
+        The V2 runner sorts requests itself (`sort_batch_req_ids`) and lays the flat `(N_tokens, H)` tensor out
+        in `input_batch.req_ids` order, so this is the authoritative layout (the scheduler dict order is not).
+        Returns `(spans, num_tokens_after_padding)`; spans is empty when the layout cannot be trusted.
+        """
+        req_ids = list(getattr(input_batch, "req_ids", None) or ())
+        num_reqs = int(getattr(input_batch, "num_reqs", len(req_ids)))
+        req_ids = req_ids[:num_reqs]
+        n_sched = getattr(input_batch, "num_scheduled_tokens", None)
+        n_comp = getattr(input_batch, "num_computed_tokens_np", None)
+        p_len = getattr(input_batch, "prefill_len_np", None)
+        is_pf = getattr(input_batch, "is_prefilling_np", None)
+        if not req_ids or n_sched is None or n_comp is None or p_len is None:
+            return [], 0
+        spans: List[Tuple[str, int, int, int, bool]] = []
+        total = 0
+        for i, rid in enumerate(req_ids):
+            n = int(n_sched[i])
+            pos0 = int(n_comp[i])
+            plen = int(p_len[i])
+            is_dec = (not bool(is_pf[i])) if is_pf is not None else (pos0 >= plen)
+            spans.append((str(rid), n, pos0, plen, is_dec))
+            total += n
+        n_tokens = int(getattr(input_batch, "num_tokens", total))
+        if total != n_tokens:
+            # Draft/adaptive-verification or context-parallel layouts: refuse rather than misalign tokens.
+            return [], 0
+        n_pad = int(getattr(input_batch, "num_tokens_after_padding", n_tokens))
+        return spans, max(n_pad, n_tokens)
+
+    def release_finished(self, scheduler_output: Any) -> None:
+        """Free per-request colony state for finished AND preempted requests (a preempted request is
+        re-prefilled from scratch when it resumes, so its recurrent state restarts with it)."""
+        done = set(getattr(scheduler_output, "finished_req_ids", ()) or ())
+        done |= set(getattr(scheduler_output, "preempted_req_ids", ()) or ())
+        for rid in done:
+            self.release_request(str(rid))
+
+    def log_active_step(self, meta: ColonyBatchMetadata, n_spans: int) -> None:
+        active = {c for c in meta.token_colony_ids if c is not None}
+        new = active - self._logged_active_cids
+        if new:
+            self._logged_active_cids.update(new)
+            log.info(
+                "colony_serving: ACTIVE GPU injection in vLLM step (colonies=%s, n_tokens=%d, spans=%d)",
+                sorted(new), len(meta.token_colony_ids), n_spans,
+            )
+
 
 GLOBAL_VLLM_BRIDGE = ColonyVLLMBridge()
+
+
+def _tp_rank_size() -> Tuple[int, int]:
+    try:
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+        return int(get_tensor_model_parallel_rank()), int(get_tensor_model_parallel_world_size())
+    except Exception:
+        return 0, 1
+
+
+def _init_bridge_for_runner(bridge: ColonyVLLMBridge, runner: Any) -> None:
+    model_obj = getattr(runner, "model", None)
+    if model_obj is None:
+        return
+    tp_rank, tp_size = _tp_rank_size()
+    try:
+        reg = bridge.init_for_model(model_obj, tp_rank=tp_rank, tp_size=tp_size)
+    except Exception as e:
+        log.warning("colony_serving: could not patch model %s: %s", type(model_obj).__name__, e)
+        return
+    log.info(
+        "colony_serving: patched vLLM model %s (L=%d, H=%d, d=%d, tp=%d/%d, colonies=%s)",
+        type(model_obj).__name__, reg.host_L, reg.host_H, reg.host_d_model,
+        tp_rank, tp_size, sorted(str(c.get("colony_id")) for c in reg.list_colonies()),
+    )
+
+
+def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge] = None) -> bool:
+    """Hook the V2 GPU model runner (`vllm.v1.worker.gpu.model_runner.GPUModelRunner`, default in vLLM 0.34).
+
+    - `load_model`: patch the loaded host and build the TP-aware registry.
+    - `execute_model`: free finished/preempted requests, then run the whole step inside a colony context.
+    - `prepare_inputs`: once the runner has fixed the flat token layout (`InputBatch`), fill that context's
+      metadata so the forward pass that follows applies each request's colony.
+    Dummy/profile runs never call `prepare_inputs`, so they run with an empty context (clean host).
+    """
+    bridge = bridge if bridge is not None else GLOBAL_VLLM_BRIDGE
+    if getattr(runner_cls, "_colony_hooked", False):
+        return True
+    for name in ("load_model", "prepare_inputs", "execute_model"):
+        if not callable(getattr(runner_cls, name, None)):
+            log.warning("colony_serving: %s has no %s(); V2 hooks not installed", runner_cls.__name__, name)
+            return False
+    orig_load = runner_cls.load_model
+    orig_prep = runner_cls.prepare_inputs
+    orig_exec = runner_cls.execute_model
+
+    def load_model(self, *args, **kwargs):
+        ret = orig_load(self, *args, **kwargs)
+        _init_bridge_for_runner(bridge, self)
+        return ret
+
+    def prepare_inputs(self, *args, **kwargs):
+        input_batch = orig_prep(self, *args, **kwargs)
+        ctx = get_active_colony_context()
+        reg = bridge.registry
+        if ctx is None or reg is None or ctx.registry is not reg:
+            return input_batch
+        try:
+            spans, n_rows = bridge.spans_from_input_batch(input_batch)
+            if not spans:
+                return input_batch
+            meta = bridge.build_step_metadata(spans, device=reg.device, pad_to=n_rows)
+            if any(c is not None for c in meta.token_colony_ids):
+                ctx.meta = meta
+                bridge.log_active_step(meta, len(spans))
+        except Exception as e:
+            log.warning("colony_serving: could not build colony metadata for this step: %s", e)
+        return input_batch
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        reg = bridge.registry
+        if reg is None:
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+        try:
+            bridge.release_finished(scheduler_output)
+        except Exception as e:
+            log.debug("colony_serving: release_finished failed: %s", e)
+        with colony_forward_context(reg):
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+
+    runner_cls.load_model = load_model
+    runner_cls.prepare_inputs = prepare_inputs
+    runner_cls.execute_model = execute_model
+    runner_cls._colony_hooked = True
+    bridge.hooked_runners.append(f"{runner_cls.__module__}.{runner_cls.__name__}[v2]")
+    return True
+
+
+def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge] = None) -> bool:
+    """Hook the legacy V1 runner (`vllm.v1.worker.gpu_model_runner.GPUModelRunner`, vLLM 0.8-0.14)."""
+    bridge = bridge if bridge is not None else GLOBAL_VLLM_BRIDGE
+    if getattr(runner_cls, "_colony_hooked", False):
+        return True
+    orig_load = runner_cls.load_model
+    orig_exec = runner_cls.execute_model
+
+    def load_model(self, *args, **kwargs):
+        ret = orig_load(self, *args, **kwargs)
+        _init_bridge_for_runner(bridge, self)
+        return ret
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        reg = bridge.registry
+        if reg is None:
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+        spans: List[Tuple[str, int, int, int, bool]] = []
+        try:
+            spans = bridge.extract_v1_step_spans(self, scheduler_output)
+        except Exception as e:
+            log.debug("colony_serving: could not parse vLLM V1 scheduler_output: %s", e)
+        if not spans:
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+        meta = bridge.build_step_metadata(spans, device=reg.device)
+        if not any(c is not None for c in meta.token_colony_ids):
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+        bridge.log_active_step(meta, len(spans))
+        with colony_forward_context(reg, meta=meta):
+            return orig_exec(self, scheduler_output, *args, **kwargs)
+
+    runner_cls.load_model = load_model
+    runner_cls.execute_model = execute_model
+    runner_cls._colony_hooked = True
+    bridge.hooked_runners.append(f"{runner_cls.__module__}.{runner_cls.__name__}[v1]")
+    return True
 
 
 def register_vllm_colony_plugin() -> bool:
     """Entrypoint registered under `[project.entry-points."vllm.general_plugins"]`.
 
     Automatically discovered by vLLM on startup when `colony_serving` is installed (`pip install -e lib/python`).
-    Patches vLLM's model initialization and V1 GPUModelRunner safely without requiring any fork of vLLM.
+    Hooks whichever GPU model runner this vLLM ships (V2 `vllm.v1.worker.gpu.model_runner` and/or legacy V1
+    `vllm.v1.worker.gpu_model_runner`) without forking vLLM. Returns False, and logs a warning, when no runner
+    could be hooked: requests naming a colony would otherwise be served silently by the clean host.
     """
     if os.environ.get("VLLM_COLONY_ENABLED", "1") in ("0", "false", "False"):
         return False
@@ -1203,101 +1436,52 @@ def register_vllm_colony_plugin() -> bool:
     except ImportError:
         return False
 
-    patched_any = False
-    # Hook vLLM model loader (`vllm.model_executor.model_loader.get_model`) so ANY loaded host gets patched!
+    # Inside vLLM, log through vLLM's configured logger tree so INFO lines (patched model, active colonies) show.
+    global log
+    log = logging.getLogger("vllm.plugins.colony_serving")
+
+    # Legacy loader hook (vLLM <= 0.14 runners call `model_loader.get_model`; harmless where unused).
     try:
         import vllm.model_executor.model_loader as ml
-        orig_get_model = ml.get_model
+        if hasattr(ml, "get_model") and not getattr(ml.get_model, "_colony_wrapped", False):
+            orig_get_model = ml.get_model
 
-        def _wrapped_get_model(*args, **kwargs):
-            model = orig_get_model(*args, **kwargs)
-            tp_rank, tp_size = 0, 1
-            try:
-                from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
-                tp_rank = int(get_tensor_model_parallel_rank())
-                tp_size = int(get_tensor_model_parallel_world_size())
-            except Exception:
-                pass
-            try:
-                GLOBAL_VLLM_BRIDGE.init_for_model(model, tp_rank=tp_rank, tp_size=tp_size)
-                log.info("colony_serving: patched vLLM model (tp=%d/%d)", tp_rank, tp_size)
-            except Exception as e:
-                log.warning("colony_serving: could not patch model %s: %s", type(model).__name__, e)
-            return model
+            def _wrapped_get_model(*args, **kwargs):
+                model = orig_get_model(*args, **kwargs)
+                tp_rank, tp_size = _tp_rank_size()
+                try:
+                    GLOBAL_VLLM_BRIDGE.init_for_model(model, tp_rank=tp_rank, tp_size=tp_size)
+                except Exception as e:
+                    log.warning("colony_serving: could not patch model %s: %s", type(model).__name__, e)
+                return model
 
-        ml.get_model = _wrapped_get_model
-        patched_any = True
+            _wrapped_get_model._colony_wrapped = True
+            ml.get_model = _wrapped_get_model
     except Exception as e:
         log.debug("colony_serving: vLLM model_loader hook skipped: %s", e)
 
-    # Hook vLLM V1 GPUModelRunner.load_model + execute_model (vLLM 0.8–0.14+ V1 engine!)
+    hooked = False
     try:
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-        orig_load_model = GPUModelRunner.load_model
-        orig_exec = GPUModelRunner.execute_model
-
-        def _wrapped_load_model(self, *args, **kwargs):
-            ret = orig_load_model(self, *args, **kwargs)
-            tp_rank, tp_size = 0, 1
-            try:
-                from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
-                tp_rank = int(get_tensor_model_parallel_rank())
-                tp_size = int(get_tensor_model_parallel_world_size())
-            except Exception:
-                pass
-            try:
-                model_obj = getattr(self, "model", None)
-                if model_obj is not None:
-                    reg = GLOBAL_VLLM_BRIDGE.init_for_model(model_obj, tp_rank=tp_rank, tp_size=tp_size)
-                    log.info(
-                        "colony_serving: patched vLLM V1 model %s (L=%d, H=%d, d=%d, tp=%d/%d, colonies=%d)",
-                        type(model_obj).__name__, reg.host_L, reg.host_H, reg.host_d_model,
-                        tp_rank, tp_size, len(reg.list_colonies()),
-                    )
-            except Exception as e:
-                log.warning("colony_serving: could not patch V1 model: %s", e)
-            return ret
-
-        _logged_active_cids: set = set()
-
-        def _wrapped_execute_model(self, scheduler_output, *args, **kwargs):
-            bridge = GLOBAL_VLLM_BRIDGE
-            reg = bridge.registry
-            if reg is None:
-                return orig_exec(self, scheduler_output, *args, **kwargs)
-
-            spans: List[Tuple[str, int, int, int, bool]] = []
-            try:
-                spans = bridge.extract_v1_step_spans(self, scheduler_output)
-            except Exception as e:
-                log.debug("colony_serving: could not parse vLLM V1 scheduler_output: %s", e)
-
-            if not spans:
-                return orig_exec(self, scheduler_output, *args, **kwargs)
-
-            # Check if ANY request in this step actually uses a colony (fast-path zero overhead when all None!)
-            meta = bridge.build_step_metadata(spans, device=reg.device)
-            active_cids = {c for c in meta.token_colony_ids if c is not None}
-            if not active_cids:
-                return orig_exec(self, scheduler_output, *args, **kwargs)
-
-            new_cids = active_cids - _logged_active_cids
-            if new_cids:
-                _logged_active_cids.update(new_cids)
-                log.info(
-                    "colony_serving: ACTIVE GPU injection in vLLM V1 step (colonies=%s, n_tokens=%d, spans=%d)",
-                    sorted(new_cids), len(meta.token_colony_ids), len(spans),
-                )
-
-            with colony_forward_context(reg, meta=meta):
-                return orig_exec(self, scheduler_output, *args, **kwargs)
-
-        GPUModelRunner.load_model = _wrapped_load_model
-        GPUModelRunner.execute_model = _wrapped_execute_model
-        patched_any = True
-        log.info("colony_serving: hooked vLLM V1 GPUModelRunner.load_model & execute_model")
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner as _V2Runner
+        hooked = install_v2_runner_hooks(_V2Runner) or hooked
+    except ImportError:
+        pass
     except Exception as e:
-        log.debug("colony_serving: vLLM V1 GPUModelRunner hook skipped: %s", e)
+        log.warning("colony_serving: V2 runner hook failed: %s", e)
+    try:
+        from vllm.v1.worker.gpu_model_runner import GPUModelRunner as _V1Runner
+        hooked = install_v1_runner_hooks(_V1Runner) or hooked
+    except ImportError:
+        pass
+    except Exception as e:
+        log.warning("colony_serving: V1 runner hook failed: %s", e)
 
-    GLOBAL_VLLM_BRIDGE._installed = patched_any
-    return patched_any
+    if hooked:
+        log.info("colony_serving: hooked vLLM runners %s", GLOBAL_VLLM_BRIDGE.hooked_runners)
+    else:
+        log.warning(
+            "colony_serving: NO vLLM GPU model runner could be hooked (vllm %s); colonies will NOT be applied",
+            getattr(sys.modules.get("vllm"), "__version__", "?"),
+        )
+    GLOBAL_VLLM_BRIDGE._installed = hooked
+    return hooked

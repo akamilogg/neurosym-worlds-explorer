@@ -342,7 +342,11 @@ class ColonyRegistry:
     def free_request(self, req_id: str) -> None:
         with self._lock:
             self._req_states.pop(req_id, None)
-            self._req_colony.pop(req_id, None)
+            cid = self._req_colony.pop(req_id, None)
+            op = self._gpu_lru.get(cid) if cid is not None else None
+            fz = getattr(op, "_fused_stack", None) if op is not None else None
+            if fz:
+                fz.release(req_id)
 
     def list_colonies(self) -> List[Dict[str, Any]]:
         with self._lock:

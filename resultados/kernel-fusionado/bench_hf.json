@@ -1,0 +1,148 @@
+{
+ "host": "/mnt/e/neurosym-models/qwen15",
+ "dims": [
+  28,
+  8960,
+  1536
+ ],
+ "new": 48,
+ "reps": 5,
+ "gpu": "NVIDIA GeForce RTX 3080 Ti",
+ "results": {
+  "1": {
+   "host": {
+    "ms_step": 55.99,
+    "prefill_ms": 71.1,
+    "launches": 1293.0
+   },
+   "linear_cot_q15|eager": {
+    "ms_step": 86.82,
+    "prefill_ms": 78.4,
+    "launches": 2330.0,
+    "overhead_pct": 55.1
+   },
+   "linear_cot_q15|fused": {
+    "ms_step": 69.2,
+    "prefill_ms": 78.7,
+    "launches": 1393.0,
+    "overhead_pct": 23.6
+   },
+   "linear_cot_q15|vector": {
+    "ms_step": 51.76,
+    "prefill_ms": 50.3,
+    "overhead_pct": -7.6
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|eager": {
+    "ms_step": 171.94,
+    "prefill_ms": 140.3,
+    "launches": 4489.0,
+    "overhead_pct": 207.1
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|fused": {
+    "ms_step": 58.76,
+    "prefill_ms": 46.7,
+    "launches": 1393.0,
+    "overhead_pct": 4.9
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|vector": {
+    "ms_step": 60.95,
+    "prefill_ms": 60.9,
+    "overhead_pct": 8.9
+   }
+  },
+  "16": {
+   "host": {
+    "ms_step": 52.44,
+    "prefill_ms": 76.2,
+    "launches": 1270.0
+   },
+   "linear_cot_q15|eager": {
+    "ms_step": 93.06,
+    "prefill_ms": 128.8,
+    "launches": 2338.0,
+    "overhead_pct": 77.5
+   },
+   "linear_cot_q15|fused": {
+    "ms_step": 64.08,
+    "prefill_ms": 70.6,
+    "launches": 1370.0,
+    "overhead_pct": 22.2
+   },
+   "linear_cot_q15|vector": {
+    "ms_step": 51.99,
+    "prefill_ms": 67.9,
+    "overhead_pct": -0.9
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|eager": {
+    "ms_step": 170.23,
+    "prefill_ms": 148.7,
+    "launches": 4559.0,
+    "overhead_pct": 224.6
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|fused": {
+    "ms_step": 58.97,
+    "prefill_ms": 81.6,
+    "launches": 1370.0,
+    "overhead_pct": 12.5
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|vector": {
+    "ms_step": 61.27,
+    "prefill_ms": 73.1,
+    "overhead_pct": 16.8
+   }
+  },
+  "64": {
+   "host": {
+    "ms_step": 44.95,
+    "prefill_ms": 228.0,
+    "launches": 1242.0
+   },
+   "linear_cot_q15|eager": {
+    "ms_step": 95.49,
+    "prefill_ms": 257.7,
+    "launches": 2406.0,
+    "overhead_pct": 112.5
+   },
+   "linear_cot_q15|fused": {
+    "ms_step": 62.18,
+    "prefill_ms": 223.5,
+    "launches": 1342.0,
+    "overhead_pct": 38.3
+   },
+   "linear_cot_q15|vector": {
+    "ms_step": 63.33,
+    "prefill_ms": 231.0,
+    "overhead_pct": 40.9
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|eager": {
+    "ms_step": 180.96,
+    "prefill_ms": 286.7,
+    "launches": 4819.0,
+    "overhead_pct": 302.6
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|fused": {
+    "ms_step": 65.89,
+    "prefill_ms": 258.9,
+    "launches": 1370.0,
+    "overhead_pct": 46.6
+   },
+   "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15|vector": {
+    "ms_step": 54.17,
+    "prefill_ms": 229.6,
+    "overhead_pct": 20.5
+   }
+  }
+ },
+ "parity": {
+  "linear_cot_q15": {
+   "identical": "27/32",
+   "mean_common_prefix": 0.954,
+   "colony_changes_vs_host": "30/32"
+  },
+  "gsm8k_r1_q15+gsm8k_r2_q15+gsm8k_r3_q15": {
+   "identical": "22/32",
+   "mean_common_prefix": 0.962,
+   "colony_changes_vs_host": "28/32"
+  }
+ }
+}
