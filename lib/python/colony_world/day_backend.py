@@ -91,6 +91,14 @@ def _vllm_gpu_mem_util(dev=None) -> float:
 def _shutdown_vllm(llm):
     """Release 100% of vLLM GPU memory cleanly before resuming PyTorch Trace/Sleep."""
     try:
+        # V1 multiprocess engine: shutting the EngineCore child down returns ALL of its GPU memory (in WSL an
+        # in-process engine never does).
+        core = getattr(getattr(llm, "llm_engine", None), "engine_core", None)
+        if core is not None and hasattr(core, "shutdown"):
+            core.shutdown()
+    except Exception:
+        pass
+    try:
         from vllm.distributed.parallel_state import destroy_model_parallel
         destroy_model_parallel()
     except Exception:
@@ -116,7 +124,8 @@ class VLLMResidentSession:
     """
 
     def __init__(self, model_path: str, dtype: str = "bfloat16", max_model_len: int = 2048,
-                 gpu_memory_utilization: float = None, enforce_eager: bool = False, log=None):
+                 gpu_memory_utilization: float = None, enforce_eager: bool = False, log=None,
+                 max_num_batched_tokens: int = None, max_num_seqs: int = None):
         import os
         if sys.platform != "win32":
             # Prevent Windows repo-local `runs/.triton` or `CC=...tcc.exe` from leaking into spawned vLLM workers
@@ -135,7 +144,9 @@ class VLLMResidentSession:
                 model=self.model_path,
                 dtype=dtype,
                 max_model_len=max_model_len,
-                max_num_batched_tokens=max(int(max_model_len), 2048),
+                max_num_batched_tokens=(int(max_num_batched_tokens) if max_num_batched_tokens
+                                        else max(int(max_model_len), 2048)),
+                **({"max_num_seqs": int(max_num_seqs)} if max_num_seqs else {}),
                 gpu_memory_utilization=util,
                 enforce_eager=enforce_eager,
                 trust_remote_code=False,

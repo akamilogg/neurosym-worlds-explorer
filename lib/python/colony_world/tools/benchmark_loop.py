@@ -381,13 +381,15 @@ def resolve_resume_checkpoints(spec: str) -> list:
 
 def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list, cache_dir: Path, log,
                           day_backend: str = "hf", vllm_teacher_url: str = "", vllm_teacher_model: str = "",
-                          needed_slices: dict = None):
+                          needed_slices: dict = None, gen_backend: str = "hf"):
     """Pre-generate & cache greedy teacher traces BEFORE loading the student host (zero VRAM contention!).
 
     Supports in-process vLLM (10x-100x faster on Linux RTX 3090/3080Ti), remote/WSL2 vLLM HTTP server,
     and VRAM-aware bf16 HuggingFace fallback.
     When `needed_slices` is given (`{(b_name, sl0, sl1): tasks_slice}`), generates & caches ONLY those exact
     slices (keyed by `(b_name, sl0, sl1)`) instead of the entire life pool.
+    `gen_backend == "vllm"`: always the in-process vLLM path (3B included) with vLLM's EngineCore in a child process,
+    whose shutdown returns all GPU memory before the student host is loaded.
     """
     if not teacher_spec:
         return {}
@@ -464,8 +466,16 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
 
         # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 -> Continuous Batching; skip >=3B teachers on <=16GB)
         is_large = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
-        if day_backend == "vllm" and not (is_large and (prof["offload_3b"] or prof["vram_gb"] < 16.0)):
-            with VLLMResidentSession(t_path, dtype="bfloat16", enforce_eager=is_large, log=log) as vsess:
+        use_gen_vllm = (gen_backend == "vllm")
+        if use_gen_vllm or (day_backend == "vllm" and not (is_large and (prof["offload_3b"] or prof["vram_gb"] < 16.0))):
+            vs_kw = {}
+            if use_gen_vllm:
+                os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
+                free_b, total_b = torch.cuda.mem_get_info()
+                # 3B bf16 on 8 GB: settings measured to fit (util 0.86, 1152-token steps, 32 sequences)
+                vs_kw = dict(gpu_memory_utilization=max(0.3, min(0.9, (free_b - 0.05 * 2**30) / total_b)),
+                             max_model_len=1152, max_num_batched_tokens=1152, max_num_seqs=32)
+            with VLLMResidentSession(t_path, dtype="bfloat16", enforce_eager=is_large, log=log, **vs_kw) as vsess:
                 for out_key, b_name, tasks, c_file, c_stem in missing:
                     tb = time.time()
                     max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
@@ -587,7 +597,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0, max_bifs_per_100=0.0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
                       day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None,
-                      stack_budget="shared", stack_cap_max=2.5, discovered_only=False, day_hook=None):
+                      stack_budget="shared", stack_cap_max=2.5, discovered_only=False, day_hook=None,
+                      gen_engine=None):
     """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
 
     `day_hook` (optional, caller-owned) replaces the live MultiColonySinglePassHook for every HF generation and
@@ -604,6 +615,10 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
       - `day_backend == "vllm_http"` (remote/WSL2 vLLM server): works even from Windows; accelerates stack=0 Day
         AND offloads unhooked teacher dialect projection on EVERY round (even when stack >= 1)!
       - `day_backend in ("hf", "compile")`: length-bucketed bf16 HF + batched margins (+ torch.compile on Linux).
+      - `gen_engine` (ColonyVLLMEngine, `--gen-backend vllm`): greedy, samples and teacher projections WITH the stack
+        in vLLM; then the engine is released and every margin is scored in HF exactly as on the HF path. Projections
+        are generated for every greedy failure the teacher solved and kept only for questions still unresolved
+        after on-policy scoring, which selects the same candidates as the HF order (score, then project).
     """
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     tok.padding_side = "left"
@@ -643,7 +658,15 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         # 1. Greedy pass@1 with current stack active (keep exact generated token IDs!)
         refs = [None] * len(tasks)
         n_greedy, n_disc = 0, 0
-        if vllm_sess is not None:
+        if gen_engine is not None:
+            g_outs = gen_engine.generate(list(zip(enc, starts_rel)), stack_members, n=1, temperature=0.0,
+                                         max_tokens=max_nt, eos_id=im_end)
+            for qi, comp_list in enumerate(g_outs):
+                seq, hit_eos, txt = comp_list[0]
+                if hit_eos and verify_answer(txt, tasks[qi]["answer"], tasks[qi]["verifier"]):
+                    n_greedy += 1
+                    refs[qi] = seq
+        elif vllm_sess is not None:
             g_outs = vllm_sess.generate_from_token_ids(enc, max_new_tokens=max_nt, eos_token_id=im_end,
                                                        n=1, temperature=0.0, seed=seed)
             for qi, comp_list in enumerate(g_outs):
@@ -678,11 +701,17 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         verified_onpolicy = []  # (qi, seq)
         hits_by_q = {}
         if do_onpolicy and samples > 0 and fail_qs:
-            if vllm_sess is not None:
-                s_outs = vllm_sess.generate_from_token_ids(
-                    [enc[qi] for qi in fail_qs], max_new_tokens=max_nt, eos_token_id=im_end,
-                    n=samples, temperature=temperature, top_p=0.95, seed=seed + 11,
-                )
+            if vllm_sess is not None or gen_engine is not None:
+                if gen_engine is not None:
+                    s_outs = gen_engine.generate(
+                        [(enc[qi], starts_rel[qi]) for qi in fail_qs], stack_members, n=samples,
+                        temperature=temperature, top_p=0.95, max_tokens=max_nt, seed=seed + 11, eos_id=im_end,
+                    )
+                else:
+                    s_outs = vllm_sess.generate_from_token_ids(
+                        [enc[qi] for qi in fail_qs], max_new_tokens=max_nt, eos_token_id=im_end,
+                        n=samples, temperature=temperature, top_p=0.95, seed=seed + 11,
+                    )
                 for qi, comp_list in zip(fail_qs, s_outs):
                     t = tasks[qi]
                     seen_s, n_hits_clean = set(), 0
@@ -784,7 +813,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
             t_by_q = {r["q"]: r for r in teacher_rows if r.get("ok") and r.get("text")}
             # When using in-process vLLM, project all greedy-failed questions that weren't cleanly hit on-policy
             # (or if HF is already on GPU, score on-policy margins first so we skip already-solved qs!)
-            if vllm_sess is None and verified_onpolicy:
+            if vllm_sess is None and gen_engine is None and verified_onpolicy:
                 m_items = [(enc[qi], seq, starts_rel[qi]) for qi, seq in verified_onpolicy]
                 ms_list = _token_margins_live_batch(model, m_items, pad_id, dev, hook=hook, batch_size=prof["margin_bs"])
                 cands_by_q = {}
@@ -827,7 +856,28 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                         cand_pool_teacher.append((qi, raw_seq, "raw"))
 
                 if teacher_mode != "raw":
-                    if vllm_sess is not None:
+                    if gen_engine is not None:
+                        # Projections are generated by the clean host (no stack), as on the HF path.
+                        p_in = [(rew_enc[qi], 0) for qi in rem_qs]
+                        gr_outs = gen_engine.generate(p_in, None, n=1, temperature=0.0, max_tokens=max_nt,
+                                                      eos_id=im_end)
+                        sp_outs = (
+                            gen_engine.generate(p_in, None, n=proj_samples, temperature=0.6, top_p=0.95,
+                                                max_tokens=max_nt, seed=seed + 7777, eos_id=im_end)
+                            if proj_samples > 0 else [[] for _ in rem_qs]
+                        )
+                        for qi, gl, sl in zip(rem_qs, gr_outs, sp_outs):
+                            t, seen_s = tasks[qi], set()
+                            for seq, hit_eos, txt in list(gl) + list(sl):
+                                if not hit_eos:
+                                    continue
+                                key = tuple(seq)
+                                if key in seen_s:
+                                    continue
+                                seen_s.add(key)
+                                if verify_answer(txt, t["answer"], t["verifier"]):
+                                    cand_pool_teacher.append((qi, seq, "proj"))
+                    elif vllm_sess is not None:
                         p_ids = [rew_enc[qi] for qi in rem_qs]
                         gr_outs = vllm_sess.generate_from_token_ids(
                             p_ids, max_new_tokens=max_nt, eos_token_id=im_end, n=1, temperature=0.0, seed=seed + 77,
@@ -933,6 +983,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                                 log(f"    [Day proj] {done_p}/{len(rem_ordered)} teacher qs ({len(cand_pool_teacher)} cands, {time.time()-tp0:.1f}s)")
 
         # Shut down in-process vLLM & bring PyTorch student back to GPU for exact batched margin scoring
+        if gen_engine is not None:
+            gen_engine.release()
         if vllm_sess is not None:
             vllm_sess.close()
             vllm_sess = None
@@ -979,6 +1031,8 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                 else:
                     n_teacher_raw += 1
     finally:
+        if gen_engine is not None:
+            gen_engine.release()
         if vllm_sess is not None:
             vllm_sess.close()
         if offloaded_student:
@@ -1125,7 +1179,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
         if cur:
             batches.append(cur)
 
-        for b_i, b_idxs in enumerate(batches):
+        def _trace_batch(b_i, b_idxs):
+            nonlocal tot_kept, tot_bifs
             B = len(b_idxs)
             mx = max(len(full_ids[qi]) for qi in b_idxs)
             inp = torch.full((B, mx), pad_id, dtype=torch.long, device=dev)
@@ -1268,6 +1323,30 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                 del deltas, norms, down_in
                 if dev.type == "cuda" and ((b_i + 1) % 8 == 0 or mx > TRACE_ROW_TOKENS):
                     torch.cuda.empty_cache()
+
+        # A batch that does not fit in the GPU is split in two and retried: rows never interact, so the traced
+        # quantities are the same; only peak memory changes.
+        pending, b_i, n_splits = list(batches), 0, 0
+        while pending:
+            b_idxs = pending.pop(0)
+            snap = ([len(per_q[qi]) for qi in b_idxs], tot_kept, tot_bifs)
+            try:
+                _trace_batch(b_i, b_idxs)
+            except RuntimeError as e:
+                if 'out of memory' not in str(e).lower() or len(b_idxs) == 1:
+                    raise
+                for qi, n0 in zip(b_idxs, snap[0]):
+                    del per_q[qi][n0:]
+                tot_kept, tot_bifs = snap[1], snap[2]
+                h = len(b_idxs) // 2
+                pending[:0] = [b_idxs[:h], b_idxs[h:]]
+                n_splits += 1
+                gc.collect()
+                torch.cuda.empty_cache()
+                continue
+            b_i += 1
+        if n_splits:
+            print(f'    [Trace] {n_splits} batch(es) split in two after CUDA OOM', flush=True)
     finally:
         if stack_hook is not None:
             stack_hook.close()
@@ -1423,8 +1502,33 @@ def _mcnemar_exact_p(rescued: int, damaged: int) -> float:
     return float(min(1.0, 2.0 * tail))
 
 
+def _eval_suite_vllm(engine, plain, im_end, bench_map, split, stack_members, early_abort_target, return_vec):
+    """eval_suite through ColonyVLLMEngine: same order, early-abort gate and outputs as the HF path."""
+    out, vecs = {}, {}
+    names = list(bench_map.keys())
+    if early_abort_target is not None and early_abort_target[0] in bench_map:
+        t_name = early_abort_target[0]
+        names = [t_name] + [n for n in names if n != t_name]
+    for name in names:
+        ts = bench_map[name][split]
+        ok, _, lens, _ = engine.greedy_bench(ts, plain, stack_members, im_end)
+        n_ok = int(ok.sum())
+        pct = round(100.0 * n_ok / max(len(ts), 1), 2)
+        out[name] = dict(right=n_ok, n=len(ts), pct=pct, avg_len=round(sum(lens) / max(len(lens), 1), 1))
+        if return_vec:
+            vecs[name] = ok.cpu().tolist()
+        if early_abort_target is not None and name == early_abort_target[0]:
+            min_pct = float(early_abort_target[1])
+            strict = bool(early_abort_target[2]) if len(early_abort_target) >= 3 else False
+            failed = (pct <= min_pct + 1e-6) if strict else (pct < min_pct - 1e-6)
+            if failed:
+                return None
+    return (out, vecs) if return_vec else out
+
+
 def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, beta, layers,
-               early_abort_target=None, return_vec=False, stack_budget="shared", stack_cap_max=2.5, hook=None):
+               early_abort_target=None, return_vec=False, stack_budget="shared", stack_cap_max=2.5, hook=None,
+               engine=None):
     """Evaluate `Qwen + stack` across all benchmarks in `bench_map` on `split` ('holdout' or 'reserved').
 
     When `early_abort_target=(target_name, min_pct)` or `(target_name, min_pct, strict)` is supplied,
@@ -1435,7 +1539,14 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
 
     `hook` (optional) replaces the live stack with any arm/disarm hook (e.g. the stack's mean write vector,
     ConstantWriteHook); the caller keeps ownership and closes it.
+    `engine` (optional ColonyVLLMEngine): free greedy generation of `Qwen + stack_members` in vLLM (same prompts,
+    start, stop and verifier); ignored when a custom `hook` is given (that path stays in HF).
     """
+    if engine is not None and hook is None:
+        return _eval_suite_vllm(engine, plain, im_end, bench_map, split, stack_members, early_abort_target,
+                                return_vec)
+    if engine is not None:
+        engine.release()
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     own_hook = hook is None
     if own_hook:
@@ -1591,6 +1702,10 @@ def main():
                     help="row offset into life splits when resuming after prior nights so new nights use strictly unseen train slices")
     ap.add_argument("--resume-holdout-offset", type=int, default=0,
                     help="row offset into holdout splits when resuming (wraps modulo split size if dataset validation is smaller)")
+    ap.add_argument("--start-round", type=int, default=1,
+                    help="skip rounds before this one (their life/holdout slices, seeds and teacher rounds are still "
+                         "counted, so round K runs exactly as in the full schedule); pair with --resume-stack holding "
+                         "the champions of the skipped rounds")
     ap.add_argument("--proj-samples", type=int, default=3,
                     help="sampled student dialect rewrites per teacher rescue (in addition to 1 greedy rewrite)")
     ap.add_argument("--day-backend", default="auto", choices=("auto", "hf", "compile", "vllm", "vllm_http"),
@@ -1636,6 +1751,14 @@ def main():
                          "forward over the prompts (cheaper)")
     ap.add_argument("--cv-confirm", action="store_true",
                     help="with --consolidate-vector, re-evaluate the accepted stack LIVE on the same holdout and log it")
+    ap.add_argument("--gen-backend", default="hf", choices=("hf", "vllm"),
+                    help="free generation backend: hf (default) or vllm = Day greedy/samples/teacher projections and "
+                         "the round-0/Consolidate/Judge evaluations run in vLLM WITH the colony stack (colony_serving "
+                         "plugin, EngineCore in a child process released before every HF phase), and the teacher "
+                         "pre-generation runs in vLLM too. Margins, Trace and Sleep stay in HF (top-down recurrence)")
+    ap.add_argument("--gen-model-path", default="",
+                    help="with --gen-backend vllm: path vLLM loads the host from (same weights as --host-model, "
+                         "e.g. a copy on a faster filesystem); default --host-model")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -1693,7 +1816,7 @@ def main():
         needed_teacher_slices = {}
         sim_occ = {}
         for r_idx, d_targets in enumerate(round_targets, start=1):
-            use_t = (not teacher_rounds_set) or (r_idx in teacher_rounds_set)
+            use_t = ((not teacher_rounds_set) or (r_idx in teacher_rounds_set)) and r_idx >= a.start_round
             for t_name in d_targets:
                 o_i = sim_occ.get(t_name, 0)
                 sim_occ[t_name] = o_i + 1
@@ -1711,7 +1834,7 @@ def main():
     teacher_traces = ensure_teacher_traces(
         teacher_spec, bench_map, all_round_benches, Path(root) / "runs" / ".teachers", log,
         day_backend=day_backend, vllm_teacher_url=a.vllm_teacher_url, vllm_teacher_model=a.vllm_teacher_model,
-        needed_slices=needed_teacher_slices,
+        needed_slices=needed_teacher_slices, gen_backend=a.gen_backend,
     )
 
     host_dt = (
@@ -1731,27 +1854,40 @@ def main():
         if not compiled_ok:
             day_backend = "hf"
 
+    gen_engine = None
+    if a.gen_backend == "vllm":
+        from colony_world.vllm_colony_engine import ColonyVLLMEngine
+        gen_engine = ColonyVLLMEngine(
+            model, dev, tok, a.gen_model_path or student_model_path, a.beta,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, log=log,
+        )
+
+    def _hf_gpu():
+        """Every HF phase (margins, Trace, Sleep, hooks, vectors) needs the host back on the GPU."""
+        if gen_engine is not None:
+            gen_engine.release()
+
     sub_path = os.path.join(root, "runs", ".substrates", "qwen05-24L-k8.pt")
     nbr, cw = graph(0, L, H, dev) if (L == 24 and H == 4864 and os.path.exists(sub_path)) else (None, None)
 
     log(f"=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP ({a.mode}, host={student_model_path.name} [{m_size_b:.2f}B, {L}L x {H}], "
         f"W={a.worlds}, ticks={a.ticks}, rounds={round_list}, always={always_list}, zs_probes={probe_list}, "
         f"stack_budget={a.stack_budget}(max={a.stack_cap_max}), sc={a.step_credit}, "
-        f"td={a.top_down}, sg_only={a.safeguard_only}, learn={a.learn}, day_backend={day_backend}, "
+        f"td={a.top_down}, sg_only={a.safeguard_only}, learn={a.learn}, day_backend={day_backend}, gen={a.gen_backend}, "
         f"dtype={str(hs['dtype']).split('.')[-1]}, attn={hs['attn_implementation']}, vram={prof['vram_gb']:.1f}GB) ===")
 
     # 2. Round 0 baseline on ALL reserved & holdout sets (clean Qwen)
     t0_b = time.time()
     base_res, base_vecs = eval_suite(
         model, tok, plain, im_end, dev, judge_map, "reserved", [], a.beta, layers, return_vec=True,
-        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
     )
     if a.fresh_holdout_slices:
         base_hold = {}
     else:
         base_hold = eval_suite(
             model, tok, plain, im_end, dev, bench_map, "holdout", [], a.beta, layers,
-            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
         )
     avg_base = round(sum(base_res[k]["pct"] for k in bench_map) / len(bench_map), 2)
     zs_avg_base = (
@@ -1788,7 +1924,7 @@ def main():
         tr_0 = time.time()
         res_0, vecs_0 = eval_suite(
             model, tok, plain, im_end, dev, judge_map, "reserved", stack, a.beta, layers, return_vec=True,
-            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
         )
         avg_r0 = round(sum(res_0[k]["pct"] for k in bench_map) / len(bench_map), 2)
         zs_r0 = (round(sum(res_0[k]["pct"] for k in probe_list) / len(probe_list), 2) if probe_list else None)
@@ -1809,7 +1945,7 @@ def main():
         if not a.fresh_holdout_slices:
             cur_hold_scores = eval_suite(
                 model, tok, plain, im_end, dev, bench_map, "holdout", stack, a.beta, layers,
-                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
             )
     else:
         cur_hold_scores = dict(base_hold)
@@ -1833,6 +1969,8 @@ def main():
         for t_name in day_targets:
             occ_by_target[t_name] = occ_counter.get(t_name, 0)
             occ_counter[t_name] = occ_by_target[t_name] + 1
+        if rnd < a.start_round:
+            continue
         prior_benches = [b for prev in round_targets[:rnd - 1] for b in prev]
         seen_earlier = [g for g in dict.fromkeys(prior_benches + always_list) if g not in day_targets]
         active_groups = list(day_targets) + seen_earlier
@@ -1907,6 +2045,7 @@ def main():
                 teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
             )
             day_hook_obj, day_hook_tag = None, ""
+            _hf_gpu()
             if stack and a.day_hook != "live":
                 hk0 = time.time()
                 if a.day_hook == "fused":
@@ -1936,6 +2075,7 @@ def main():
                     student_model_path=student_model_path, vllm_url=a.vllm_url,
                     vllm_model=a.vllm_model, log=log,
                     stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, day_hook=day_hook_obj,
+                    gen_engine=gen_engine,
                 )
                 kept_by_target[t_name] = kept_t
                 rehearsal_bank[t_name] = kept_t
@@ -1970,6 +2110,7 @@ def main():
                         train_items.append((g, t, ref, a.margin_cutoff, a.max_steps))
 
             tt0 = time.time()
+            _hf_gpu()
             rpool = trace_round_pool(
                 model, tok, plain, im_end, dev, train_items, stack, layers, a.beta, pca_k=a.pca_k,
                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
@@ -1983,6 +2124,7 @@ def main():
 
         # ---------------- SLEEP r (24L ColonyNet, W parallel worlds) ----------------
         st0 = time.time()
+        _hf_gpu()
         if prof["offload_sleep"]:
             model.to("cpu")
             gc.collect()
@@ -2068,6 +2210,7 @@ def main():
             """Mean-write-vector hook of `members` (None for an empty stack = host alone)."""
             if not members:
                 return None, None
+            _hf_gpu()
             cv = calibrate_stack_vector(
                 model, tok, plain, im_end, dev, members, cv_cal_tasks, a.beta, layers,
                 stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
@@ -2081,7 +2224,8 @@ def main():
         def _hold_eval(members, bmap, **kw):
             if not a.consolidate_vector or not members:
                 return eval_suite(model, tok, plain, im_end, dev, bmap, "holdout", members, a.beta, layers,
-                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, **kw), None
+                                  stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
+                                  **kw), None
             vh, cv = _cv_hook(members)
             try:
                 return eval_suite(model, tok, plain, im_end, dev, bmap, "holdout", members, a.beta, layers,
@@ -2207,7 +2351,7 @@ def main():
         if a.consolidate_vector and a.cv_confirm and accepted:
             ct0 = time.time()
             live = eval_suite(model, tok, plain, im_end, dev, active_bench_map, "holdout", stack, a.beta, layers,
-                              stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max)
+                              stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine)
             cv_confirm = {g: dict(vector=best_h_detail[g]["pct"], live=live[g]["pct"]) for g in active_groups}
             log(f"  [Vector confirm R{rnd} ({time.time()-ct0:.1f}s)] holdout vector -> live: " +
                 " | ".join(f"{g}: {v['vector']:.1f}% -> {v['live']:.1f}%" for g, v in cv_confirm.items()))
@@ -2216,7 +2360,7 @@ def main():
         jt0 = time.time()
         res_r, vecs_r = eval_suite(
             model, tok, plain, im_end, dev, judge_map, "reserved", stack, a.beta, layers, return_vec=True,
-            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+            stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, engine=gen_engine,
         )
         avg_r = round(sum(res_r[k]["pct"] for k in bench_map) / len(bench_map), 2)
         zs_avg_r = (
@@ -2259,6 +2403,9 @@ def main():
         ))
         json.dump(report, open(out / "benchmark_report.json", "w", encoding="utf-8"), indent=1)
 
+    if gen_engine is not None:
+        report["gen_engine_stats"] = {k: round(v, 1) for k, v in gen_engine.stats.items()}
+        gen_engine.close()
     report["total_elapsed"] = round(time.time() - t_all, 1)
     json.dump(report, open(out / "benchmark_report.json", "w", encoding="utf-8"), indent=1)
     log(f"\n=== DONE {out / 'benchmark_report.json'} in {report['total_elapsed']:.1f}s ===")
