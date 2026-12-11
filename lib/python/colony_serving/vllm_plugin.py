@@ -1004,6 +1004,7 @@ class ColonyVLLMBridge:
         self._installed = False
         self._model_ref: Optional[nn.Module] = None
         self._logged_active_cids: set = set()
+        self._warned_recompute: set = set()
         self.hooked_runners: List[str] = []
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
@@ -1136,6 +1137,14 @@ class ColonyVLLMBridge:
             cid, fs, st = self.resolve_request_route(rid)
             if self.registry is not None and rid not in self.registry._req_states:
                 self.registry.alloc_request(rid, cid)
+            if (cid is not None and len(span) != 3 and not is_dec and prompt_len > 0
+                    and pos0 + n_tok > prompt_len and rid not in self._warned_recompute):
+                # A preempted request resumed by recomputation re-prefills its generated tokens in one pass: the
+                # colony acts on them, but the decode-only top-down recurrence over them is not replayed.
+                self._warned_recompute.add(rid)
+                log.warning("colony_serving: request %s recomputed after preemption; its top-down recurrence over "
+                            "the %d generated tokens is not replayed (raise gpu_memory_utilization or lower "
+                            "max_num_seqs to avoid preemption)", rid, pos0 + n_tok - prompt_len)
 
             req_is_decode[rid] = is_dec
             if should_latch:
@@ -1382,11 +1391,26 @@ def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
 
 
 def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge] = None) -> bool:
-    """Hook the legacy V1 runner (`vllm.v1.worker.gpu_model_runner.GPUModelRunner`, vLLM 0.8-0.14)."""
+    """Hook the legacy V1 runner (`vllm.v1.worker.gpu_model_runner.GPUModelRunner`, vLLM 0.8-0.25).
+
+    - `load_model`: patch the loaded host and build the TP-aware registry.
+    - `execute_model`: free finished/preempted requests, then run the whole step inside a colony context.
+    - `_prepare_inputs`: fill that context's metadata from the persistent `input_batch`. `execute_model` calls
+      `_update_states` first, so only here does `input_batch` hold THIS step's requests (new ones added, finished
+      ones removed, the batch condensed) in the flat token order, with their `num_computed_tokens_cpu`. Reading it
+      at the top of `execute_model` saw the previous step's batch: the first decode token was taken for a prompt
+      token below `start` (no colony, no top-down latch) and, with several requests in flight, rows misaligned.
+    Dummy/profile runs never call `execute_model`, so they run clean.
+    """
     bridge = bridge if bridge is not None else GLOBAL_VLLM_BRIDGE
     if getattr(runner_cls, "_colony_hooked", False):
         return True
+    for name in ("load_model", "_prepare_inputs", "execute_model"):
+        if not callable(getattr(runner_cls, name, None)):
+            log.warning("colony_serving: %s has no %s(); V1 hooks not installed", runner_cls.__name__, name)
+            return False
     orig_load = runner_cls.load_model
+    orig_prep = runner_cls._prepare_inputs
     orig_exec = runner_cls.execute_model
 
     def load_model(self, *args, **kwargs):
@@ -1394,28 +1418,77 @@ def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
         _init_bridge_for_runner(bridge, self)
         return ret
 
+    def _prepare_inputs(self, scheduler_output, *args, **kwargs):
+        ctx = get_active_colony_context()
+        reg = bridge.registry
+        if ctx is not None and reg is not None and ctx.registry is reg:
+            try:
+                spans = bridge.extract_v1_step_spans(self, scheduler_output)
+                if spans:
+                    meta = bridge.build_step_metadata(spans, device=reg.device)
+                    if any(c is not None for c in meta.token_colony_ids):
+                        ctx.meta = meta
+                        bridge.log_active_step(meta, len(spans))
+            except Exception as e:
+                log.warning("colony_serving: could not build colony metadata for this V1 step: %s", e)
+        return orig_prep(self, scheduler_output, *args, **kwargs)
+
     def execute_model(self, scheduler_output, *args, **kwargs):
         reg = bridge.registry
         if reg is None:
             return orig_exec(self, scheduler_output, *args, **kwargs)
-        spans: List[Tuple[str, int, int, int, bool]] = []
         try:
-            spans = bridge.extract_v1_step_spans(self, scheduler_output)
+            bridge.release_finished(scheduler_output)
         except Exception as e:
-            log.debug("colony_serving: could not parse vLLM V1 scheduler_output: %s", e)
-        if not spans:
-            return orig_exec(self, scheduler_output, *args, **kwargs)
-        meta = bridge.build_step_metadata(spans, device=reg.device)
-        if not any(c is not None for c in meta.token_colony_ids):
-            return orig_exec(self, scheduler_output, *args, **kwargs)
-        bridge.log_active_step(meta, len(spans))
-        with colony_forward_context(reg, meta=meta):
+            log.debug("colony_serving: release_finished failed: %s", e)
+        with colony_forward_context(reg):
             return orig_exec(self, scheduler_output, *args, **kwargs)
 
     runner_cls.load_model = load_model
+    runner_cls._prepare_inputs = _prepare_inputs
     runner_cls.execute_model = execute_model
     runner_cls._colony_hooked = True
     bridge.hooked_runners.append(f"{runner_cls.__module__}.{runner_cls.__name__}[v1]")
+    return True
+
+
+def colony_cache_salt(req_id: str) -> Optional[str]:
+    """Prefix-cache salt for a colony request: `(colony, f_scale, start)` change the KV of every token at or after
+    `start`, so such a request may only reuse blocks computed under the same route. Clean-host requests get None
+    (they keep sharing blocks with each other)."""
+    parsed = parse_colony_request_id(req_id)
+    if parsed is None or parsed[0] is None:
+        return None
+    cid, fs, st = parsed
+    return f"colony:{cid}|{float(fs):.6g}|{int(st)}"
+
+
+def install_cache_salt_hook(processor_cls: type) -> bool:
+    """Salt vLLM's Automatic Prefix Caching per colony route (front-end `InputProcessor.process_inputs`).
+
+    vLLM keys prefix blocks by token ids (+ `cache_salt`) only. A colony acts on prompt tokens from `start` on, so
+    without a salt a colony request reuses KV computed by the clean host (or another colony) for the same prompt.
+    The salt is derived from the request id protocol and appended to any client-provided salt.
+    """
+    if getattr(processor_cls, "_colony_salted", False):
+        return True
+    orig = getattr(processor_cls, "process_inputs", None)
+    if not callable(orig):
+        return False
+
+    def process_inputs(self, *args, **kwargs):
+        req = orig(self, *args, **kwargs)
+        try:
+            salt = colony_cache_salt(str(getattr(req, "request_id", "")))
+            if salt is not None:
+                prev = getattr(req, "cache_salt", None)
+                req.cache_salt = salt if not prev else f"{prev}|{salt}"
+        except Exception as e:
+            log.warning("colony_serving: could not salt the prefix cache for a colony request: %s", e)
+        return req
+
+    processor_cls.process_inputs = process_inputs
+    processor_cls._colony_salted = True
     return True
 
 
@@ -1475,6 +1548,18 @@ def register_vllm_colony_plugin() -> bool:
         pass
     except Exception as e:
         log.warning("colony_serving: V1 runner hook failed: %s", e)
+
+    if os.environ.get("VLLM_COLONY_CACHE_SALT", "1") not in ("0", "false", "False"):
+        try:
+            from vllm.v1.engine.input_processor import InputProcessor as _InputProcessor
+            if not install_cache_salt_hook(_InputProcessor):
+                log.warning("colony_serving: InputProcessor has no process_inputs(); prefix cache NOT salted per "
+                            "colony (run with --no-enable-prefix-caching)")
+        except ImportError:
+            log.warning("colony_serving: vLLM InputProcessor not found; prefix cache NOT salted per colony "
+                        "(run with --no-enable-prefix-caching)")
+        except Exception as e:
+            log.warning("colony_serving: prefix-cache salt hook failed: %s", e)
 
     if hooked:
         log.info("colony_serving: hooked vLLM runners %s", GLOBAL_VLLM_BRIDGE.hooked_runners)

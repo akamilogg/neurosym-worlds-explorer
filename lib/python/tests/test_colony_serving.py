@@ -1482,6 +1482,145 @@ class TestColonyServing(unittest.TestCase):
                 # after close() the model is unpatched and clean
                 self.assertFalse(getattr(model, "_colony_patched", False))
 
+    def test_23_vllm_v1_runner_reads_layout_after_update_states(self):
+        """V1 runner (vLLM <= 0.25): the colony layout is read in `_prepare_inputs`, after `_update_states` has put
+        this step's requests in the persistent batch. Prefill with the runner order != scheduler order, then a
+        decode step after the batch is condensed/reordered: the colony request matches a dense HF reference in both
+        steps (first decode token active, top-down latched) and the clean request is untouched."""
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import numpy as np
+
+        from colony_serving.vllm_plugin import get_active_colony_context, install_v1_runner_hooks
+
+        L, H, d_model = 4, 32, 16
+        model = _TinyHostModel(L=L, H=H, d_model=d_model, seed=231)
+        col, mu_x, sd_x, pca_bases = _make_colony_and_norm(L=L, H=H, d_model=d_model, Kg=4, top_down=True,
+                                                           step_decay=0.5, seed=232)
+
+        class _FakeV1Runner:
+            """Mimics `vllm.v1.worker.gpu_model_runner.GPUModelRunner.execute_model`:
+            `_update_states` (persistent batch for THIS step) -> `_prepare_inputs` -> forward."""
+
+            def __init__(self, host):
+                self._host = host
+                self.model = None
+                self.input_batch = SimpleNamespace(req_ids=[], req_id_to_index={},
+                                                   num_prompt_tokens=np.zeros(0, dtype=np.int32),
+                                                   num_computed_tokens_cpu=np.zeros(0, dtype=np.int32))
+
+            def load_model(self, *args, **kwargs):
+                self.model = self._host
+
+            def _update_states(self, scheduler_output):
+                self.input_batch = scheduler_output.batch_after_update
+
+            def _prepare_inputs(self, scheduler_output, *args, **kwargs):
+                return None
+
+            def execute_model(self, scheduler_output, x=None):
+                self._update_states(scheduler_output)
+                self._prepare_inputs(scheduler_output)
+                with torch.no_grad():
+                    return self.model(x)
+
+        def _batch(order, plen, comp):
+            return SimpleNamespace(req_ids=list(order), req_id_to_index={r: i for i, r in enumerate(order)},
+                                   num_prompt_tokens=np.array([plen[r] for r in order], dtype=np.int32),
+                                   num_computed_tokens_cpu=np.array([comp[r] for r in order], dtype=np.int32))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            export_colony_bundle(
+                root / "c1.colony", "c1", colony=col, world_j=0, mu_x=mu_x, sd_x=sd_x,
+                pca_bases=pca_bases, f_scale=1.0, beta=0.04, dtype=torch.float32,
+            )
+            bridge = ColonyVLLMBridge()
+            self.assertTrue(install_v1_runner_hooks(_FakeV1Runner, bridge))
+            self.assertTrue(install_v1_runner_hooks(_FakeV1Runner, bridge))  # idempotent
+            try:
+                runner = _FakeV1Runner(model)
+                with mock.patch.dict(os.environ, {"VLLM_COLONY_DIR": str(root)}):
+                    runner.load_model()
+                rid_a = encode_colony_request_id("c1", 1.0, 2, "v1a")  # colony from prompt position 2
+                rid_b = "plain-request-b"
+                plen = {rid_a: 4, rid_b: 3}
+                torch.manual_seed(23)
+                x1, x2 = torch.randn(7, d_model), torch.randn(2, d_model)
+                with torch.no_grad():
+                    c1, c2 = model(x1), model(x2)
+
+                # Step 1: both prefill. Scheduler dict order (A, B) but the runner lays out B first.
+                so1 = SimpleNamespace(
+                    scheduled_new_reqs=[SimpleNamespace(req_id=rid_a, prompt_token_ids=[0] * 4, num_computed_tokens=0),
+                                        SimpleNamespace(req_id=rid_b, prompt_token_ids=[0] * 3, num_computed_tokens=0)],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                    num_scheduled_tokens={rid_a: 4, rid_b: 3}, finished_req_ids=set(), preempted_req_ids=None,
+                    batch_after_update=_batch([rid_b, rid_a], plen, {rid_a: 0, rid_b: 0}),
+                )
+                y1 = runner.execute_model(so1, x1)
+                self.assertIsNone(get_active_colony_context())
+                # Step 2: both decode; the condensed batch now has A first.
+                so2 = SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[rid_a, rid_b], num_computed_tokens=[4, 3]),
+                    num_scheduled_tokens={rid_a: 1, rid_b: 1}, finished_req_ids=set(), preempted_req_ids=None,
+                    batch_after_update=_batch([rid_a, rid_b], plen, {rid_a: 4, rid_b: 3}),
+                )
+                y2 = runner.execute_model(so2, x2)
+
+                torch.testing.assert_close(y1[0:3], c1[0:3], rtol=0, atol=0)  # clean request B (prefill)
+                torch.testing.assert_close(y2[1:2], c2[1:2], rtol=0, atol=0)  # clean request B (decode)
+                self.assertGreater(float((y2[0:1] - c2[0:1]).abs().max()), 1e-6)  # first decode token has colony
+
+                ref_rid = "dense-ref-v1a"
+                bridge.registry.alloc_request(ref_rid, "c1")
+                plan = DenseBatchPlan(colony_ids=["c1"], req_ids=[ref_rid], f_scales=[1.0], start_per_row=[2])
+                with torch.no_grad(), colony_forward_context(bridge.registry, dense_plan=plan):
+                    r1 = model(x1[3:7].unsqueeze(0))[0]
+                    r2 = model(x2[0:1].unsqueeze(0))[0]
+                bridge.registry.free_request(ref_rid)
+                torch.testing.assert_close(y1[3:7], r1, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(y2[0:1], r2, rtol=1e-5, atol=1e-5)
+
+                # Finished request is released at the start of the next step.
+                so3 = SimpleNamespace(scheduled_new_reqs=[], num_scheduled_tokens={},
+                                      scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                                      finished_req_ids={rid_a}, preempted_req_ids=None,
+                                      batch_after_update=_batch([], plen, {}))
+                runner.execute_model(so3, torch.randn(1, d_model))
+                self.assertIsNone(bridge.registry.get_request_state(rid_a))
+            finally:
+                unpatch_model_for_colonies(model)
+
+    def test_24_prefix_cache_salted_per_colony_route(self):
+        """Colony requests get a prefix-cache salt from their route (colony, f_scale, start); clean requests none."""
+        from types import SimpleNamespace
+
+        from colony_serving.vllm_plugin import colony_cache_salt, install_cache_salt_hook
+
+        class _FakeProcessor:
+            def process_inputs(self, request_id, prompt, params, **kw):
+                return SimpleNamespace(request_id=request_id, cache_salt=prompt.get("cache_salt"))
+
+        self.assertTrue(install_cache_salt_hook(_FakeProcessor))
+        self.assertTrue(install_cache_salt_hook(_FakeProcessor))  # idempotent
+        p = _FakeProcessor()
+        r_a = p.process_inputs(encode_colony_request_id("s12n", 1.0, 24, "a"), {}, None)
+        r_a2 = p.process_inputs(encode_colony_request_id("s12n", 1.0, 24, "a2"), {}, None)
+        r_b = p.process_inputs(encode_colony_request_id("s12n", 1.0, 30, "b"), {}, None)
+        r_f = p.process_inputs(encode_colony_request_id("s12n", 0.8, 24, "f"), {}, None)
+        r_n = p.process_inputs(encode_colony_request_id(None, 1.0, 24, "n"), {}, None)
+        r_p = p.process_inputs("plain-request", {}, None)
+        r_c = p.process_inputs(encode_colony_request_id("s12n", 1.0, 24, "c"), {"cache_salt": "tenant7"}, None)
+        self.assertEqual(r_a.cache_salt, r_a2.cache_salt)  # same route -> blocks shared
+        self.assertEqual(len({r_a.cache_salt, r_b.cache_salt, r_f.cache_salt}), 3)
+        self.assertIsNone(r_n.cache_salt)
+        self.assertIsNone(r_p.cache_salt)
+        self.assertEqual(r_c.cache_salt, f"tenant7|{colony_cache_salt(r_a.request_id)}")
+
     def test_20_plugin_hooks_installed_vllm_runner(self):
         """With real vLLM installed, the plugin MUST hook a GPU model runner (guards against silent no-op)."""
         try:
