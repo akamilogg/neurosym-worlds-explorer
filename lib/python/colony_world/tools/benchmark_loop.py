@@ -13,6 +13,7 @@ in a continuous biological Day -> Sleep -> Disjoint-Holdout Consolidation -> Res
   - Judge r evaluates ALL reserved benchmark test sets after every round to track true scaling.
 """
 import argparse
+import contextlib
 import gc
 import hashlib
 import inspect
@@ -573,8 +574,17 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
     return traces
 
 
+def _bif_limit(max_bifs, per_100, n_tok):
+    """Day's reachability limit on bifurcations (tokens the student would not pick greedily). `per_100` > 0 lets it
+    grow with the trace length (standard-protocol CoT traces run ~300 tokens): max(max_bifs, ceil(per_100 * n / 100)).
+    Traces up to 100 * max_bifs / per_100 tokens keep the fixed limit."""
+    if per_100 <= 0:
+        return max_bifs
+    return max(max_bifs, math.ceil(per_100 * n_tok / 100.0))
+
+
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
-                      samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0,
+                      samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0, max_bifs_per_100=0.0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
                       day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None,
                       stack_budget="shared", stack_cap_max=2.5, discovered_only=False, day_hook=None):
@@ -780,7 +790,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                 cands_by_q = {}
                 for (qi, seq), ms in zip(verified_onpolicy, ms_list):
                     nb, worst_m = int((ms <= 0).sum()), float(ms.min())
-                    if nb <= max_bifs and worst_m >= min_margin:
+                    if nb <= _bif_limit(max_bifs, max_bifs_per_100, len(seq)) and worst_m >= min_margin:
                         cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
                     else:
                         n_dropped_unreach += 1
@@ -937,7 +947,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
             cands_by_q = {}
             for (qi, seq), ms in zip(verified_onpolicy, ms_list):
                 nb, worst_m = int((ms <= 0).sum()), float(ms.min())
-                if nb <= max_bifs and worst_m >= min_margin:
+                if nb <= _bif_limit(max_bifs, max_bifs_per_100, len(seq)) and worst_m >= min_margin:
                     cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq))
                 else:
                     n_dropped_unreach += 1
@@ -958,7 +968,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
             cands_by_q = {}
             for (qi, seq, kind), ms in zip(cand_pool_rem, ms_list):
                 nb, wm = int((ms <= 0).sum()), float(ms.min())
-                if nb <= max_bifs and wm >= min_margin:
+                if nb <= _bif_limit(max_bifs, max_bifs_per_100, len(seq)) and wm >= min_margin:
                     cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq, kind))
             for qi, cands in cands_by_q.items():
                 cands.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -1035,6 +1045,21 @@ def sample_day_traces_adaptive(
     return kept_all, tot_stats
 
 
+TRACE_ROW_TOKENS = 384  # see trace_round_pool's token budget
+
+
+def _pack_to_host(t):
+    """saved_tensors_hooks pack: large contiguous activations on the gradient path go to host RAM (exact copy).
+    Frozen weights, small tensors and strided views (e.g. SDPA's aligned attention bias) stay where they are."""
+    if t.is_cuda and t.requires_grad and t.is_contiguous() and t.numel() * t.element_size() >= (1 << 20):
+        return (t.device, t.to("cpu"))
+    return t
+
+
+def _unpack_from_host(x):
+    return x[1].to(x[0]) if isinstance(x, tuple) else x
+
+
 def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8,
                      trace_bs=None, stack_budget="shared", stack_cap_max=2.5):
     """Trace exact 24L+ bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
@@ -1087,9 +1112,20 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
 
         # Bucket by (is_C, total_len) so short C answers (1-3 steps) never wait on 12-step CoT traces!
         order = sorted(range(n_q), key=lambda qi: (train_items[qi][0] == "C", len(full_ids[qi])))
+        # Token budget per pass: bs_t rows of up to TRACE_ROW_TOKENS tokens. Short traces (all V2 runs so far) keep
+        # bs_t rows per batch; long ones (standard-protocol CoT, ~1000 tokens) get fewer rows so the full-graph
+        # forward fits. Rows never interact, so the traced quantities do not depend on the batching.
+        budget = bs_t * TRACE_ROW_TOKENS
+        batches, cur = [], []
+        for qi in order:
+            if cur and (len(cur) >= bs_t or (len(cur) + 1) * len(full_ids[qi]) > budget):
+                batches.append(cur)
+                cur = []
+            cur.append(qi)
+        if cur:
+            batches.append(cur)
 
-        for b0 in range(0, n_q, bs_t):
-            b_idxs = order[b0:b0 + bs_t]
+        for b_i, b_idxs in enumerate(batches):
             B = len(b_idxs)
             mx = max(len(full_ids[qi]) for qi in b_idxs)
             inp = torch.full((B, mx), pad_id, dtype=torch.long, device=dev)
@@ -1152,7 +1188,11 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                                 rep_td.append(buf)
                     stack_hook.arm(start=st_row, replay_td=rep_td)
 
-                with torch.enable_grad():
+                # Long rows (standard-protocol CoT): the tensors autograd saves for backward live in host RAM and come
+                # back during each backward pass. Same values, so the same G; only memory and speed change.
+                offload = (torch.autograd.graph.saved_tensors_hooks(_pack_to_host, _unpack_from_host)
+                           if mx > TRACE_ROW_TOKENS else contextlib.nullcontext())
+                with torch.enable_grad(), offload:
                     o = model.model(
                         input_ids=inp, attention_mask=attn, position_ids=pos_ids,
                         output_hidden_states=(pca_k > 0),
@@ -1226,7 +1266,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                 for h_ in handles:
                     h_.remove()
                 del deltas, norms, down_in
-                if dev.type == "cuda" and ((b0 // bs_t) + 1) % 8 == 0:
+                if dev.type == "cuda" and ((b_i + 1) % 8 == 0 or mx > TRACE_ROW_TOKENS):
                     torch.cuda.empty_cache()
     finally:
         if stack_hook is not None:
@@ -1360,6 +1400,17 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
     scores = (score_w / max(n_g, 1)).cpu().tolist()
     ranked = sorted(range(W), key=lambda w: scores[w], reverse=True)
     return ranked[:max(1, min(top_k, W))], [round(x, 4) for x in scores]
+
+
+def fresh_life_bounds(n_avail: int, sl0: int, n: int):
+    """[sl0, sl0 + n) when the benchmark still has those life rows; otherwise the slice wraps to the start
+    (rows already seen by earlier nights, e.g. openbookqa's 4957 train rows), always n rows when n <= n_avail."""
+    if n_avail <= 0 or sl0 + n <= n_avail:
+        return sl0, sl0 + n
+    s = sl0 % n_avail
+    if s + n > n_avail:
+        s = 0
+    return s, min(s + n, n_avail)
 
 
 def _mcnemar_exact_p(rescued: int, damaged: int) -> float:
@@ -1497,6 +1548,9 @@ def main():
     ap.add_argument("--samples", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--max-bifs", type=int, default=8, help="max m0<=0 bifurcations per reachable sampled trace")
+    ap.add_argument("--max-bifs-per-100", type=float, default=0.0,
+                    help="Day reachability: allow up to max(--max-bifs, ceil(X * trace_tokens / 100)) bifurcations, "
+                         "so long standard-protocol CoT traces are judged per token (0 = the fixed --max-bifs)")
     ap.add_argument("--min-margin", type=float, default=-6.0, help="worst allowed token margin on sampled traces")
     ap.add_argument("--margin-cutoff", type=float, default=1.5)
     ap.add_argument("--max-steps", type=int, default=10)
@@ -1646,8 +1700,8 @@ def main():
                 if not use_t:
                     continue
                 if a.fresh_life_slices:
-                    sl0 = a.resume_life_offset + o_i * life_per_occ
-                    sl1 = sl0 + life_per_occ
+                    sl0, sl1 = fresh_life_bounds(len(bench_map[t_name]["life"]),
+                                                 a.resume_life_offset + o_i * life_per_occ, life_per_occ)
                 else:
                     sl0 = a.resume_life_offset
                     sl1 = len(bench_map[t_name]["life"])
@@ -1790,8 +1844,8 @@ def main():
         for t_name in day_targets:
             occ_i = occ_by_target[t_name]
             if a.fresh_life_slices:
-                sl0 = a.resume_life_offset + occ_i * life_per_occ
-                sl1 = sl0 + life_per_occ
+                sl0, sl1 = fresh_life_bounds(len(bench_map[t_name]["life"]),
+                                             a.resume_life_offset + occ_i * life_per_occ, life_per_occ)
                 life_by_target[t_name] = bench_map[t_name]["life"][sl0:sl1]
                 slice_tags.append(f"{t_name}[{sl0}..{sl1}]")
             else:
@@ -1876,6 +1930,7 @@ def main():
                     chunk_size=a.n_life, min_discoveries=a.min_discoveries,
                     samples=a.samples, temperature=a.temperature,
                     max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd + 37 * ti,
+                    max_bifs_per_100=a.max_bifs_per_100,
                     teacher_rows=t_rows_by_target[t_name], teacher_mode=a.teacher_mode,
                     proj_samples=a.proj_samples, day_backend=day_backend,
                     student_model_path=student_model_path, vllm_url=a.vllm_url,

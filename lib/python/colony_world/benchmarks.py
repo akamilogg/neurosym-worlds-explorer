@@ -28,6 +28,9 @@ LIFE_START = 2000
 
 CONCISE_NUM_SUFFIX = "Be concise (2-4 short lines, no LaTeX). End with 'Answer: <number>'."
 CONCISE_MCQ_SUFFIX = "Think briefly (1-2 short lines), then end with 'Answer: <letter>'."
+# Qwen2.5's own math prompt: the protocol the host's published gsm8k numbers use (tools/gsm8k_standard_eval.py)
+STANDARD_MATH_SUFFIX = "Please reason step by step, and put your final answer within \\boxed{}."
+STANDARD_MATH_MAX_NEW = 768
 DEFAULT_C_FAMS = ["table1", "add2", "compare2", "update2last", "update2first"]
 
 
@@ -42,11 +45,36 @@ def _normalize_number(s: str) -> str:
         return s
 
 
+def boxed(text: str):
+    """The content of the last \\boxed{...}, braces balanced (None if there is none or it is unclosed)."""
+    i = text.rfind("\\boxed{")
+    if i < 0:
+        return None
+    j, depth = i + len("\\boxed{"), 1
+    k = j
+    while k < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[k], 0)
+        k += 1
+    return text[j:k - 1] if depth == 0 else None
+
+
 def extract_answer(text: str, verifier: str = "number") -> str:
-    """Task-agnostic answer extractor supporting 'exact', 'number', and 'mcq'."""
+    """Task-agnostic answer extractor supporting 'exact', 'number', 'boxed' and 'mcq'.
+
+    'boxed' (standard math protocol): the last number inside the last \\boxed{...}; without a \\boxed{}, the
+    'number' rule.
+    """
     s = text.strip()
     if verifier == "exact":
         return s
+    if verifier == "boxed":
+        b = boxed(s)
+        if b is None:
+            return extract_answer(s, "number")
+        b = b.replace("\\$", "").replace("\\%", "").replace("\\!", "").replace("dfrac", "frac")
+        b = re.sub(r"\\text\{[^}]*\}", "", b)
+        nums = re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", b)
+        return _normalize_number(nums[-1]) if nums else ""
     if verifier == "mcq":
         m = re.findall(r"Answer\s*:\s*\(?([A-Ea-e1-5])\)?", s, flags=re.IGNORECASE)
         if m:
@@ -68,7 +96,7 @@ def extract_answer(text: str, verifier: str = "number") -> str:
 
 def verify_answer(text: str, gold: str, verifier: str = "number") -> bool:
     pred = extract_answer(text, verifier=verifier)
-    if verifier == "number":
+    if verifier in ("number", "boxed"):
         return pred != "" and pred == _normalize_number(str(gold))
     if verifier == "mcq":
         g = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(str(gold).strip().upper(), str(gold).strip().upper())
@@ -222,8 +250,23 @@ def _format_commonsense_qa_row(row: dict, idx: int) -> dict:
     )
 
 
+def _standard_gsm8k(t: dict, row: dict) -> dict:
+    """The same gsm8k item under the standard protocol (question, then STANDARD_MATH_SUFFIX; \\boxed answer)."""
+    return dict(t, id=t["id"].replace("gsm8k/", "gsm8k_std/"), benchmark="gsm8k_std",
+                prompt=f"{row['question'].strip()}\n{STANDARD_MATH_SUFFIX}", verifier="boxed",
+                max_new_tokens=STANDARD_MATH_MAX_NEW)
+
+
 def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved: int = 200) -> dict:
     """Return strictly disjoint splits `dict(name, verifier, max_new_tokens, life, holdout, reserved)`."""
+    if name == "gsm8k_std":  # same rows and splits as 'gsm8k', standard protocol
+        g = load_benchmark("gsm8k", n_life=n_life, n_holdout=n_holdout, n_reserved=n_reserved)
+        train_rows = _fetch_hf_rows("openai/gsm8k", "main", "train", n_life + n_holdout)
+        test_rows = _fetch_hf_rows("openai/gsm8k", "main", "test", n_reserved)
+        return dict(name=name, verifier="boxed", max_new_tokens=STANDARD_MATH_MAX_NEW,
+                    life=[_standard_gsm8k(t, r) for t, r in zip(g["life"], train_rows[:n_life])],
+                    holdout=[_standard_gsm8k(t, r) for t, r in zip(g["holdout"], train_rows[n_life:n_life + n_holdout])],
+                    reserved=[_standard_gsm8k(t, r) for t, r in zip(g["reserved"], test_rows[:n_reserved])])
     if name == "gsm8k":
         train_rows = _fetch_hf_rows("openai/gsm8k", "main", "train", n_life + n_holdout)
         test_rows = _fetch_hf_rows("openai/gsm8k", "main", "test", n_reserved)

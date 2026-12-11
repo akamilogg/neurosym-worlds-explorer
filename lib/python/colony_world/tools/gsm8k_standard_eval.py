@@ -24,34 +24,18 @@ import torch
 
 root = str(Path(__file__).resolve().parents[4])
 sys.path.insert(0, os.path.join(root, "lib", "python"))
-from colony_world.benchmarks import _fetch_hf_rows, _format_gsm8k_row, _normalize_number, verify_answer  # noqa: E402
+from colony_world.benchmarks import (  # noqa: E402
+    STANDARD_MATH_SUFFIX, _fetch_hf_rows, _format_gsm8k_row, boxed, verify_answer,
+)
 from colony_world.tools.benchmark_loop import batched_greedy_bench, resolve_resume_checkpoints  # noqa: E402
 from colony_world.tools.colony_sleep import load_full_host  # noqa: E402
 
-STANDARD_SUFFIX = "Please reason step by step, and put your final answer within \\boxed{}."
-
-
-def boxed(text):
-    """The content of the last \\boxed{...}, braces balanced."""
-    i = text.rfind("\\boxed{")
-    if i < 0:
-        return None
-    j, depth = i + len("\\boxed{"), 1
-    k = j
-    while k < len(text) and depth:
-        depth += {"{": 1, "}": -1}.get(text[k], 0)
-        k += 1
-    return text[j:k - 1] if depth == 0 else None
+STANDARD_SUFFIX = STANDARD_MATH_SUFFIX
 
 
 def standard_right(text, gold):
-    b = boxed(text)
-    if b is not None:
-        b = b.replace("\\$", "").replace("\\%", "").replace("\\!", "").replace("dfrac", "frac")
-        b = re.sub(r"\\text\{[^}]*\}", "", b)
-        nums = re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", b)
-        return bool(nums) and _normalize_number(nums[-1]) == _normalize_number(gold)
-    return verify_answer(text, gold, "number")
+    """The standard protocol's verifier: the last \boxed{...} number, else the last number (benchmarks 'boxed')."""
+    return verify_answer(text, gold, "boxed")
 
 
 def main():
