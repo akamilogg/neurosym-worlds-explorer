@@ -308,8 +308,12 @@ Pruebas siguientes, por orden:
 |---|---|
 | `A100d/`, `A101d/`, `B100d/`, `B101d/` `round1_champion.pt` | las cuatro colonias de §4 (solo rescates), §6 y §7 |
 | `vector_<colonia>.pt` | su vector medio fijo, el que usa el barrido de §7 |
+| `A100/`, `A101/`, `B100/`, `B101/` | las cuatro de §4 con todas las trazas |
+| `pilas/v2-joint-multidomain-6n-q15/`, `pilas/v2-joint-resume-teacher3b-6n-q15/` | R1–R4 y R5–R8, la pila de partida de §2 |
+| `pilas/v2-joint-resume-vllm-6n-q15/`, `…-night6/` | R9–R12 y R13 de la columna «3B hybrid» |
+| `pilas/v2-joint-resume-teacher7b-6n-q15/`, `pilas/v2-joint-resume-teacher7b-proj-6n-q15/` | R9–R13 de las columnas «7B hybrid» y «7B project» |
 
-Son el checkpoint original reducido a su mundo campeón (de 37 a 2.5 MB) con `tools/slim_champion.py`, que comprueba que los tensores que carga vLLM son
+Son 31 colonias: el checkpoint original reducido a su mundo campeón (de 37 a 2.5 MB) con `tools/slim_champion.py`, que comprueba que los tensores que carga vLLM son
 idénticos bit a bit. Los leen igual el bucle, los evaluadores y el exportador `.colony`. Lo que no se puede es continuar la evolución de la noche: faltan
 los otros 11 mundos. Para repetir la tabla de vLLM de §7 (~15 min en una RTX 4060), desde la raíz del repo, con Qwen2.5-1.5B-Instruct en `runs/.models/qwen15`:
 
@@ -317,8 +321,8 @@ los otros 11 mundos. Para repetir la tabla de vLLM de §7 (~15 min en una RTX 40
 PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh vllm
 ```
 
-Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7. No están versionadas las colonias con todas las trazas de §4 ni las de
-las pilas de §2.
+Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7, y `stacks` mide una pasada de R8, los tres R13 de §2 y las
+colonias de §4 con todas las trazas.
 
 Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta como antes, salvo la corrección del índice:
 
@@ -339,7 +343,7 @@ Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta com
 | `teacher_slices.py` | 7B frente a 3B en las rebanadas de vida |
 | `projection_inspect.py` | cuántas proyecciones conservan el cálculo |
 | `vector_dose.py` | barrido de dosis del vector medio de cada colonia, con control aleatorio (§7) |
-| `prompt_dose_tests.sh` | §6 y §7 enteros: `vllm`, `prompts`, `sweep` y `confirm` |
+| `prompt_dose_tests.sh` | §6 y §7 enteros: `vllm`, `prompts`, `sweep` y `confirm`; `stacks` para §2 y §4 |
 | `slim_champion.py` | reduce un checkpoint a su mundo campeón y comprueba que es la misma colonia |
 | `prompt_dose_report.py` | tablas de §6 y §7 y cosenos entre vectores |
 
@@ -355,5 +359,5 @@ python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs
 
 En `ab_per_question.json`, `A100d` es el brazo A con semilla 100 y solo rescates; sin la `d`, con todas las trazas. En `pilas_per_question.json`, los
 sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. La salida completa de `prompt_dose_report`, con todas las
-dosis, está en `prompts_dosis_tablas.md`, y la tabla de vLLM en `dosis_vllm_summary.md`. Las respuestas completas y los demás checkpoints se quedan en
-`runs/`, que no se versiona.
+dosis, está en `prompts_dosis_tablas.md`, y la tabla de vLLM en `dosis_vllm_summary.md`. Las respuestas completas se quedan en `runs/`, que no se
+versiona.
