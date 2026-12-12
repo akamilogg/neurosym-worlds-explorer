@@ -301,6 +301,8 @@ Pruebas siguientes, por orden:
 
 ## 9. Código y cómo repetirlo
 
+**Para verificarlo en otro equipo**, paso a paso y con las cifras que deben salir: `resultados/rescates-vs-maestro/VERIFICAR.md`.
+
 **Las colonias están en el repo**, porque el resultado depende de la semilla y volver a entrenar no garantiza obtener la misma. En
 `resultados/rescates-vs-maestro/colonias/`:
 
@@ -323,6 +325,7 @@ PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh vllm
 
 Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7, y `stacks` mide una pasada de R8, los tres R13 de §2 y las
 colonias de §4 con todas las trazas.
+Medidas así desde el repo, las pilas dan 48.8 (R8), 49.7, 49.3 y 49.1 % (los R13), a menos de 0.6 puntos de §2.
 
 Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta como antes, salvo la corrección del índice:
 
