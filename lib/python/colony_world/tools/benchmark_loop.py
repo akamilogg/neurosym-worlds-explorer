@@ -593,12 +593,24 @@ def _bif_limit(max_bifs, per_100, n_tok):
     return max(max_bifs, math.ceil(per_100 * n_tok / 100.0))
 
 
+# Lead instruction of the host-dialect projection of a teacher solution (--proj-prompt).
+# "concise" (default) lets the host drop the reasoning and copy the answer it sees in the reference
+# (65 % of 7B gsm8k projections were a bare "Answer: N"); "steps" keeps the calculation (8 % bare).
+PROJ_PROMPTS = {
+    "concise": ("Rewrite the reference solution below in your own concise, clear style (no LaTeX), "
+                "keeping the exact same final answer format requested in the question."),
+    "steps": ("Rewrite the reference solution below in your own words and style (no LaTeX). "
+              "Keep every calculation step, and keep the exact same final answer format requested in the question."),
+}
+
+
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0, max_bifs_per_100=0.0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
                       day_backend="hf", student_model_path=None, vllm_url="", vllm_model="", log=None,
                       stack_budget="shared", stack_cap_max=2.5, discovered_only=False, day_hook=None,
-                      gen_engine=None):
+                      gen_engine=None, proj_prompt="concise", teacher_max_bifs=None, teacher_min_margin=None,
+                      drop_bare_teacher=False):
     """Run Day exploration on `tasks` WITH `stack_members` ACTIVE, returning clean reachable traces.
 
     `day_hook` (optional, caller-owned) replaces the live MultiColonySinglePassHook for every HF generation and
@@ -619,6 +631,9 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         in vLLM; then the engine is released and every margin is scored in HF exactly as on the HF path. Projections
         are generated for every greedy failure the teacher solved and kept only for questions still unresolved
         after on-policy scoring, which selects the same candidates as the HF order (score, then project).
+    `teacher_max_bifs` / `teacher_min_margin` (default: `max_bifs` / `min_margin`) set the reachability filter of
+    teacher candidates (raw and projected) only. `drop_bare_teacher` drops teacher candidates of 'number' tasks with
+    no text before their 'Answer:' (a copied answer with no calculation).
     """
     prof = _gpu_profile(dev, _model_size_b(model), _model_is_fp32(model))
     tok.padding_side = "left"
@@ -645,6 +660,9 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
     )
     n_dropped_trunc, n_dropped_unreach, n_dropped_lucky = 0, 0, 0
     n_teacher_proj, n_teacher_raw = 0, 0
+    n_teacher_unreach, n_teacher_bare = 0, 0
+    t_max_bifs = max_bifs if teacher_max_bifs is None else int(teacher_max_bifs)
+    t_min_margin = min_margin if teacher_min_margin is None else float(teacher_min_margin)
     try:
         if use_vllm_inproc:
             # Temporarily park PyTorch student on CPU so vLLM owns the GPU cleanly for Continuous Batching!
@@ -842,8 +860,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                 if teacher_mode != "raw":
                     for qi in rem_qs:
                         p_rew = (
-                            "Rewrite the reference solution below in your own concise, clear style (no LaTeX), "
-                            "keeping the exact same final answer format requested in the question.\n"
+                            PROJ_PROMPTS[proj_prompt] + "\n"
                             f"Question: {tasks[qi]['prompt']}\n"
                             f"Reference solution:\n{t_by_q[qi]['text']}"
                         )
@@ -1014,14 +1031,25 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
 
         # Score teacher raw + projected candidates for all still-unresolved questions
         cand_pool_rem = [(qi, seq, kind) for qi, seq, kind in cand_pool_teacher if refs[qi] is None]
+        if drop_bare_teacher and cand_pool_rem:
+            kept_c = []
+            for qi, seq, kind in cand_pool_rem:
+                if tasks[qi]["verifier"] == "number" and not re.split(
+                        r"answer\s*:", tok.decode(seq, skip_special_tokens=True), flags=re.I)[0].strip():
+                    n_teacher_bare += 1
+                else:
+                    kept_c.append((qi, seq, kind))
+            cand_pool_rem = kept_c
         if cand_pool_rem:
             m_items = [(enc[qi], seq, starts_rel[qi]) for qi, seq, _ in cand_pool_rem]
             ms_list = _token_margins_live_batch(model, m_items, pad_id, dev, hook=hook, batch_size=prof["margin_bs"])
             cands_by_q = {}
             for (qi, seq, kind), ms in zip(cand_pool_rem, ms_list):
                 nb, wm = int((ms <= 0).sum()), float(ms.min())
-                if nb <= _bif_limit(max_bifs, max_bifs_per_100, len(seq)) and wm >= min_margin:
+                if nb <= _bif_limit(t_max_bifs, max_bifs_per_100, len(seq)) and wm >= t_min_margin:
                     cands_by_q.setdefault(qi, []).append((nb, -float(ms.clamp_max(0).sum()), len(seq), seq, kind))
+                else:
+                    n_teacher_unreach += 1
             for qi, cands in cands_by_q.items():
                 cands.sort(key=lambda x: (x[0], x[1], x[2]))
                 refs[qi] = cands[0][3]
@@ -1049,44 +1077,50 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         total=len(tasks), greedy_ok=n_greedy, newly_discovered=n_disc, kept=len(kept),
         teacher_proj=n_teacher_proj, teacher_raw=n_teacher_raw,
         dropped_trunc=n_dropped_trunc, dropped_unreach=n_dropped_unreach, dropped_lucky=n_dropped_lucky,
+        teacher_unreach=n_teacher_unreach, teacher_bare=n_teacher_bare,
     )
 
 
 def sample_day_traces_adaptive(
     model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
-    *, chunk_size: int, min_discoveries: int = 0, teacher_rows=None, seed: int = 0, log=None, **kw,
+    *, chunk_size: int, min_discoveries: int = 0, teacher_rows=None, seed: int = 0, log=None,
+    drop_anchors: bool = False, **kw,
 ):
     """Expand Day on-policy experience in chunks of `chunk_size` until `newly_discovered >= min_discoveries`.
 
     Chunk 0 retains both greedy-passing anchors (to prevent damage) and newly discovered rescues; any extra
     chunks append ONLY newly discovered rescues (`discovered_only=True`) so Sleep VRAM stays compact while
     eliminating signal starvation on high-baseline MCQ domains!
+    `drop_anchors` (--discovered-only) drops the greedy-passing anchors of chunk 0 too: Sleep sees only rescues.
     """
     if min_discoveries <= 0 or len(tasks) <= chunk_size:
         return sample_day_traces(
             model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
-            teacher_rows=teacher_rows, seed=seed, log=log, discovered_only=False, **kw,
+            teacher_rows=teacher_rows, seed=seed, log=log, discovered_only=bool(drop_anchors), **kw,
         )
 
     kept_all = []
     tot_stats = dict(
         total=0, greedy_ok=0, newly_discovered=0, kept=0,
         teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0, chunks=0,
+        teacher_unreach=0, teacher_bare=0,
     )
     cursor = 0
     chunk_idx = 0
     while cursor < len(tasks):
         c_end = min(len(tasks), cursor + chunk_size)
         sub_tasks = tasks[cursor:c_end]
-        sub_t = teacher_rows[cursor:c_end] if teacher_rows is not None else None
+        # Teacher rows carry `q` relative to the whole slice; sample_day_traces matches them to chunk-local indices.
+        sub_t = ([dict(r, q=int(r["q"]) - cursor) for r in teacher_rows[cursor:c_end]]
+                 if teacher_rows is not None else None)
         k_c, st_c = sample_day_traces(
             model, tok, plain, sub_tasks, im_end, dev, stack_members, beta, layers,
             teacher_rows=sub_t, seed=seed + 17 * chunk_idx, log=log,
-            discovered_only=(chunk_idx > 0), **kw,
+            discovered_only=(chunk_idx > 0 or bool(drop_anchors)), **kw,
         )
         kept_all.extend(k_c)
         for key in ("total", "greedy_ok", "newly_discovered", "kept", "teacher_proj", "teacher_raw",
-                    "dropped_trunc", "dropped_unreach", "dropped_lucky"):
+                    "dropped_trunc", "dropped_unreach", "dropped_lucky", "teacher_unreach", "teacher_bare"):
             tot_stats[key] += int(st_c[key])
         tot_stats["chunks"] += 1
         cursor = c_end
@@ -1706,6 +1740,17 @@ def main():
                     help="skip rounds before this one (their life/holdout slices, seeds and teacher rounds are still "
                          "counted, so round K runs exactly as in the full schedule); pair with --resume-stack holding "
                          "the champions of the skipped rounds")
+    ap.add_argument("--proj-prompt", default="concise", choices=("concise", "steps"),
+                    help="instruction of the host-dialect projection of teacher solutions: 'concise' (default) or "
+                         "'steps' (keep every calculation step; 'concise' often collapses to a bare copied answer)")
+    ap.add_argument("--teacher-max-bifs", type=int, default=None,
+                    help="reachability limit on bifurcations for teacher candidates (raw/projected); default --max-bifs")
+    ap.add_argument("--teacher-min-margin", type=float, default=None,
+                    help="worst-margin floor for teacher candidates (raw/projected); default --min-margin")
+    ap.add_argument("--drop-bare-teacher", action="store_true",
+                    help="drop teacher candidates of number tasks with no text before 'Answer:' (copied answer)")
+    ap.add_argument("--discovered-only", action="store_true",
+                    help="Day keeps only newly discovered rescues (drops the greedy-passing anchors of the first chunk)")
     ap.add_argument("--proj-samples", type=int, default=3,
                     help="sampled student dialect rewrites per teacher rescue (in addition to 1 greedy rewrite)")
     ap.add_argument("--day-backend", default="auto", choices=("auto", "hf", "compile", "vllm", "vllm_http"),
@@ -2012,6 +2057,12 @@ def main():
                 t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
                 seed=a.seed + 1000 * rnd,
             )
+            if a.proj_prompt != "concise":
+                key_dict["proj_prompt"] = a.proj_prompt
+            if a.discovered_only:
+                key_dict["disc_only"] = True
+            if a.teacher_max_bifs is not None or a.teacher_min_margin is not None or a.drop_bare_teacher:
+                key_dict["t_filter"] = [a.teacher_max_bifs, a.teacher_min_margin, bool(a.drop_bare_teacher)]
             if a.min_discoveries > 0:
                 key_dict["min_disc"] = a.min_discoveries
                 key_dict["max_life"] = life_per_occ
@@ -2043,6 +2094,7 @@ def main():
             tot_day = dict(
                 total=0, greedy_ok=0, newly_discovered=0, kept=0,
                 teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
+                teacher_unreach=0, teacher_bare=0,
             )
             day_hook_obj, day_hook_tag = None, ""
             _hf_gpu()
@@ -2071,7 +2123,9 @@ def main():
                     max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd + 37 * ti,
                     max_bifs_per_100=a.max_bifs_per_100,
                     teacher_rows=t_rows_by_target[t_name], teacher_mode=a.teacher_mode,
-                    proj_samples=a.proj_samples, day_backend=day_backend,
+                    proj_samples=a.proj_samples, proj_prompt=a.proj_prompt, day_backend=day_backend,
+                    teacher_max_bifs=a.teacher_max_bifs, teacher_min_margin=a.teacher_min_margin,
+                    drop_bare_teacher=a.drop_bare_teacher, drop_anchors=a.discovered_only,
                     student_model_path=student_model_path, vllm_url=a.vllm_url,
                     vllm_model=a.vllm_model, log=log,
                     stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, day_hook=day_hook_obj,
@@ -2083,7 +2137,8 @@ def main():
                 for k_st in tot_day:
                     tot_day[k_st] += int(st_t[k_st])
                 log(f"  Day {rnd} ({t_name}, {time.time()-dt0:.1f}s){day_hook_tag}: greedy={st_t['greedy_ok']}/{st_t['total']}, "
-                    f"discovered={st_t['newly_discovered']} (t_proj={st_t['teacher_proj']}, t_raw={st_t['teacher_raw']}), "
+                    f"discovered={st_t['newly_discovered']} (t_proj={st_t['teacher_proj']}, t_raw={st_t['teacher_raw']}, "
+                    f"t_unreach={st_t.get('teacher_unreach', 0)}, t_bare={st_t.get('teacher_bare', 0)}), "
                     f"kept={st_t['kept']}/{st_t['total']} "
                     f"({100*st_t['kept']/max(st_t['total'],1):.1f}%, "
                     f"filtered trunc={st_t['dropped_trunc']}/unreach={st_t['dropped_unreach']}/lucky={st_t['dropped_lucky']})")

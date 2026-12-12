@@ -1230,6 +1230,7 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
             return kept, dict(
                 total=len(sub_tasks), greedy_ok=2, newly_discovered=2, kept=len(kept),
                 teacher_proj=0, teacher_raw=0, dropped_trunc=0, dropped_unreach=0, dropped_lucky=0,
+                teacher_unreach=0, teacher_bare=0,
             )
 
         tasks = [dict(id=f"t{i}") for i in range(12)]
