@@ -28,7 +28,7 @@ de la varianza entre colonias entrenadas con otra semilla, que aquí es grande (
    con el estándar o con la pregunta sola. El techo del huésped, en torno al 74 %, no sube.
 7. **La colonia escribe más flojo de lo que conviene** (§7). Su vector medio a **dosis 3** (el triple de fuerza), sin reentrenar, lleva el prompt
    conciso de 47.8 a **58.8 %** (semilla 100) y de 44.7 a **52.4 %** (101), con 97–99 tokens. El huésped da 37.5 % y un vector aleatorio de la
-   misma fuerza, 37.5 %. A dosis 3 no se ve daño significativo en otras tareas; a dosis 6 sí.
+   misma fuerza, 37.5 %. **La colonia en vivo en vLLM**, donde está el router, lo confirma: **61.3 y 51.8 %**. A dosis 3 no se ve daño significativo en otras tareas; a dosis 6 sí.
 8. **Corrección a la primera versión.** §4 compara las colonias a su fuerza original, y las del 7B escriben entre 2.3 y 4.7 veces más flojo. Una
    de ellas sí tenía una dirección útil: a dosis 12 llega al 48.3 %. Los rescates propios siguen ganando a igual fuerza y con cada
    colonia a su mejor dosis: las trazas del 7B dan una dirección **peor y más débil**, no una que no enseña nada.
@@ -227,6 +227,30 @@ La misma pregunta del test (60 chicas, el doble de chicos, 5 alumnos por profeso
 - El huésped da aquí 37.5 % y en §1–§6 35.9 %. El motor es otro (HF frente a vLLM); no se ha comprobado que esa sea la causa. Solo se compara
   dentro de cada prueba.
 
+### La colonia en vivo, en vLLM
+
+El motor ya admitía la dosis por petición (`f_scale`, que el router puede fijar por colonia), y la aplica **después** del límite por capa, así que ese
+límite no la recorta. Mismo test, prompt conciso, hasta 512 tokens, 1 pasada, desde los archivos versionados en `colonias/`:
+
+| | dosis | acierto | tokens | |
+|---|---|---|---|---|
+| huésped | – | 36.2 | 51 | |
+| A100d | 1 | 50.6 | 76 | |
+| A100d | 2 | 56.4 | 93 | |
+| **A100d** | **3** | **61.3** | 105 | 1 → 3: +239/−97, p = 6·10⁻¹⁵ |
+| A100d | 4 | 62.4 | 122 | 3 → 4: +118/−104, p = 0.38 |
+| A101d | 1 | 43.4 | 63 | |
+| **A101d** | **3** | **51.8** | 93 | 1 → 3: +213/−103, p = 6·10⁻¹⁰ |
+| B100d | 1 | 35.9 | 51 | |
+| B100d | 12 | 34.7 | 51 | frente al huésped: +111/−131, p = 0.22 |
+| B101d | 1 | 38.3 | 53 | |
+| B101d | 12 | 46.9 | 80 | frente a A101d a dosis 3: −4.9 puntos, p = 0.002 |
+
+- Las conclusiones del vector fijo se repiten con la colonia en vivo, también entre rescates propios y trazas del 7B.
+- **Repetibilidad:** una medida anterior con los checkpoints originales dio 61.2 % (A100d) y 52.9 % (A101d) a dosis 3. vLLM en bf16 no repite los textos
+  exactos: entre pasadas cambia hasta un 6 % de los veredictos, sin diferencias significativas en el total.
+- vLLM tarda ~1 min por medida con el prompt conciso; HF, unos 6.
+
 ### Dirección, longitud y fuerza
 
 - **Alargar no basta.** En el barrido, el vector aleatorio a dosis 6 da respuestas de 71 tokens y 46.5 %; A100d a dosis 1, 73 tokens y 60.5 %
@@ -269,14 +293,32 @@ Los datos de entrenamiento de gsm8k con el prompt estándar dan 86 % al huésped
 
 Pruebas siguientes, por orden:
 
-1. **Dosis en vLLM con la colonia en vivo** y con el router, como opción y sin cambiar el valor por defecto. La dosis 3 solo está medida con el vector
-   fijo en HF, y el límite por capa puede impedir que la colonia en vivo llegue a esa fuerza.
+1. **Dosis con el router:** fijar la dosis de cada colonia especializada y medir el conjunto en varias tareas. Con una sola colonia ya está medido (§7).
 2. **Más semillas** de A y B solo rescates (≥ 5 por brazo) y varios vectores aleatorios, comparando siempre por curva de dosis.
 3. **Maestro sin «Be concise»**, con trazas de longitud parecida a los rescates propios.
 4. Run de 6 noches en 4 tareas desde cero con `--discovered-only`. En la pila original solo el 23 % de las trazas eran rescates (37 % en gsm8k).
    Hay que vigilar las tareas de opción múltiple: los aciertos a la primera estaban para no dañarlas.
 
 ## 9. Código y cómo repetirlo
+
+**Las colonias están en el repo**, porque el resultado depende de la semilla y volver a entrenar no garantiza obtener la misma. En
+`resultados/rescates-vs-maestro/colonias/`:
+
+| archivo | qué es |
+|---|---|
+| `A100d/`, `A101d/`, `B100d/`, `B101d/` `round1_champion.pt` | las cuatro colonias de §4 (solo rescates), §6 y §7 |
+| `vector_<colonia>.pt` | su vector medio fijo, el que usa el barrido de §7 |
+
+Son el checkpoint original reducido a su mundo campeón (de 37 a 2.5 MB) con `tools/slim_champion.py`, que comprueba que los tensores que carga vLLM son
+idénticos bit a bit. Los leen igual el bucle, los evaluadores y el exportador `.colony`. Lo que no se puede es continuar la evolución de la noche: faltan
+los otros 11 mundos. Para repetir la tabla de vLLM de §7 (~15 min en una RTX 4060), desde la raíz del repo, con Qwen2.5-1.5B-Instruct en `runs/.models/qwen15`:
+
+```bash
+PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh vllm
+```
+
+Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7. No están versionadas las colonias con todas las trazas de §4 ni las de
+las pilas de §2.
 
 Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta como antes, salvo la corrección del índice:
 
@@ -290,14 +332,15 @@ Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta com
 | script (`lib/python/colony_world/tools/`) | para qué |
 |---|---|
 | `ab_gsm8k.sh` | el A/B entero: 2 brazos × semillas y evaluación. `DISC=1` para solo rescates |
-| `gsm8k_prefix_eval.py` | test completo de gsm8k por prefijo de pila y por maestro (4 pasadas); `PROTOCOL` elige el prompt y `PASSES` las pasadas |
+| `gsm8k_prefix_eval.py` | test completo de gsm8k por prefijo de pila y por maestro (4 pasadas); `PROTOCOL` elige el prompt, `PASSES` las pasadas y `DOSES` la dosis |
 | `gsm8k_ab_report.py` | tablas de §2, §4 y §5: acierto, longitud, McNemar y reparto por cambio de longitud |
 | `day_trace_lengths.py` | longitud de las trazas que entrenan cada brazo |
 | `teacher_reach.py` | alcanzabilidad de trazas propias, del maestro y reescritas |
 | `teacher_slices.py` | 7B frente a 3B en las rebanadas de vida |
 | `projection_inspect.py` | cuántas proyecciones conservan el cálculo |
 | `vector_dose.py` | barrido de dosis del vector medio de cada colonia, con control aleatorio (§7) |
-| `prompt_dose_tests.sh` | §6 y §7 enteros: `prompts`, `sweep` y `confirm` |
+| `prompt_dose_tests.sh` | §6 y §7 enteros: `vllm`, `prompts`, `sweep` y `confirm` |
+| `slim_champion.py` | reduce un checkpoint a su mundo campeón y comprueba que es la misma colonia |
 | `prompt_dose_report.py` | tablas de §6 y §7 y cosenos entre vectores |
 
 Las tablas se rehacen sin GPU:
@@ -307,8 +350,10 @@ cd lib/python
 python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs-maestro/ab_per_question.json --pairs A100d:B100d,A101d:B101d
 python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs-maestro/pilas_per_question.json --pairs R8:R13-7Bp
 python -m colony_world.tools.prompt_dose_report --data ../../resultados/rescates-vs-maestro
+python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs-maestro/dosis_vllm_per_question.json --pairs A100d@1:A100d@3
 ```
 
 En `ab_per_question.json`, `A100d` es el brazo A con semilla 100 y solo rescates; sin la `d`, con todas las trazas. En `pilas_per_question.json`, los
-sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. La salida completa de la última orden, con todas las dosis,
-está en `prompts_dosis_tablas.md`. Los checkpoints, los vectores y las respuestas completas se quedan en `runs/`, que no se versiona.
+sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. La salida completa de `prompt_dose_report`, con todas las
+dosis, está en `prompts_dosis_tablas.md`, y la tabla de vLLM en `dosis_vllm_summary.md`. Las respuestas completas y los demás checkpoints se quedan en
+`runs/`, que no se versiona.

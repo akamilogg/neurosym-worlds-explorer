@@ -143,9 +143,10 @@ class ColonyVLLMEngine:
 
     # ---------------- generation ----------------
     def generate(self, prompts, members=None, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0,
-                 eos_id=None):
+                 eos_id=None, dose=1.0):
         """prompts: [(token_ids, start_rel)]. Returns per prompt a list of n `(seq, hit_eos, text)`, where `seq`
-        ends with `eos_id` when the generation stopped (same convention as the HF paths)."""
+        ends with `eos_id` when the generation stopped (same convention as the HF paths).
+        `dose` multiplies the stack's write after its cap (1 = as trained)."""
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind
         from colony_serving.vllm_plugin import encode_colony_request_id
@@ -166,7 +167,7 @@ class ColonyVLLMEngine:
                 stop_token_ids=[int(eos_id)] if eos_id is not None else None,
                 seed=None if greedy else int(seed) * 1000003 + i, output_kind=RequestOutputKind.FINAL_ONLY,
             )
-            rid = encode_colony_request_id(sid, 1.0, int(st), f"{tag}_{i}")
+            rid = encode_colony_request_id(sid, float(dose), int(st), f"{tag}_{i}")
             rid2i[rid] = i
             eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp)
         outs = [None] * len(prompts)
@@ -192,13 +193,14 @@ class ColonyVLLMEngine:
             res.append(row)
         return res
 
-    def greedy_bench(self, tasks, plain, members, im_end):
+    def greedy_bench(self, tasks, plain, members, im_end, dose=1.0):
         """Drop-in for `batched_greedy_bench(..., return_seqs=True)`: (right, texts, lens, seqs)."""
         from colony_world.benchmarks import verify_answer
         from colony_world.tools.colony_sleep import _start_of
         prompts = [(plain.encode(t["prompt"]), _start_of(plain, t["prompt"])) for t in tasks]
         outs = self.generate(prompts, members, n=1, temperature=0.0,
-                             max_tokens=max(int(t.get("max_new_tokens", 128)) for t in tasks), eos_id=im_end)
+                             max_tokens=max(int(t.get("max_new_tokens", 128)) for t in tasks), eos_id=im_end,
+                             dose=dose)
         right = torch.zeros(len(tasks), dtype=torch.bool)
         texts, lens, seqs = [], [], []
         for i, (t, row) in enumerate(zip(tasks, outs)):

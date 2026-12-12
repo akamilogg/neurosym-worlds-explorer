@@ -11,6 +11,8 @@ Env: N (default 1319), OUT (default runs/gsm8k_full_prefix_eval).
 Env: PROTOCOL of the host phase (use one OUT per protocol): concise (default; the loop's prompt, 192 tokens), free (the same
   without "Be concise (2-4 short lines, no LaTeX)", 768), std (Qwen's math prompt, \\boxed, 768), bare (only the question, 768).
 Env: PASSES (default on1,off1,on2,off2).
+Env: DOSES (default 1): strengths at which every stack is measured; "R1@3" is the one-colony stack at dose 3 (f_scale, applied
+  after the stack cap). MAX_NEW: answer limit of the host phase (default: the protocol's).
 Env: STACK_DIRS (run dirs whose champions form the stack, in order), PREFIXES (stack sizes to measure), HOST_VLLM.
 """
 import gc, json, math, os, sys, time
@@ -22,6 +24,7 @@ STACK_DIRS = os.environ.get("STACK_DIRS", "runs/v2-joint-multidomain-6n-q15,runs
                             "runs/v2-joint-resume-vllm-6n-q15,runs/v2-joint-resume-vllm-6n-q15-night6")
 PREFIXES = [int(x) for x in os.environ.get("PREFIXES", "0,8,9,10,11,12,13").split(",")]
 PASSES = [(p[:-1], int(p[-1])) for p in os.environ.get("PASSES", "on1,off1,on2,off2").split(",")]
+DOSES = [float(x) for x in os.environ.get("DOSES", "1").split(",")]
 PROTOCOL = os.environ.get("PROTOCOL", "concise")
 MAX_TOK = 192
 HOST_VLLM = os.environ.get("HOST_VLLM", "runs/.models/qwen15")  # host weights vLLM loads (an ext4 copy is faster)
@@ -75,6 +78,8 @@ def phase_host():
     tasks = load_benchmark("gsm8k", n_life=0, n_holdout=0, n_reserved=N)["reserved"]
     assert len(tasks) == N, len(tasks)
     tasks = _protocol_tasks(tasks)
+    if os.environ.get("MAX_NEW"):
+        tasks = [dict(t, max_new_tokens=int(os.environ["MAX_NEW"])) for t in tasks]
     print(f"protocol {PROTOCOL}; first prompt: {tasks[0]['prompt']!r}", flush=True)
     prompts = [plain.encode(t["prompt"]) for t in tasks]
     starts = [_start_of(plain, t["prompt"]) for t in tasks]
@@ -96,12 +101,12 @@ def phase_host():
         eng = ColonyVLLMEngine(model, dev, tok, HOST_VLLM, 0.04, stack_budget="sqrt",
                                stack_cap_max=3.0, log=print, enable_prefix_caching=(cache == "on"))
         try:
-            for R in PREFIXES:
-                key = f"R{R}|{cache}{rep}"
+            for R, dose in [(R, d) for R in PREFIXES for d in (DOSES if R else [1.0])]:
+                key = f"R{R}{'' if dose == 1 else f'@{dose:g}'}|{cache}{rep}"
                 if key in res:
                     continue
                 t0 = time.time()
-                right, texts, lens, seqs = eng.greedy_bench(tasks, plain, stack[:R], im_end)
+                right, texts, lens, seqs = eng.greedy_bench(tasks, plain, stack[:R], im_end, dose=dose)
                 res[key] = dict(right=[bool(x) for x in right.tolist()], lens=lens,
                                 stopped=[bool(h) for _, h in seqs], texts=texts, secs=round(time.time() - t0, 1))
                 _save(res_path, res)
@@ -185,7 +190,7 @@ def phase_report():
         d = _load(f)
         res.update(d)
         tags += [t for t in dict.fromkeys(k.split("|")[0] for k in d) if t not in tags]
-    cfgs = [f"R{R}" for R in PREFIXES] + tags
+    cfgs = [f"R{R}{'' if d == 1 else f'@{d:g}'}" for R in PREFIXES for d in (DOSES if R else [1.0])] + tags
     passes = [f"{c}{r}" for c, r in PASSES]
     lines = ["| config | " + " | ".join(passes) + " | mean % | 95% CI | test[150:] % | len | trunc % | on1=on2 | off1=off2 | on1=off1 |",
              "|" + "---|" * (len(passes) + 9)]

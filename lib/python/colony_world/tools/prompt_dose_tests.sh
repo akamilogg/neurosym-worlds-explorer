@@ -2,14 +2,19 @@
 # The colonies of ab_gsm8k.sh (DISC=1) under other prompts, and their fixed mean vector at many doses.
 #   prompts  full gsm8k test with the standard, the free (no "Be concise") and the bare prompt (vLLM, live colony)
 #   sweep    400 gsm8k train questions no colony used, doses -4..12, random control; then 5 side tasks
-#   confirm  full gsm8k test at the dose chosen in the sweep
-# Run from the repo root (WSL): prompt_dose_tests.sh [prompts|sweep|confirm ...]. Env: PY; HOST_VLLM. Finished work is skipped.
+#   confirm  full gsm8k test at the dose chosen in the sweep (fixed vector, HF)
+#   vllm     the live colonies at several doses in vLLM, full gsm8k test (~12 min on an RTX 4060)
+# Run from the repo root (WSL): prompt_dose_tests.sh [vllm|prompts|sweep|confirm ...]. Env: PY; HOST_VLLM. Finished work is skipped.
+# The colonies and their vectors are versioned in $C, so nothing has to be trained first.
 export PYTHONPATH=lib/python VLLM_LOGGING_LEVEL=WARNING HOST_VLLM=${HOST_VLLM:-runs/.models/qwen15}
-P=${PY:-python}; D=runs/ab-gsm8k-disc; V="$P -m colony_world.tools.vector_dose runs/vector_dose"
-A="--colony A100d=$D-A-s100"; ALL="$A --colony A101d=$D-A-s101 --colony B100d=$D-B-s100 --colony B101d=$D-B-s101"
+P=${PY:-python}; C=resultados/rescates-vs-maestro/colonias; V="$P -m colony_world.tools.vector_dose runs/vector_dose"
+A="--colony A100d=$C/A100d"; ALL="$A --colony A101d=$C/A101d --colony B100d=$C/B100d --colony B101d=$C/B101d"
 ev(){ echo "=== $1 $2"; PASSES=on1,off1 PROTOCOL=$1 OUT=runs/gsm8k_prompts/$1-$2 STACK_DIRS=$4 PREFIXES=$3 $P -m colony_world.tools.gsm8k_prefix_eval host || exit 1; }
-for PHASE in ${@:-prompts sweep confirm}; do case $PHASE in
-  prompts) for p in std free bare; do ev $p A100d 0,1 $D-A-s100; done; ev std A101d 1 $D-A-s101 ;;
+dose(){ echo "=== vllm $1 doses $3"; PASSES=on1 MAX_NEW=512 DOSES=$3 OUT=runs/vllm_dose/$1 STACK_DIRS=$C/$1 PREFIXES=$2 $P -m colony_world.tools.gsm8k_prefix_eval host || exit 1; }
+mkdir -p runs/vector_dose; cp -n $C/vector_*.pt runs/vector_dose/
+for PHASE in ${@:-vllm prompts sweep confirm}; do case $PHASE in
+  vllm) dose A100d 0,1 1,2,3,4; dose A101d 1 1,3; dose B100d 1 1,12; dose B101d 1 1,12 ;;
+  prompts) for p in std free bare; do ev $p A100d 0,1 $C/A100d; done; ev std A101d 1 $C/A101d ;;
   sweep)
     $V $ALL --live --doses A100d:0,1,2,3,4,6 --doses random:3,6 --doses A101d:1,2,3,4 --doses B100d:1,4,8,12,16 \
       --doses B101d:1,4,8,12,16 --doses A100d:0.25,0.5,0.75,1.5,2.5,3.5,5,8,12 --doses A100d:-0.5,-1,-2,-4 \
