@@ -639,8 +639,9 @@ class ColonyNet:
             if cfg.prefix_credit:
                 # Causal prefix gate: on a still-failing sequence, only credit/penalize steps up to the
                 # FIRST originally failing step k* (repairs reasoning bifurcations in autoregressive order!).
-                cum_fail = ((mk <= 0) & ok_w).int().cumsum(dim=2)
-                partial = partial * (cum_fail <= 1).float()
+                fail = ((mk <= 0) & ok_w).int()
+                previous_failures = fail.cumsum(dim=2) - fail
+                partial = partial * (previous_failures == 0).float()
             if pay_mask is not None:
                 partial = partial * pay_mask.unsqueeze(2)
             if nr_w is not None:

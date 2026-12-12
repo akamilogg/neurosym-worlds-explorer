@@ -402,11 +402,11 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         seq_G[2, :] = 5.0  # flips k=2 only (after earlier unfixed failure k=0!)
         X_step = torch.zeros(3, L * H)
 
-        def run_case(prefix_credit):
+        def run_case(prefix_credit, tau=0.0):
             cfg = ColonyConfig(
                 L=L, H=H, W=W, n_max=8, n0=4, species=1, s_max=4, bus_dim=4, pca_dim=0,
                 n_hops=1, channel_credit=0.0, channel_mode="cut", kappa=100.0,
-                step_credit=0.3, prefix_credit=prefix_credit, margin_noise=0.0,
+                step_credit=0.3, prefix_credit=prefix_credit, margin_noise=0.0, margin_tau=tau,
                 mortality=0.0, metabolism=0.0, basal=0.0,
             )
             col = ColonyNet(cfg, device="cpu", seed=7)
@@ -420,6 +420,19 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
 
         self.assertAlmostEqual(run_case(False), 10.0, places=4)
         self.assertAlmostEqual(run_case(True), 0.0, places=5)
+
+        # A smooth reward on an already positive step after the first failure
+        # used to leak through until the second failure, even with no later failure.
+        seq_G.zero_()
+        seq_G[1, :] = 5.0
+        for last in (-0.1, 0.1):
+            seq_m[0, 2] = last
+            self.assertGreater(run_case(False, tau=1.0), 0.0)
+            self.assertAlmostEqual(run_case(True, tau=1.0), 0.0, places=5)
+        seq_G.zero_()
+        seq_G[0, :] = 0.1
+        seq_m[0, 0] = -2.0
+        self.assertGreater(run_case(True, tau=1.0), 0.0)
 
     def test_surgical_colony_hook_interventions(self):
         """Verify SurgicalColonyHook lesions, bus stimulus, host stimulus, and transplants alter logits & telemetry."""
