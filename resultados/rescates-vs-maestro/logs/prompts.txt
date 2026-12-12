@@ -1,0 +1,151 @@
+=== std A100d 0,1
+`torch_dtype` is deprecated! Use `dtype` instead!
+protocol std; first prompt: "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nPlease reason step by step, and put your final answer within \\boxed{}."
+1 checkpoints: ['runs/ab-gsm8k-disc-A-s100/round1_champion.pt']
+WARNING 12-12 11:42:52 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+WARNING 12-12 11:42:53 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+WARNING 12-12 11:42:53 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+WARNING 12-12 11:42:53 [system_utils.py:136] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+[0;36m(EngineCore_DP0 pid=1184)[0;0m WARNING 12-12 11:43:03 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=1184)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1184)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1184)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1184)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=1184)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:01<00:00,  1.01s/it]
+[0;36m(EngineCore_DP0 pid=1184)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:01<00:00,  1.01s/it]
+[0;36m(EngineCore_DP0 pid=1184)[0;0m 
+[0;36m(EngineCore_DP0 pid=1184)[0;0m WARNING 12-12 11:43:08 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=1184)[0;0m WARNING 12-12 11:43:08 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 21.1s (gpu_util=0.81, HF host parked on CPU)
+R0|on1: 982/1319 (74.45%) len=304.4 trunc=9 [167.9s]
+R1|on1: 992/1319 (75.21%) len=303.8 trunc=8 [159.2s]
+[rank0]:[W1212 11:48:13.754162026 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+WARNING 12-12 11:48:16 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+[0;36m(EngineCore_DP0 pid=1381)[0;0m WARNING 12-12 11:48:25 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=1381)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1381)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1381)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1381)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=1381)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  1.72it/s]
+[0;36m(EngineCore_DP0 pid=1381)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  1.72it/s]
+[0;36m(EngineCore_DP0 pid=1381)[0;0m 
+[0;36m(EngineCore_DP0 pid=1381)[0;0m WARNING 12-12 11:48:30 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=1381)[0;0m WARNING 12-12 11:48:30 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 15.6s (gpu_util=0.81, HF host parked on CPU)
+R0|off1: 966/1319 (73.24%) len=306.0 trunc=13 [164.4s]
+R1|off1: 990/1319 (75.06%) len=304.0 trunc=6 [160.5s]
+[rank0]:[W1212 11:53:39.857085439 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+[W1212 11:53:41.533943087 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+=== free A100d 0,1
+`torch_dtype` is deprecated! Use `dtype` instead!
+protocol free; first prompt: "Problem: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nEnd with 'Answer: <number>'."
+1 checkpoints: ['runs/ab-gsm8k-disc-A-s100/round1_champion.pt']
+WARNING 12-12 11:54:10 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+WARNING 12-12 11:54:10 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+WARNING 12-12 11:54:11 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+WARNING 12-12 11:54:11 [system_utils.py:136] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+[0;36m(EngineCore_DP0 pid=1594)[0;0m WARNING 12-12 11:54:18 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=1594)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1594)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1594)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1594)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=1594)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.22it/s]
+[0;36m(EngineCore_DP0 pid=1594)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.22it/s]
+[0;36m(EngineCore_DP0 pid=1594)[0;0m 
+[0;36m(EngineCore_DP0 pid=1594)[0;0m WARNING 12-12 11:54:24 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=1594)[0;0m WARNING 12-12 11:54:24 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 17.2s (gpu_util=0.81, HF host parked on CPU)
+R0|on1: 894/1319 (67.78%) len=226.0 trunc=5 [129.1s]
+R1|on1: 936/1319 (70.96%) len=234.2 trunc=5 [122.3s]
+[rank0]:[W1212 11:58:16.890186969 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+WARNING 12-12 11:58:20 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+[0;36m(EngineCore_DP0 pid=1747)[0;0m WARNING 12-12 11:58:28 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=1747)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1747)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1747)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1747)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=1747)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  1.10it/s]
+[0;36m(EngineCore_DP0 pid=1747)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  1.10it/s]
+[0;36m(EngineCore_DP0 pid=1747)[0;0m 
+[0;36m(EngineCore_DP0 pid=1747)[0;0m WARNING 12-12 11:58:34 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=1747)[0;0m WARNING 12-12 11:58:34 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 15.2s (gpu_util=0.81, HF host parked on CPU)
+R0|off1: 890/1319 (67.48%) len=227.2 trunc=4 [130.2s]
+R1|off1: 936/1319 (70.96%) len=234.1 trunc=6 [124.4s]
+[rank0]:[W1212 12:02:33.286608056 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+[W1212 12:02:34.883705824 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+=== bare A100d 0,1
+`torch_dtype` is deprecated! Use `dtype` instead!
+protocol bare; first prompt: "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?"
+1 checkpoints: ['runs/ab-gsm8k-disc-A-s100/round1_champion.pt']
+WARNING 12-12 12:03:02 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+WARNING 12-12 12:03:02 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+WARNING 12-12 12:03:02 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+WARNING 12-12 12:03:02 [system_utils.py:136] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+[0;36m(EngineCore_DP0 pid=1953)[0;0m WARNING 12-12 12:03:10 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=1953)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1953)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1953)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1953)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=1953)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.16it/s]
+[0;36m(EngineCore_DP0 pid=1953)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.16it/s]
+[0;36m(EngineCore_DP0 pid=1953)[0;0m 
+[0;36m(EngineCore_DP0 pid=1953)[0;0m WARNING 12-12 12:03:16 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=1953)[0;0m WARNING 12-12 12:03:16 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 17.8s (gpu_util=0.81, HF host parked on CPU)
+R0|on1: 945/1319 (71.65%) len=292.3 trunc=6 [154.2s]
+R1|on1: 937/1319 (71.04%) len=293.0 trunc=8 [150.5s]
+[rank0]:[W1212 12:08:01.932369669 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+WARNING 12-12 12:08:04 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+[0;36m(EngineCore_DP0 pid=2103)[0;0m WARNING 12-12 12:08:19 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=2103)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=2103)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=2103)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=2103)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=2103)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.15it/s]
+[0;36m(EngineCore_DP0 pid=2103)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.15it/s]
+[0;36m(EngineCore_DP0 pid=2103)[0;0m 
+[0;36m(EngineCore_DP0 pid=2103)[0;0m WARNING 12-12 12:08:24 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=2103)[0;0m WARNING 12-12 12:08:24 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 21.7s (gpu_util=0.81, HF host parked on CPU)
+R0|off1: 938/1319 (71.11%) len=292.8 trunc=11 [161.6s]
+R1|off1: 933/1319 (70.74%) len=294.4 trunc=7 [157.5s]
+[rank0]:[W1212 12:13:22.089265705 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+[W1212 12:13:24.380568312 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+=== std A101d 1
+`torch_dtype` is deprecated! Use `dtype` instead!
+protocol std; first prompt: "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nPlease reason step by step, and put your final answer within \\boxed{}."
+1 checkpoints: ['runs/ab-gsm8k-disc-A-s101/round1_champion.pt']
+WARNING 12-12 12:13:56 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+WARNING 12-12 12:13:56 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+WARNING 12-12 12:13:57 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+WARNING 12-12 12:13:57 [system_utils.py:136] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+[0;36m(EngineCore_DP0 pid=2447)[0;0m WARNING 12-12 12:14:12 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=2447)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=2447)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=2447)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=2447)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=2447)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.00it/s]
+[0;36m(EngineCore_DP0 pid=2447)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.00it/s]
+[0;36m(EngineCore_DP0 pid=2447)[0;0m 
+[0;36m(EngineCore_DP0 pid=2447)[0;0m WARNING 12-12 12:14:17 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=2447)[0;0m WARNING 12-12 12:14:17 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 25.3s (gpu_util=0.81, HF host parked on CPU)
+R1|on1: 971/1319 (73.62%) len=310.5 trunc=14 [191.2s]
+[rank0]:[W1212 12:17:01.934590539 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+WARNING 12-12 12:17:05 [vllm.py:665] Enforce eager set, overriding optimization level to -O0
+[0;36m(EngineCore_DP0 pid=3558)[0;0m WARNING 12-12 12:17:13 [interface.py:470] Using 'pin_memory=False' as WSL is detected. This may slow down the performance.
+[0;36m(EngineCore_DP0 pid=3558)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=3558)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=3558)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=3558)[0;0m Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+[0;36m(EngineCore_DP0 pid=3558)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.16it/s]
+[0;36m(EngineCore_DP0 pid=3558)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  2.16it/s]
+[0;36m(EngineCore_DP0 pid=3558)[0;0m 
+[0;36m(EngineCore_DP0 pid=3558)[0;0m WARNING 12-12 12:17:18 [serial_utils.py:57] Allowing insecure serialization using pickle due to VLLM_ALLOW_INSECURE_SERIALIZATION=1
+[0;36m(EngineCore_DP0 pid=3558)[0;0m WARNING 12-12 12:17:18 [vllm.py:672] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+    [vLLM] engine up in 14.7s (gpu_util=0.81, HF host parked on CPU)
+R1|off1: 981/1319 (74.37%) len=309.3 trunc=8 [179.4s]
+[rank0]:[W1212 12:20:03.047851165 ProcessGroupNCCL.cpp:1524] Warning: WARNING: destroy_process_group() was not called before program exit, which can leak resources. For more info, please see https://pytorch.org/docs/stable/distributed.html#shutdown (function operator())
+[W1212 12:20:04.785611697 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+=== PROMPTS DONE

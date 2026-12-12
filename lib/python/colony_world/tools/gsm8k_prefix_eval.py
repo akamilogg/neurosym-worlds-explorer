@@ -8,6 +8,9 @@ Phases (argv[1]):
   report   accuracy, lengths, truncation, run-to-run agreement and McNemar.
 Each config is generated in 4 passes: prefix cache on x2, off x2 (reproducibility).
 Env: N (default 1319), OUT (default runs/gsm8k_full_prefix_eval).
+Env: PROTOCOL of the host phase (use one OUT per protocol): concise (default; the loop's prompt, 192 tokens), free (the same
+  without "Be concise (2-4 short lines, no LaTeX)", 768), std (Qwen's math prompt, \\boxed, 768), bare (only the question, 768).
+Env: PASSES (default on1,off1,on2,off2).
 Env: STACK_DIRS (run dirs whose champions form the stack, in order), PREFIXES (stack sizes to measure), HOST_VLLM.
 """
 import gc, json, math, os, sys, time
@@ -18,7 +21,8 @@ OUT = Path(os.environ.get("OUT", "runs/gsm8k_full_prefix_eval"))
 STACK_DIRS = os.environ.get("STACK_DIRS", "runs/v2-joint-multidomain-6n-q15,runs/v2-joint-resume-teacher3b-6n-q15,"
                             "runs/v2-joint-resume-vllm-6n-q15,runs/v2-joint-resume-vllm-6n-q15-night6")
 PREFIXES = [int(x) for x in os.environ.get("PREFIXES", "0,8,9,10,11,12,13").split(",")]
-PASSES = [("on", 1), ("off", 1), ("on", 2), ("off", 2)]
+PASSES = [(p[:-1], int(p[-1])) for p in os.environ.get("PASSES", "on1,off1,on2,off2").split(",")]
+PROTOCOL = os.environ.get("PROTOCOL", "concise")
 MAX_TOK = 192
 HOST_VLLM = os.environ.get("HOST_VLLM", "runs/.models/qwen15")  # host weights vLLM loads (an ext4 copy is faster)
 TEACHER = os.environ.get("TEACHER", "runs/.models/qwen3b")
@@ -40,6 +44,21 @@ def _save(path, obj):
     os.replace(tmp, path)
 
 
+def _protocol_tasks(tasks):
+    """The gsm8k test questions under PROTOCOL; 'boxed' reads the last \\boxed{} number, else the last number."""
+    from colony_world.benchmarks import CONCISE_NUM_SUFFIX, STANDARD_MATH_SUFFIX
+    if PROTOCOL == "concise":
+        return tasks
+    out = []
+    for t in tasks:
+        assert t["prompt"].startswith("Problem: ") and t["prompt"].endswith("\n" + CONCISE_NUM_SUFFIX)
+        q = t["prompt"][len("Problem: "):-len(CONCISE_NUM_SUFFIX) - 1]
+        prompt, ver = {"free": (f"Problem: {q}\nEnd with 'Answer: <number>'.", "number"),
+                       "std": (f"{q}\n{STANDARD_MATH_SUFFIX}", "boxed"), "bare": (q, "boxed")}[PROTOCOL]
+        out.append(dict(t, prompt=prompt, verifier=ver, max_new_tokens=768))
+    return out
+
+
 def phase_host():
     import torch
     from colony_world.benchmarks import load_benchmark
@@ -55,8 +74,12 @@ def phase_host():
     dev, model, tok, plain, im_end = hs["dev"], hs["model"], hs["tok"], hs["plain"], hs["im_end"]
     tasks = load_benchmark("gsm8k", n_life=0, n_holdout=0, n_reserved=N)["reserved"]
     assert len(tasks) == N, len(tasks)
+    tasks = _protocol_tasks(tasks)
+    print(f"protocol {PROTOCOL}; first prompt: {tasks[0]['prompt']!r}", flush=True)
     prompts = [plain.encode(t["prompt"]) for t in tasks]
     starts = [_start_of(plain, t["prompt"]) for t in tasks]
+    old = _load(OUT / "prompts.json")
+    assert not old or old["ids"] == prompts, f"{OUT} holds another protocol or question set"
     _save(OUT / "prompts.json", dict(ids=prompts, starts=starts, im_end=im_end,
                                      answers=[t["answer"] for t in tasks], task_ids=[t["id"] for t in tasks]))
     cps = resolve_resume_checkpoints(STACK_DIRS)

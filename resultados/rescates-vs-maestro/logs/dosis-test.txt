@@ -1,0 +1,24 @@
+`torch_dtype` is deprecated! Use `dtype` instead!
+vector A100d: write at dose 1 = 2.87 % of |h| (mean over layers, max 3.69)
+vector A101d: write at dose 1 = 3.34 % of |h| (mean over layers, max 4.00)
+vector B101d: write at dose 1 = 1.24 % of |h| (mean over layers, max 1.54)
+vector random: write at dose 1 = 2.87 % of |h| (mean over layers, max 3.69)
+cosines: {'A100d|A101d': 0.0059, 'A100d|B101d': 0.0029, 'A100d|random': 0.0094, 'A101d|B101d': 0.0011, 'A101d|random': -0.0013, 'B101d|random': -0.0009}
+The following generation flags are not valid and may be ignored: ['temperature', 'top_p', 'top_k']. Set `TRANSFORMERS_VERBOSITY=info` for more details.
+gsm8k host@0: 37.5% (192 tok: 37.4%) len=50 unfinished=0 loops=0 calcs/answer=0.90 correct=84.9% [209s]
+gsm8k A100d@1: 47.8% (192 tok: 47.5%) len=73 unfinished=4 loops=0 calcs/answer=1.48 correct=89.0% [348s]
+gsm8k A100d@3: 58.8% (192 tok: 57.5%) len=99 unfinished=2 loops=2 calcs/answer=1.95 correct=92.7% [357s]
+gsm8k A101d@1: 44.7% (192 tok: 44.1%) len=65 unfinished=5 loops=5 calcs/answer=1.41 correct=86.6% [391s]
+gsm8k A101d@3: 52.4% (192 tok: 49.8%) len=97 unfinished=2 loops=1 calcs/answer=1.88 correct=91.0% [450s]
+gsm8k random@3: 37.5% (192 tok: 37.1%) len=55 unfinished=0 loops=0 calcs/answer=1.11 correct=85.3% [240s]
+gsm8k B101d@12: 48.3% (192 tok: 47.3%) len=82 unfinished=3 loops=2 calcs/answer=1.50 correct=90.1% [384s]
+[W1212 15:19:20.049796790 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+`torch_dtype` is deprecated! Use `dtype` instead!
+vector A100d: write at dose 1 = 2.87 % of |h| (mean over layers, max 3.69)
+vector random: write at dose 1 = 2.87 % of |h| (mean over layers, max 3.69)
+cosines: {'A100d|random': 0.0094}
+The following generation flags are not valid and may be ignored: ['temperature', 'top_p', 'top_k']. Set `TRANSFORMERS_VERBOSITY=info` for more details.
+gsm8k_std host@0: 73.9% (192 tok: 18.4%) len=305 unfinished=8 loops=0 calcs/answer=1.87 correct=96.1% [1072s]
+gsm8k_std A100d@3: 73.6% (192 tok: 16.4%) len=301 unfinished=9 loops=2 calcs/answer=1.88 correct=96.0% [1011s]
+[W1212 15:54:20.055290141 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator())
+=== TEST DONE

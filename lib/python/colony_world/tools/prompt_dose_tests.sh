@@ -1,0 +1,23 @@
+#!/bin/bash
+# The colonies of ab_gsm8k.sh (DISC=1) under other prompts, and their fixed mean vector at many doses.
+#   prompts  full gsm8k test with the standard, the free (no "Be concise") and the bare prompt (vLLM, live colony)
+#   sweep    400 gsm8k train questions no colony used, doses -4..12, random control; then 5 side tasks
+#   confirm  full gsm8k test at the dose chosen in the sweep
+# Run from the repo root (WSL): prompt_dose_tests.sh [prompts|sweep|confirm ...]. Env: PY; HOST_VLLM. Finished work is skipped.
+export PYTHONPATH=lib/python VLLM_LOGGING_LEVEL=WARNING HOST_VLLM=${HOST_VLLM:-runs/.models/qwen15}
+P=${PY:-python}; D=runs/ab-gsm8k-disc; V="$P -m colony_world.tools.vector_dose runs/vector_dose"
+A="--colony A100d=$D-A-s100"; ALL="$A --colony A101d=$D-A-s101 --colony B100d=$D-B-s100 --colony B101d=$D-B-s101"
+ev(){ echo "=== $1 $2"; PASSES=on1,off1 PROTOCOL=$1 OUT=runs/gsm8k_prompts/$1-$2 STACK_DIRS=$4 PREFIXES=$3 $P -m colony_world.tools.gsm8k_prefix_eval host || exit 1; }
+for PHASE in ${@:-prompts sweep confirm}; do case $PHASE in
+  prompts) for p in std free bare; do ev $p A100d 0,1 $D-A-s100; done; ev std A101d 1 $D-A-s101 ;;
+  sweep)
+    $V $ALL --live --doses A100d:0,1,2,3,4,6 --doses random:3,6 --doses A101d:1,2,3,4 --doses B100d:1,4,8,12,16 \
+      --doses B101d:1,4,8,12,16 --doses A100d:0.25,0.5,0.75,1.5,2.5,3.5,5,8,12 --doses A100d:-0.5,-1,-2,-4 \
+      --doses A101d:0.5,1.5,2.5,6 --doses random:1,8,12 || exit 1
+    $V $A --doses A100d:0,1,2,3,4,6 --doses random:3 --tasks commonsense_qa,openbookqa,arc_challenge,svamp,gsm8k_std || exit 1 ;;
+  confirm)
+    $V $ALL --split test --n 1319 --doses A100d:0,1,3 --doses A101d:1,3 --doses random:3 --doses B101d:12 || exit 1
+    $V $A --split test --n 1319 --tasks gsm8k_std --doses A100d:0,3 || exit 1 ;;
+  *) echo "unknown phase $PHASE"; exit 1 ;;
+esac; done
+echo "=== DONE"

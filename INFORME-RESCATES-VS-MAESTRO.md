@@ -1,6 +1,6 @@
 # INFORME · ¿Un maestro mejor le da a la colonia una dirección mejor? Rescates propios frente a trazas de Qwen2.5-7B
 
-**Fecha:** 12/12/2026 (pruebas del 11/12) · **Huésped:** `Qwen2.5-1.5B-Instruct` congelado · **Maestros:** `Qwen2.5-3B-Instruct` y
+**Fecha:** 12/12/2026 (pruebas del 11 y el 12/12; §6 y §7 añadidos después de la primera versión) · **Huésped:** `Qwen2.5-1.5B-Instruct` congelado · **Maestros:** `Qwen2.5-3B-Instruct` y
 `Qwen2.5-7B-Instruct-AWQ` (4 bits) · `β = 0.04`, `stack_budget sqrt`, `stack_cap_max 3.0`.
 
 Entorno: WSL Ubuntu, torch 2.9.1+cu128, transformers 4.57.6, vLLM 0.14.1, RTX 4060 Laptop 8 GB.
@@ -9,6 +9,7 @@ Entorno: WSL Ubuntu, torch 2.9.1+cu128, transformers 4.57.6, vLLM 0.14.1, RTX 40
 reproducible bit a bit: ~5 % de veredictos cambian entre pasadas con y sin caché de prefijos). Las comparaciones son pareadas, con McNemar
 exacto; una pregunta cuenta como acertada si lo está en ≥ 3 de las 4 pasadas. McNemar compara **esas colonias concretas**: no dice nada
 de la varianza entre colonias entrenadas con otra semilla, que aquí es grande (§4). Datos por pregunta en `resultados/rescates-vs-maestro/`.
+§6 y §7 tienen su propio protocolo, que se indica allí.
 
 ---
 
@@ -21,10 +22,16 @@ de la varianza entre colonias entrenadas con otra semilla, que aquí es grande (
 3. **Con los aciertos a la primera dentro** (comportamiento por defecto), propios y maestro empatan: 38.7/36.5 frente a 38.6/36.5 %. Esos
    aciertos eran el ~56 % de las trazas y tapaban la diferencia.
 4. **La mejor de esas colonias iguala ella sola a la pila R13** (50.2 frente a 50.2 %, p = 0.91). La otra semilla no (43.1 %, p = 2·10⁻⁷).
-5. **La ganancia va con la longitud de la respuesta.** En las 25 configuraciones del huésped medidas, el acierto sigue a los tokens medios con
-   r = 0.98, y casi toda la ganancia neta está en las preguntas donde la respuesta se alarga. La lectura más sencilla es que la colonia
-   enseña al huésped a **escribir el cálculo en vez de saltárselo**, no estrategias nuevas.
-6. Quedan por hacer más semillas, y medir si la colonia de rescates aporta algo con el prompt estándar (§6).
+5. **Cuando el vector aprendido sube el acierto, el huésped escribe más pasos**, y casi toda la ganancia neta está en las preguntas donde la
+   respuesta se alarga (§5). Pero **alargar no basta**: un vector aleatorio que alarga lo mismo no mejora nada (§7).
+6. **La ganancia depende del prompt** (§6). La colonia suma 14.3 puntos con el prompt conciso, 3.3 si solo se quita «Be concise» y nada claro
+   con el estándar o con la pregunta sola. El techo del huésped, en torno al 74 %, no sube.
+7. **La colonia escribe más flojo de lo que conviene** (§7). Su vector medio a **dosis 3** (el triple de fuerza), sin reentrenar, lleva el prompt
+   conciso de 47.8 a **58.8 %** (semilla 100) y de 44.7 a **52.4 %** (101), con 97–99 tokens. El huésped da 37.5 % y un vector aleatorio de la
+   misma fuerza, 37.5 %. A dosis 3 no se ve daño significativo en otras tareas; a dosis 6 sí.
+8. **Corrección a la primera versión.** §4 compara las colonias a su fuerza original, y las del 7B escriben entre 2.3 y 4.7 veces más flojo. Una
+   de ellas sí tenía una dirección útil: a dosis 12 llega al 48.3 %. Los rescates propios siguen ganando a igual fuerza y con cada
+   colonia a su mejor dosis: las trazas del 7B dan una dirección **peor y más débil**, no una que no enseña nada.
 
 ## 1. El 7B como maestro
 
@@ -107,8 +114,9 @@ respuestas peladas. Se hizo dos veces: con todas las trazas y con `--discovered-
   establecido. C, arc_easy y arc_challenge no se mueven en ningún brazo.
 - **Son dos colonias por brazo.** Las dos de A superan a las dos de B, pero entre las dos A hay 7 puntos. El sentido de la diferencia se repite;
   su tamaño está mal medido.
+- **Parte de la diferencia entre A y B es de fuerza**, no solo de dirección: los vectores de B son mucho más pequeños. §7 los compara a igual fuerza.
 
-## 5. De dónde sale la ganancia: respuestas más largas
+## 5. De dónde sale la ganancia: respuestas que desarrollan el cálculo
 
 Cambios frente al huésped, separados por cuánto cambia la longitud de la respuesta a cada pregunta:
 
@@ -124,9 +132,10 @@ Cambios frente al huésped, separados por cuánto cambia la longitud de la respu
 
 - Donde la respuesta no cambia de longitud, el saldo es pequeño o nulo. Donde se alarga, es muy positivo en todos los casos.
 - En las 25 configuraciones del huésped (pilas y colonias), r(tokens, acierto) = **0.98**. Los prefijos de una misma pila no son
-  independientes, así que vale como descripción, no como prueba. Entre modelos no se cumple: el 7B saca 63 % con 52 tokens.
+  independientes, así que vale como descripción, no como prueba. Entre modelos no se cumple: el 7B saca 63 % con 52 tokens. **Tampoco con
+  vectores que no son de una colonia**: uno aleatorio alarga la respuesta sin subir el acierto (§7).
 - El huésped ya falla con respuestas más cortas (46 tokens) que cuando acierta (57).
-- Encaja con INFORME-VECTOR-DIRECCION-COLONIAS §1: con el prompt estándar, que deja razonar, el huésped solo ya da 73.9 % y la pila de 12
+- Encaja con §6 y con INFORME-VECTOR-DIRECCION-COLONIAS §1: con el prompt estándar, que deja razonar, el huésped solo ya da 73.9 % y la pila de 12
   noches añade +0.8 (p = 0.45). La colonia recupera parte de lo que quita el prompt conciso.
 
 **Lo que no explica por qué B no aprende a alargar.** La longitud de las trazas de entrenamiento no basta: repitiendo el Day con los mismos
@@ -137,25 +146,137 @@ están más lejos del huésped (332–339 bifurcaciones en Trace frente a 129–
 **Diferencias entre A y B que este diseño no separa:** quién escribe la traza, el filtro más laxo de B, que en B un 26–43 % de las trazas son del 7B
 sin reescribir, y que cada brazo rescata preguntas distintas.
 
-## 6. Qué se puede concluir y qué falta
+## 6. ¿Depende la ganancia del prompt?
 
-- **Se sostiene:** con este método, las trazas del 7B, tal como se han filtrado y reescrito aquí, no dan una dirección mejor que los rescates propios.
-  Los rescates propios, sin aciertos a la primera, son la mejor señal encontrada.
-- **No se sostiene** «un maestro más grande no sirve»: el 7B respondió con el prompt conciso, en ~52 tokens, y la ganancia observada va con
-  escribir más. No se ha probado un maestro que desarrolle el cálculo.
-- **La hipótesis de partida** (la colonia orienta lo que el huésped ya tiene latente) es compatible con todo lo anterior: lo que se activa aquí parece
-  ser el hábito de calcular paso a paso, que el huésped ya muestra con el prompt estándar.
+La pregunta era si la colonia solo deshace el «Be concise» o si lleva al huésped a su máximo con cualquier prompt. Test completo, colonia en vivo en
+vLLM, 2 pasadas, hasta 768 tokens salvo en el conciso (192). `A100d` es el brazo A de solo rescates con semilla 100.
+
+| prompt | huésped | A100d | dif. | tokens | p (pasada 1 / 2) |
+|---|---|---|---|---|---|
+| conciso (el del bucle) | 35.9 | 50.2 | **+14.3** | 50 → 75 | 6·10⁻²³ / 2·10⁻²⁴ |
+| libre (el mismo sin «Be concise…») | 68.1 | 71.4 | **+3.3** | 227 → 234 | 0.003 / 0.001 |
+| solo la pregunta | 72.5 | 72.1 | −0.3 | 293 → 294 | 0.49 / 1 |
+| estándar de Qwen (`\boxed{}`) | 73.8 | 75.1 | +1.3 | 305 → 304 | 0.44 / 0.032 |
+
+A101d con el prompt estándar: 74.1 % (p = 0.44 / 0.20).
+
+- **No solo deshace «Be concise»:** al quitarlo quedan 3.3 puntos, con casi la misma longitud.
+- **Sigue dependiendo del prompt, aunque menos:** la distancia entre el peor y el mejor prompt baja de 38 a 25 puntos.
+- **No sube el techo:** con los prompts que dejan razonar no hay una mejora clara, y tampoco daño.
+
+Las respuestas se leen aquí con un lector corregido: la regla de respaldo del verificador del bucle (último número del texto) no reconoce un número que
+cierra frase con punto («is $694.»). Cambia 1.1–1.3 puntos con la pregunta sola, 0.4–0.5 con el prompt libre y ≤ 0.15 con los demás. **El bucle no se
+ha tocado**; los resultados de §1–§5 usan el verificador original.
+
+## 7. Dosis: ¿cuánto da de sí la dirección aprendida?
+
+Se sustituye la colonia por su **vector medio fijo** por capa (`stack_vector.calibrate_stack_vector`, con 64 preguntas de entrenamiento) y se multiplica
+por una dosis: 0 es el huésped solo y 1 la fuerza con que escribe la colonia. El límite por capa de la colonia no se aplica, así que puede saturarse.
+HF, greedy, 1 pasada, hasta 512 tokens en gsm8k. Control: una dirección aleatoria en las mismas neuronas con la misma norma por capa.
+
+El barrido usa 400 preguntas **de entrenamiento** de gsm8k que ninguna de estas colonias vio (7040–7439). Al huésped le resultan más fáciles que el test
+(45.8 % frente a 37.5 %). La dosis se eligió ahí y se confirmó en el test completo.
+
+### Barrido (gsm8k conciso, A100d)
+
+| dosis | escritura (% de \|h\|) | acierto | tokens | cálculos por respuesta | cálculos correctos | en bucle |
+|---|---|---|---|---|---|---|
+| −2 | −5.7 | 14.5 | 8 | 0.01 | – | 0 |
+| −0.5 | −1.4 | 29.2 | 31 | 0.59 | 88 % | 0 |
+| 0 (huésped) | 0 | 45.8 | 49 | 0.99 | 90 % | 0 |
+| 0.5 | 1.4 | 54.8 | 62 | 1.23 | 89 % | 0 |
+| 1 | 2.9 | 60.5 | 73 | 1.46 | 91 % | 0 |
+| 2 | 5.7 | 68.0 | 86 | 1.63 | 93 % | 0 |
+| **3** | **8.6** | **71.5** | 97 | 1.79 | 93 % | 0 |
+| 4 | 11.5 | 70.8 | 107 | 1.98 | 96 % | 0 |
+| 6 | 17.2 | 68.5 | 131 | 2.11 | 97 % | 4 |
+| 8 | 23.0 | 57.0 | 156 | 2.44 | 88 % | 18 |
+| 12 | 34.4 | 10.8 | 400 | 4.17 | 71 % | 273 |
+
+- **El efecto es gradual y va en los dos sentidos.** En negativo el huésped deja de calcular y suelta un número; en positivo desarrolla los pasos.
+- **Meseta entre 2 y 6** (3 → 6: +43/−55, p = 0.27); a partir de 8 se satura: repite el enunciado y entra en bucle.
+- A101d tiene la misma curva: 53.8 % a dosis 1, 68.0 % a 3 y 57.8 % a 6.
+- **El vector fijo se parece a la colonia en vivo:** 60.5 frente a 61.8 % en A100d (p = 0.44) y 53.8 frente a 50.8 % en A101d (p = 0.036, a favor del fijo).
+
+La misma pregunta del test (60 chicas, el doble de chicos, 5 alumnos por profesor; respuesta: 36):
+
+| | respuesta |
+|---|---|
+| huésped | There are 30 boys. 5 students per teacher, so 60 girls / 5 = 12 teachers. Answer: 12. |
+| aleatorio, dosis 3 | Answer: 6 |
+| A100d, dosis 1 | There are 60 girls, so there are 2 * 60 = 120 boys. Total students are 60 + 120 = 180. 5 students per teacher, so 180 / 5 = 36 teachers. Answer: 36. |
+| A100d, dosis 3 | There are 60 girls, twice as many boys as girls, so 120 boys. 180 students total. 5 students per teacher, so 180/5 = 36 teachers. Answer: 36. |
+
+### Confirmación en el test completo (1319)
+
+| | acierto | tokens | cálculos correctos | frente al huésped |
+|---|---|---|---|---|
+| huésped | 37.5 | 50 | 85 % | |
+| aleatorio, dosis 3 | 37.5 | 55 | 85 % | +125/−124, p = 1 |
+| A100d, dosis 1 | 47.8 | 73 | 89 % | +235/−98, p = 4·10⁻¹⁴ |
+| **A100d, dosis 3** | **58.8** | 99 | 93 % | +365/−83, p = 3·10⁻⁴³ |
+| A101d, dosis 1 | 44.7 | 65 | 87 % | +167/−72, p = 7·10⁻¹⁰ |
+| **A101d, dosis 3** | **52.4** | 97 | 91 % | +288/−91, p = 6·10⁻²⁵ |
+| B101d, dosis 12 | 48.3 | 82 | 90 % | +266/−123, p = 3·10⁻¹³ |
+| *prompt estándar:* huésped | 73.9 | 305 | 96 % | |
+| *prompt estándar:* A100d, dosis 3 | 73.6 | 301 | 96 % | +91/−95, p = 0.83 |
+
+- **De dosis 1 a 3:** +252/−107 en A100d (p = 10⁻¹⁴) y +214/−112 en A101d (p = 2·10⁻⁸). Con el límite de 192 tokens del bucle, la dosis 3 da 57.5 y 49.8 %.
+- **La semilla sigue pesando:** a dosis 3, A100d queda 6.4 puntos por encima de A101d (p = 8·10⁻⁶).
+- La distancia entre el prompt conciso y el estándar baja de 36 a 15 puntos, con un tercio de los tokens. El techo no se mueve.
+- El huésped da aquí 37.5 % y en §1–§6 35.9 %. El motor es otro (HF frente a vLLM); no se ha comprobado que esa sea la causa. Solo se compara
+  dentro de cada prueba.
+
+### Dirección, longitud y fuerza
+
+- **Alargar no basta.** En el barrido, el vector aleatorio a dosis 6 da respuestas de 71 tokens y 46.5 %; A100d a dosis 1, 73 tokens y 60.5 %
+  (+85/−29, p = 10⁻⁷). Es un solo vector aleatorio.
+- **No hay una dirección única.** Lo que A100d y A101d escriben en el residual es casi perpendicular (coseno medio por capa 0.01; sumando las
+  capas, 0.04) y las dos mejoran. Son vectores de otras neuronas, así que no se descarta que converjan en capas posteriores.
+- **El 7B, a igual fuerza.** La escritura media a dosis 1 es 2.9 y 3.3 % de \|h\| en A100d y A101d, y 0.7 y 1.2 % en B100d y B101d (barrido):
+
+| fuerza parecida | rescates propios | trazas del 7B | |
+|---|---|---|---|
+| semilla 100, 8.6 % de \|h\| | 71.5 (dosis 3) | 40.2 (dosis 12) | +22/−147, p = 7·10⁻²⁴ |
+| semilla 101, ~10 % de \|h\| | 68.0 (dosis 3) | 55.2 (dosis 8) | +40/−91, p = 10⁻⁵ |
+
+  B100d no mejora a ninguna dosis y acaba empeorando (36.0 % a 16). B101d sí mejora: 57.5 % a dosis 12 en el barrido, 48.3 % en el test, por debajo de
+  A101d (p = 0.007) y A100d a dosis 3.
+
+### Otras tareas (A100d; 400 preguntas de entrenamiento, 300 en svamp)
+
+| | huésped | dosis 1 | dosis 3 | dosis 6 | aleatorio, dosis 3 |
+|---|---|---|---|---|---|
+| svamp | 65.3 | 72.0 | **76.0** (p = 6·10⁻⁴) | 76.3 | 66.3 |
+| gsm8k, prompt estándar | 86.2 | 86.0 | 86.8 | **76.0** (p = 3·10⁻⁷) | 82.5 |
+| commonsense_qa | 69.5 | 70.8 | 71.8 | 69.5 | 67.5 |
+| openbookqa | 73.0 | 72.8 | 70.2 (p = 0.19) | **66.0** (p = 0.003) | 71.2 |
+| arc_challenge | 75.5 | 74.0 | 73.2 (p = 0.31) | **68.5** (p = 0.005) | 72.5 |
+
+La mejora se queda en la aritmética con respuesta breve. Con 400 preguntas no se puede descartar que la dosis 3 quite 2–3 puntos en opción múltiple.
+Los datos de entrenamiento de gsm8k con el prompt estándar dan 86 % al huésped, 12 puntos más que el test: ahí no sirven como cifra absoluta.
+
+## 8. Qué se puede concluir y qué falta
+
+- **Se sostiene:** con este método, las trazas del 7B, tal como se han filtrado y reescrito aquí, no dan una dirección mejor que los rescates propios,
+  tampoco a igual fuerza. Los rescates propios, sin aciertos a la primera, son la mejor señal encontrada.
+- **No se sostiene** «un maestro más grande no sirve»: el 7B respondió con el prompt conciso, en ~52 tokens, y una de sus dos colonias sí aprendió algo
+  útil. No se ha probado un maestro que desarrolle el cálculo.
+- **La hipótesis de partida** (la colonia orienta lo que el huésped ya tiene latente) sale reforzada: la dirección aprendida hace que calcule paso a paso
+  donde se lo saltaba, una aleatoria no, y el límite es lo que el huésped ya sabe hacer con un buen prompt.
+- **Uso práctico:** respuestas breves con mejor acierto (58.8 % con 99 tokens, frente a 73.9 % con 305). No libera del todo del prompt. Como el efecto es
+  propio de la tarea, encaja con un router que aplique la dosis solo donde toca; esa combinación no se ha medido.
 
 Pruebas siguientes, por orden:
 
-1. **Prompt estándar** (`tools/gsm8k_standard_eval.py`) sobre la colonia A solo rescates s100. Si no suma, la ganancia es solo recuperar el
-   razonamiento que quita el prompt conciso.
-2. **Más semillas** de A y B solo rescates (≥ 5 por brazo), para medir el tamaño del efecto.
+1. **Dosis en vLLM con la colonia en vivo** y con el router, como opción y sin cambiar el valor por defecto. La dosis 3 solo está medida con el vector
+   fijo en HF, y el límite por capa puede impedir que la colonia en vivo llegue a esa fuerza.
+2. **Más semillas** de A y B solo rescates (≥ 5 por brazo) y varios vectores aleatorios, comparando siempre por curva de dosis.
 3. **Maestro sin «Be concise»**, con trazas de longitud parecida a los rescates propios.
 4. Run de 6 noches en 4 tareas desde cero con `--discovered-only`. En la pila original solo el 23 % de las trazas eran rescates (37 % en gsm8k).
    Hay que vigilar las tareas de opción múltiple: los aciertos a la primera estaban para no dañarlas.
 
-## 7. Código y cómo repetirlo
+## 9. Código y cómo repetirlo
 
 Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta como antes, salvo la corrección del índice:
 
@@ -169,12 +290,15 @@ Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta com
 | script (`lib/python/colony_world/tools/`) | para qué |
 |---|---|
 | `ab_gsm8k.sh` | el A/B entero: 2 brazos × semillas y evaluación. `DISC=1` para solo rescates |
-| `gsm8k_prefix_eval.py` | test completo de gsm8k por prefijo de pila y por maestro (4 pasadas) |
+| `gsm8k_prefix_eval.py` | test completo de gsm8k por prefijo de pila y por maestro (4 pasadas); `PROTOCOL` elige el prompt y `PASSES` las pasadas |
 | `gsm8k_ab_report.py` | tablas de §2, §4 y §5: acierto, longitud, McNemar y reparto por cambio de longitud |
 | `day_trace_lengths.py` | longitud de las trazas que entrenan cada brazo |
 | `teacher_reach.py` | alcanzabilidad de trazas propias, del maestro y reescritas |
 | `teacher_slices.py` | 7B frente a 3B en las rebanadas de vida |
 | `projection_inspect.py` | cuántas proyecciones conservan el cálculo |
+| `vector_dose.py` | barrido de dosis del vector medio de cada colonia, con control aleatorio (§7) |
+| `prompt_dose_tests.sh` | §6 y §7 enteros: `prompts`, `sweep` y `confirm` |
+| `prompt_dose_report.py` | tablas de §6 y §7 y cosenos entre vectores |
 
 Las tablas se rehacen sin GPU:
 
@@ -182,7 +306,9 @@ Las tablas se rehacen sin GPU:
 cd lib/python
 python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs-maestro/ab_per_question.json --pairs A100d:B100d,A101d:B101d
 python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs-maestro/pilas_per_question.json --pairs R8:R13-7Bp
+python -m colony_world.tools.prompt_dose_report --data ../../resultados/rescates-vs-maestro
 ```
 
 En `ab_per_question.json`, `A100d` es el brazo A con semilla 100 y solo rescates; sin la `d`, con todas las trazas. En `pilas_per_question.json`, los
-sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. Los checkpoints y las respuestas completas se quedan en `runs/`, que no se versiona.
+sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. La salida completa de la última orden, con todas las dosis,
+está en `prompts_dosis_tablas.md`. Los checkpoints, los vectores y las respuestas completas se quedan en `runs/`, que no se versiona.

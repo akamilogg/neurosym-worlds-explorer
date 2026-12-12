@@ -1,5 +1,5 @@
 """Compare gsm8k_prefix_eval results across run dirs: accuracy, output length, McNemar (a question counts as right when
-at least 3 of its 4 passes are) and where the change comes from (answers that got longer, stayed or got shorter).
+more than half of its passes are: 3 of 4, 2 of 2) and where the change comes from (answers that got longer, stayed or got shorter).
 
 Run from the repo root (no GPU):
   python -m colony_world.tools.gsm8k_ab_report [--pairs a:b,..] [--export per_question.json] label=dir:config ...
@@ -8,7 +8,7 @@ The first config is the base every other one is compared with."""
 import argparse, json, math
 from pathlib import Path
 
-PASSES = ("on1", "off1", "on2", "off2")
+PASSES = ("on1", "off1", "on2", "off2")  # --passes takes a subset
 
 
 def mcnemar(b, c):
@@ -16,16 +16,16 @@ def mcnemar(b, c):
     return 1.0 if n == 0 else min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n)
 
 
-def load(spec):
+def load(spec, passes=PASSES):
     label, src = spec.split("=", 1)
     d, cfg = src.rsplit(":", 1)
     for f in [Path(d) / "host.json"] + sorted(Path(d).glob("teacher*.json")):
         if f.exists():
             j = json.loads(f.read_text(encoding="utf-8"))
-            if all(f"{cfg}|{p}" in j for p in PASSES):
-                return label, dict(right=["".join("01"[bool(x)] for x in j[f"{cfg}|{p}"]["right"]) for p in PASSES],
-                                   lens=[j[f"{cfg}|{p}"]["lens"] for p in PASSES])
-    raise SystemExit(f"{spec}: config {cfg} with its 4 passes not found in {d}")
+            if all(f"{cfg}|{p}" in j for p in passes):
+                return label, dict(right=["".join("01"[bool(x)] for x in j[f"{cfg}|{p}"]["right"]) for p in passes],
+                                   lens=[j[f"{cfg}|{p}"]["lens"] for p in passes])
+    raise SystemExit(f"{spec}: config {cfg} with passes {passes} not found in {d}")
 
 
 def main():
@@ -34,13 +34,15 @@ def main():
     ap.add_argument("--pairs", default="")
     ap.add_argument("--export", default="")
     ap.add_argument("--load", default="")
+    ap.add_argument("--passes", default=",".join(PASSES))
     a = ap.parse_args()
-    data = json.loads(Path(a.load).read_text(encoding="utf-8")) if a.load else dict(load(s) for s in a.configs)
+    passes = a.passes.split(",")
+    data = json.loads(Path(a.load).read_text(encoding="utf-8")) if a.load else dict(load(s, passes) for s in a.configs)
     if a.export:
         Path(a.export).parent.mkdir(parents=True, exist_ok=True)
         Path(a.export).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-    maj = {k: [sum(int(c) for c in x) >= 3 for x in zip(*v["right"])] for k, v in data.items()}
-    ln = {k: [sum(x) / 4 for x in zip(*v["lens"])] for k, v in data.items()}
+    maj = {k: [2 * sum(int(c) for c in x) > len(x) for x in zip(*v["right"])] for k, v in data.items()}
+    ln = {k: [sum(x) / len(x) for x in zip(*v["lens"])] for k, v in data.items()}
     acc = {k: 100 * sum(r.count("1") for r in v["right"]) / sum(len(r) for r in v["right"]) for k, v in data.items()}
     base = next(iter(data))
     n = len(maj[base])
