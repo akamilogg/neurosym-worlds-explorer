@@ -1,0 +1,209 @@
+  [Teacher cache hit] qwen7b-awq on gsm8k_4920_5260: 244/340 (71.8%) <- qwen7b-awq_gsm8k_4920_5260.json
+  [Teacher cache hit] qwen7b-awq on gsm8k_5600_5940: 247/340 (72.6%) <- qwen7b-awq_gsm8k_5600_5940.json
+  [Teacher cache hit] qwen7b-awq on gsm8k_6280_6620: 224/340 (65.9%) <- qwen7b-awq_gsm8k_6280_6620.json
+  [vLLM loaded] qwen7b-awq (dtype=bfloat16, gpu_util=0.86)
+  [Teacher vLLM] qwen7b-awq on linear_cot_4920_5260: 52/340 (15.3%), avg_len=21.5 [13.9s -> qwen7b-awq_linear_cot_4920_5260.json]
+  [Teacher vLLM] qwen7b-awq on commonsense_qa_4920_5260: 268/340 (78.8%), avg_len=24.3 [19.8s -> qwen7b-awq_commonsense_qa_4920_5260.json]
+  [Teacher vLLM] qwen7b-awq on openbookqa_0_340: 259/340 (76.2%), avg_len=24.8 [19.6s -> qwen7b-awq_openbookqa_0_340.json]
+  [Teacher vLLM] qwen7b-awq on linear_cot_5600_5940: 61/340 (17.9%), avg_len=20.7 [13.8s -> qwen7b-awq_linear_cot_5600_5940.json]
+  [Teacher vLLM] qwen7b-awq on commonsense_qa_5600_5940: 261/340 (76.8%), avg_len=24.5 [20.0s -> qwen7b-awq_commonsense_qa_5600_5940.json]
+  [Teacher vLLM] qwen7b-awq on openbookqa_643_983: 285/340 (83.8%), avg_len=23.1 [19.1s -> qwen7b-awq_openbookqa_643_983.json]
+  [Teacher vLLM] qwen7b-awq on linear_cot_6280_6620: 71/340 (20.9%), avg_len=21.0 [13.7s -> qwen7b-awq_linear_cot_6280_6620.json]
+  [Teacher vLLM] qwen7b-awq on commonsense_qa_6280_6620: 272/340 (80.0%), avg_len=24.5 [20.5s -> qwen7b-awq_commonsense_qa_6280_6620.json]
+  [Teacher vLLM] qwen7b-awq on openbookqa_1323_1663: 281/340 (82.6%), avg_len=24.9 [20.0s -> qwen7b-awq_openbookqa_1323_1663.json]
+=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP (live, host=qwen15 [1.54B, 28L x 8960], W=12, ticks=3000, rounds=['linear_cot+commonsense_qa+openbookqa+gsm8k', 'linear_cot+commonsense_qa+openbookqa+gsm8k', 'linear_cot+commonsense_qa+openbookqa+gsm8k', 'linear_cot+commonsense_qa+openbookqa+gsm8k', 'linear_cot+commonsense_qa+openbookqa+gsm8k', 'linear_cot+commonsense_qa+openbookqa+gsm8k'], always=['C'], zs_probes=['svamp', 'arc_easy', 'arc_challenge'], stack_budget=sqrt(max=3.0), sc=0.5, td=True, sg_only=True, learn=lamarck, day_backend=hf, gen=vllm, dtype=bfloat16, attn=sdpa, vram=8.6GB) ===
+    [vLLM] engine up in 17.6s (gpu_util=0.82, HF host parked on CPU)
+  [Round 0 · Qwen Base (37.8s)] linear_cot:119/150 (79.3%) | commonsense_qa:104/150 (69.3%) | openbookqa:108/150 (72.0%) | gsm8k:59/150 (39.3%) | C:250/250 (100.0%) | svamp[ZS]:100/150 (66.7%) | arc_easy[ZS]:132/150 (88.0%) | arc_challenge[ZS]:113/150 (75.3%) || AVG=72.00% | ZS_AVG=76.67%
+  [Round 0 · Resumed Stack R=8 from ['round1_champion.pt', 'round2_champion.pt', 'round5_champion.pt', 'round6_champion.pt', 'round1_champion.pt', 'round4_champion.pt', 'round5_champion.pt', 'round6_champion.pt'] (25.7s)] linear_cot:140/150 (93.3%, +21, +25/-4, p=0.0001037) | commonsense_qa:108/150 (72.0%, +4, +8/-4, p=0.3877) | openbookqa:108/150 (72.0%, +0, +3/-3, p=1) | gsm8k:74/150 (49.3%, +15, +26/-11, p=0.02007) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:103/150 (68.7%, +3, +11/-8, p=0.6476) | arc_easy[ZS]:131/150 (87.3%, -1, +1/-2, p=1) | arc_challenge[ZS]:113/150 (75.3%, +0, +5/-5, p=1) || AVG=77.25% (+5.25 pts) | ZS_AVG=77.11% (+0.44 pts)
+
+--- ROUND 1/6 [JOINT MULTI-DOMAIN] [TEACHER]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[4920..5260], commonsense_qa[4920..5260], openbookqa[0..340], gsm8k[4920..5260]], REHEARSAL=['C'] (stack=8) ---
+    [vLLM] engine up in 16.8s (gpu_util=0.76, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.7s (gpu_util=0.76, HF host parked on CPU)
+    [Adaptive Day] discovered=11/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 18.9s (gpu_util=0.76, HF host parked on CPU)
+  Day 1 (linear_cot, 86.7s) [day hook: fused, 0.3s]: greedy=322/340, discovered=13 (t_proj=0, t_raw=0), kept=124/340 (36.5%, filtered trunc=3/unreach=0/lucky=0)
+    [vLLM] engine up in 19.1s (gpu_util=0.76, HF host parked on CPU)
+    [Adaptive Day] discovered=15/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 16.9s (gpu_util=0.75, HF host parked on CPU)
+    [Adaptive Day] discovered=19/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 18.8s (gpu_util=0.75, HF host parked on CPU)
+  Day 1 (commonsense_qa, 75.5s) [day hook: fused, 0.3s]: greedy=241/340, discovered=22 (t_proj=13, t_raw=0), kept=100/340 (29.4%, filtered trunc=0/unreach=0/lucky=6)
+    [vLLM] engine up in 20.1s (gpu_util=0.75, HF host parked on CPU)
+    [Adaptive Day] discovered=9/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 16.6s (gpu_util=0.75, HF host parked on CPU)
+    [Adaptive Day] discovered=15/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 17.6s (gpu_util=0.75, HF host parked on CPU)
+  Day 1 (openbookqa, 80.9s) [day hook: fused, 0.3s]: greedy=217/340, discovered=22 (t_proj=7, t_raw=0), kept=117/340 (34.4%, filtered trunc=0/unreach=0/lucky=9)
+    [vLLM] engine up in 17.9s (gpu_util=0.75, HF host parked on CPU)
+  Day 1 (gsm8k, 75.8s) [day hook: fused, 0.3s]: greedy=72/120, discovered=32 (t_proj=5, t_raw=0), kept=104/120 (86.7%, filtered trunc=9/unreach=3/lucky=0)
+  Trace 1 around Qwen+stack (169.3s): 605 qs, 1746 steps (pruned 88.6%, bifs=292)
+    sleep 1 tick  500/3000 ( 23.7s) alive=2145 net=-0.33 norm=0.44 bus=0.07
+    sleep 1 tick 1000/3000 ( 45.1s) alive=2215 net=+1.17 norm=0.47 bus=0.05
+    sleep 1 tick 1500/3000 ( 67.7s) alive=2190 net=-0.58 norm=0.48 bus=0.09
+    sleep 1 tick 2000/3000 ( 90.0s) alive=2186 net=+1.33 norm=0.51 bus=0.10
+    sleep 1 tick 2500/3000 (112.3s) alive=2168 net=+1.00 norm=0.48 bus=0.08
+    sleep 1 tick 3000/3000 (134.4s) alive=2240 net=-1.08 norm=0.52 bus=0.10
+    [vLLM] engine up in 21.1s (gpu_util=0.74, HF host parked on CPU)
+  Consolidate 1 (90.4s, evals=6, aborts=4, strict=True, top_ws=[9, 6, 11, 10], sur=[0.0126, 0.0292, 0.0332, 0.003, 0.0345, 0.0117, 0.0427, 0.0342, 0.0344, 0.0464, 0.0353, 0.042]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 74.38% -> 75.00% [linear_cot:93.8->93.8%, commonsense_qa:68.8->70.0%, openbookqa:72.5->73.8%, gsm8k:62.5->62.5%] | hold_bal 79.25% -> 79.75% | accepted=True (w*=11, s*=1.0)
+  [Judge R1 (25.7s)] linear_cot:141/150 (94.0%, +22, +25/-3, p=2.744e-05) | commonsense_qa:110/150 (73.3%, +6, +9/-3, p=0.146) | openbookqa:109/150 (72.7%, +1, +3/-2, p=1) | gsm8k:76/150 (50.7%, +17, +28/-11, p=0.009475) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:108/150 (72.0%, +8, +16/-8, p=0.1516) | arc_easy[ZS]:132/150 (88.0%, +0, +1/-1, p=1) | arc_challenge[ZS]:112/150 (74.7%, -1, +3/-4, p=1) || AVG=78.05% (+6.05 pts) | ZS_AVG=78.22% (+1.55 pts) [round 741.1s]
+
+--- ROUND 2/6 [JOINT MULTI-DOMAIN] [ON-POLICY]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[5260..5600], commonsense_qa[5260..5600], openbookqa[303..643], gsm8k[5260..5600]], REHEARSAL=['C'] (stack=9) ---
+    [vLLM] engine up in 17.6s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=3/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.4s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=7/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 17.1s (gpu_util=0.74, HF host parked on CPU)
+  Day 2 (linear_cot, 78.9s) [day hook: fused, 0.2s]: greedy=325/340, discovered=9 (t_proj=0, t_raw=0), kept=125/340 (36.8%, filtered trunc=0/unreach=0/lucky=0)
+    [vLLM] engine up in 16.7s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=7/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.4s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=9/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 18.4s (gpu_util=0.74, HF host parked on CPU)
+  Day 2 (commonsense_qa, 68.1s) [day hook: fused, 0.2s]: greedy=227/340, discovered=13 (t_proj=0, t_raw=0), kept=88/340 (25.9%, filtered trunc=0/unreach=0/lucky=3)
+    [vLLM] engine up in 18.7s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=3/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.4s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 18.1s (gpu_util=0.74, HF host parked on CPU)
+  Day 2 (openbookqa, 72.0s) [day hook: fused, 0.2s]: greedy=245/340, discovered=11 (t_proj=0, t_raw=0), kept=96/340 (28.2%, filtered trunc=0/unreach=0/lucky=3)
+    [vLLM] engine up in 17.9s (gpu_util=0.74, HF host parked on CPU)
+  Day 2 (gsm8k, 60.8s) [day hook: fused, 0.2s]: greedy=73/120, discovered=27 (t_proj=0, t_raw=0), kept=100/120 (83.3%, filtered trunc=1/unreach=3/lucky=0)
+  Trace 2 around Qwen+stack (165.6s): 569 qs, 1607 steps (pruned 89.1%, bifs=194)
+    sleep 2 tick  500/3000 ( 23.3s) alive=2238 net=-0.67 norm=0.47 bus=0.05
+    sleep 2 tick 1000/3000 ( 45.6s) alive=2211 net=+0.83 norm=0.51 bus=0.08
+    sleep 2 tick 1500/3000 ( 67.2s) alive=2200 net=+0.75 norm=0.54 bus=0.09
+    sleep 2 tick 2000/3000 ( 90.0s) alive=2170 net=+0.50 norm=0.55 bus=0.14
+    sleep 2 tick 2500/3000 (112.0s) alive=2257 net=-0.25 norm=0.55 bus=0.14
+    sleep 2 tick 3000/3000 (133.8s) alive=2256 net=+1.75 norm=0.58 bus=0.11
+    [vLLM] engine up in 19.9s (gpu_util=0.74, HF host parked on CPU)
+  Consolidate 2 (92.5s, evals=6, aborts=5, strict=True, top_ws=[8, 3, 2, 10], sur=[0.0318, 0.0161, 0.041, 0.0439, 0.0314, 0.0282, 0.0231, 0.0179, 0.0451, 0.0132, 0.0323, 0.011]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 70.31% -> 70.62% [linear_cot:98.8->98.8%, commonsense_qa:65.0->65.0%, openbookqa:62.5->60.0%, gsm8k:55.0->58.8%] | hold_bal 76.00% -> 76.25% | accepted=True (w*=2, s*=0.8)
+  [Judge R2 (23.6s)] linear_cot:141/150 (94.0%, +22, +25/-3, p=2.744e-05) | commonsense_qa:111/150 (74.0%, +7, +9/-2, p=0.06543) | openbookqa:106/150 (70.7%, -2, +3/-5, p=0.7266) | gsm8k:71/150 (47.3%, +12, +23/-11, p=0.05761) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:101/150 (67.3%, +1, +12/-11, p=1) | arc_easy[ZS]:131/150 (87.3%, -1, +1/-2, p=1) | arc_challenge[ZS]:111/150 (74.0%, -2, +3/-5, p=0.7266) || AVG=77.12% (+5.12 pts) | ZS_AVG=76.22% (-0.45 pts) [round 697.6s]
+
+--- ROUND 3/6 [JOINT MULTI-DOMAIN] [TEACHER]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[5600..5940], commonsense_qa[5600..5940], openbookqa[643..983], gsm8k[5600..5940]], REHEARSAL=['C'] (stack=10) ---
+    [vLLM] engine up in 19.2s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=5/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 16.6s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=11/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 18.9s (gpu_util=0.74, HF host parked on CPU)
+  Day 3 (linear_cot, 80.2s) [day hook: fused, 0.3s]: greedy=317/340, discovered=18 (t_proj=0, t_raw=0), kept=131/340 (38.5%, filtered trunc=0/unreach=0/lucky=0)
+    [vLLM] engine up in 17.6s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=14/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 18.1s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=20/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 23.7s (gpu_util=0.74, HF host parked on CPU)
+  Day 3 (commonsense_qa, 78.1s) [day hook: fused, 0.3s]: greedy=234/340, discovered=22 (t_proj=11, t_raw=0), kept=109/340 (32.1%, filtered trunc=0/unreach=0/lucky=3)
+    [vLLM] engine up in 18.9s (gpu_util=0.74, HF host parked on CPU)
+    [Adaptive Day] discovered=19/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 15.0s (gpu_util=0.74, HF host parked on CPU)
+  Day 3 (openbookqa, 55.6s) [day hook: fused, 0.3s]: greedy=161/240, discovered=25 (t_proj=15, t_raw=2), kept=104/240 (43.3%, filtered trunc=0/unreach=0/lucky=7)
+    [vLLM] engine up in 16.9s (gpu_util=0.74, HF host parked on CPU)
+  Day 3 (gsm8k, 75.6s) [day hook: fused, 0.3s]: greedy=79/120, discovered=35 (t_proj=7, t_raw=0), kept=114/120 (95.0%, filtered trunc=1/unreach=2/lucky=0)
+  Trace 3 around Qwen+stack (192.3s): 618 qs, 1701 steps (pruned 88.6%, bifs=284)
+    sleep 3 tick  500/3000 ( 22.6s) alive=2207 net=-0.58 norm=0.45 bus=0.07
+    sleep 3 tick 1000/3000 ( 42.4s) alive=2219 net=-0.08 norm=0.49 bus=0.05
+    sleep 3 tick 1500/3000 ( 62.6s) alive=2162 net=-1.17 norm=0.49 bus=0.09
+    sleep 3 tick 2000/3000 ( 84.8s) alive=2197 net=-1.67 norm=0.55 bus=0.10
+    sleep 3 tick 2500/3000 (106.0s) alive=2195 net=-0.08 norm=0.55 bus=0.10
+    sleep 3 tick 3000/3000 (126.8s) alive=2248 net=-0.50 norm=0.56 bus=0.12
+    [vLLM] engine up in 16.0s (gpu_util=0.73, HF host parked on CPU)
+  Consolidate 3 (82.4s, evals=6, aborts=3, strict=True, top_ws=[2, 0, 11, 7], sur=[0.0448, 0.0107, 0.0493, 0.0313, 0.0168, 0.0259, 0.0253, 0.0367, 0.0104, 0.0355, 0.0138, 0.0407]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 69.06% -> 70.94% [linear_cot:93.8->96.2%, commonsense_qa:56.2->55.0%, openbookqa:71.2->73.8%, gsm8k:55.0->58.8%] | hold_bal 75.00% -> 76.50% | accepted=True (w*=0, s*=1.0)
+  [Judge R3 (25.1s)] linear_cot:143/150 (95.3%, +24, +25/-1, p=8.047e-07) | commonsense_qa:110/150 (73.3%, +6, +8/-2, p=0.1094) | openbookqa:107/150 (71.3%, -1, +3/-4, p=1) | gsm8k:65/150 (43.3%, +6, +20/-14, p=0.3915) | C:250/250 (100.0%, +0) | svamp[ZS]:101/150 (67.3%, +1, +10/-9, p=1) | arc_easy[ZS]:132/150 (88.0%, +0, +2/-2, p=1) | arc_challenge[ZS]:111/150 (74.0%, -2, +3/-5, p=0.7266) || AVG=76.66% (+4.66 pts) | ZS_AVG=76.44% (-0.23 pts) [round 718.6s]
+
+--- ROUND 4/6 [JOINT MULTI-DOMAIN] [ON-POLICY]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[5940..6280], commonsense_qa[5940..6280], openbookqa[983..1323], gsm8k[5940..6280]], REHEARSAL=['C'] (stack=11) ---
+    [vLLM] engine up in 18.1s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 15.4s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=14/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 22.4s (gpu_util=0.73, HF host parked on CPU)
+  Day 4 (linear_cot, 83.5s) [day hook: fused, 0.3s]: greedy=313/340, discovered=19 (t_proj=0, t_raw=0), kept=128/340 (37.6%, filtered trunc=0/unreach=0/lucky=0)
+    [vLLM] engine up in 16.6s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=3/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.6s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=5/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.0s (gpu_util=0.73, HF host parked on CPU)
+  Day 4 (commonsense_qa, 64.3s) [day hook: fused, 0.3s]: greedy=249/340, discovered=7 (t_proj=0, t_raw=0), kept=94/340 (27.6%, filtered trunc=0/unreach=0/lucky=5)
+    [vLLM] engine up in 17.2s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.4s (gpu_util=0.73, HF host parked on CPU)
+    [Adaptive Day] discovered=12/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.5s (gpu_util=0.73, HF host parked on CPU)
+  Day 4 (openbookqa, 68.0s) [day hook: fused, 0.3s]: greedy=249/340, discovered=14 (t_proj=0, t_raw=0), kept=102/340 (30.0%, filtered trunc=0/unreach=0/lucky=9)
+    [vLLM] engine up in 17.9s (gpu_util=0.73, HF host parked on CPU)
+  Day 4 (gsm8k, 74.5s) [day hook: fused, 0.3s]: greedy=59/120, discovered=37 (t_proj=0, t_raw=0), kept=96/120 (80.0%, filtered trunc=0/unreach=0/lucky=0)
+  Trace 4 around Qwen+stack (185.9s): 580 qs, 1580 steps (pruned 89.2%, bifs=202)
+    sleep 4 tick  500/3000 ( 22.9s) alive=2171 net=+1.00 norm=0.61 bus=0.07
+    sleep 4 tick 1000/3000 ( 45.3s) alive=2264 net=-0.17 norm=0.71 bus=0.11
+    sleep 4 tick 1500/3000 ( 67.7s) alive=2370 net=+4.08 norm=0.73 bus=0.13
+    sleep 4 tick 2000/3000 ( 89.7s) alive=2219 net=-2.17 norm=0.78 bus=0.15
+    sleep 4 tick 2500/3000 (112.0s) alive=2274 net=-0.33 norm=0.78 bus=0.17
+    sleep 4 tick 3000/3000 (134.2s) alive=2281 net=+2.67 norm=0.78 bus=0.16
+    [vLLM] engine up in 22.7s (gpu_util=0.72, HF host parked on CPU)
+  Consolidate 4 (97.6s, evals=6, aborts=0, strict=True, top_ws=[6, 5, 4, 8], sur=[0.0298, 0.024, -0.0147, 0.0202, 0.047, 0.0525, 0.0591, 0.0154, 0.042, 0.0199, -0.0056, 0.009]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 73.44% -> 75.62% [linear_cot:92.5->92.5%, commonsense_qa:67.5->66.2%, openbookqa:72.5->73.8%, gsm8k:61.2->70.0%] | hold_bal 78.50% -> 80.25% | accepted=True (w*=5, s*=0.8)
+  [Judge R4 (27.5s)] linear_cot:143/150 (95.3%, +24, +26/-2, p=3.032e-06) | commonsense_qa:107/150 (71.3%, +3, +6/-3, p=0.5078) | openbookqa:110/150 (73.3%, +2, +4/-2, p=0.6875) | gsm8k:72/150 (48.0%, +13, +21/-8, p=0.02412) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:101/150 (67.3%, +1, +12/-11, p=1) | arc_easy[ZS]:131/150 (87.3%, -1, +2/-3, p=1) | arc_challenge[ZS]:110/150 (73.3%, -3, +3/-6, p=0.5078) || AVG=77.52% (+5.52 pts) | ZS_AVG=76.00% (-0.67 pts) [round 737.7s]
+
+--- ROUND 5/6 [JOINT MULTI-DOMAIN] [TEACHER]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[6280..6620], commonsense_qa[6280..6620], openbookqa[1323..1663], gsm8k[6280..6620]], REHEARSAL=['C'] (stack=12) ---
+    [vLLM] engine up in 19.2s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=2/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 16.7s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=3/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 17.7s (gpu_util=0.72, HF host parked on CPU)
+  Day 5 (linear_cot, 78.8s) [day hook: fused, 0.3s]: greedy=325/340, discovered=7 (t_proj=0, t_raw=0), kept=122/340 (35.9%, filtered trunc=0/unreach=0/lucky=0)
+    [vLLM] engine up in 16.9s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=18/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 15.4s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=23/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.7s (gpu_util=0.72, HF host parked on CPU)
+  Day 5 (commonsense_qa, 69.6s) [day hook: fused, 0.3s]: greedy=246/340, discovered=25 (t_proj=10, t_raw=1), kept=111/340 (32.6%, filtered trunc=0/unreach=0/lucky=5)
+    [vLLM] engine up in 18.5s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=15/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 15.2s (gpu_util=0.72, HF host parked on CPU)
+    [Adaptive Day] discovered=19/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.6s (gpu_util=0.72, HF host parked on CPU)
+  Day 5 (openbookqa, 78.8s) [day hook: fused, 0.3s]: greedy=233/340, discovered=22 (t_proj=10, t_raw=0), kept=97/340 (28.5%, filtered trunc=0/unreach=0/lucky=7)
+    [vLLM] engine up in 17.4s (gpu_util=0.72, HF host parked on CPU)
+  Day 5 (gsm8k, 86.0s) [day hook: fused, 0.3s]: greedy=68/120, discovered=37 (t_proj=1, t_raw=0), kept=105/120 (87.5%, filtered trunc=10/unreach=4/lucky=0)
+  Trace 5 around Qwen+stack (215.1s): 595 qs, 1708 steps (pruned 89.2%, bifs=297)
+    sleep 5 tick  500/3000 ( 24.8s) alive=2247 net=+2.00 norm=0.54 bus=0.05
+    sleep 5 tick 1000/3000 ( 47.7s) alive=2277 net=+2.50 norm=0.59 bus=0.08
+    sleep 5 tick 1500/3000 ( 70.2s) alive=2265 net=+0.25 norm=0.57 bus=0.13
+    sleep 5 tick 2000/3000 ( 92.1s) alive=2259 net=-1.33 norm=0.57 bus=0.13
+    sleep 5 tick 2500/3000 (114.6s) alive=2213 net=-0.33 norm=0.54 bus=0.16
+    sleep 5 tick 3000/3000 (138.4s) alive=2279 net=-0.75 norm=0.53 bus=0.13
+    [vLLM] engine up in 17.4s (gpu_util=0.71, HF host parked on CPU)
+  Consolidate 5 (111.8s, evals=8, aborts=8, strict=True, top_ws=[7, 4, 0, 9], sur=[0.059, 0.0482, 0.0371, 0.046, 0.0686, 0.044, 0.0526, 0.0697, 0.0519, 0.055, 0.0412, 0.0452]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 76.88% -> 76.88% [linear_cot:97.5->97.5%, commonsense_qa:75.0->75.0%, openbookqa:72.5->72.5%, gsm8k:62.5->62.5%] | hold_bal 81.25% -> 81.25% | accepted=False (w*=-1, s*=0.0)
+  [Judge R5 (26.8s)] linear_cot:143/150 (95.3%, +24, +26/-2, p=3.032e-06) | commonsense_qa:105/150 (70.0%, +1, +6/-5, p=1) | openbookqa:110/150 (73.3%, +2, +4/-2, p=0.6875) | gsm8k:72/150 (48.0%, +13, +21/-8, p=0.02412) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:101/150 (67.3%, +1, +12/-11, p=1) | arc_easy[ZS]:132/150 (88.0%, +0, +2/-2, p=1) | arc_challenge[ZS]:110/150 (73.3%, -3, +3/-6, p=0.5078) || AVG=77.25% (+5.25 pts) | ZS_AVG=76.22% (-0.45 pts) [round 807.6s]
+
+--- ROUND 6/6 [JOINT MULTI-DOMAIN] [ON-POLICY]: DAY=linear_cot+commonsense_qa+openbookqa+gsm8k [fresh: linear_cot[6620..6960], commonsense_qa[6620..6960], openbookqa[1663..2003], gsm8k[6620..6960]], REHEARSAL=['C'] (stack=12) ---
+    [vLLM] engine up in 16.6s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 15.3s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=9/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.6s (gpu_util=0.71, HF host parked on CPU)
+  Day 6 (linear_cot, 74.3s) [day hook: fused, 0.3s]: greedy=324/340, discovered=12 (t_proj=0, t_raw=0), kept=126/340 (37.1%, filtered trunc=0/unreach=0/lucky=0)
+    [vLLM] engine up in 16.9s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=6/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 16.5s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=8/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 16.5s (gpu_util=0.71, HF host parked on CPU)
+  Day 6 (commonsense_qa, 63.7s) [day hook: fused, 0.3s]: greedy=245/340, discovered=9 (t_proj=0, t_raw=0), kept=97/340 (28.5%, filtered trunc=0/unreach=0/lucky=6)
+    [vLLM] engine up in 17.5s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=3/24 after 120/340 qs -> expanding next chunk (120..240)
+    [vLLM] engine up in 17.0s (gpu_util=0.71, HF host parked on CPU)
+    [Adaptive Day] discovered=7/24 after 240/340 qs -> expanding next chunk (240..340)
+    [vLLM] engine up in 17.0s (gpu_util=0.71, HF host parked on CPU)
+  Day 6 (openbookqa, 69.3s) [day hook: fused, 0.3s]: greedy=228/340, discovered=12 (t_proj=0, t_raw=0), kept=97/340 (28.5%, filtered trunc=0/unreach=0/lucky=7)
+    [vLLM] engine up in 16.6s (gpu_util=0.71, HF host parked on CPU)
+  Day 6 (gsm8k, 73.0s) [day hook: fused, 0.3s]: greedy=54/120, discovered=36 (t_proj=0, t_raw=0), kept=90/120 (75.0%, filtered trunc=7/unreach=4/lucky=0)
+  Trace 6 around Qwen+stack (207.1s): 570 qs, 1515 steps (pruned 89.4%, bifs=212)
+    sleep 6 tick  500/3000 ( 22.8s) alive=2293 net=+1.08 norm=0.62 bus=0.09
+    sleep 6 tick 1000/3000 ( 45.0s) alive=2254 net=-1.00 norm=0.65 bus=0.11
+    sleep 6 tick 1500/3000 ( 67.5s) alive=2323 net=-2.00 norm=0.66 bus=0.14
+    sleep 6 tick 2000/3000 ( 91.4s) alive=2285 net=+1.25 norm=0.64 bus=0.12
+    sleep 6 tick 2500/3000 (115.5s) alive=2313 net=+2.42 norm=0.66 bus=0.12
+    sleep 6 tick 3000/3000 (139.7s) alive=2298 net=+1.83 norm=0.70 bus=0.12
+    [vLLM] engine up in 15.0s (gpu_util=0.71, HF host parked on CPU)
+  Consolidate 6 (83.0s, evals=6, aborts=1, strict=True, top_ws=[2, 1, 9, 6], sur=[0.0234, 0.0486, 0.0807, 0.0108, 0.0159, 0.025, 0.0425, 0.0224, 0.0163, 0.0445, 0.0353, 0.0106]): linear_cot+commonsense_qa+openbookqa+gsm8k_hold 72.50% -> 76.25% [linear_cot:95.0->97.5%, commonsense_qa:72.5->72.5%, openbookqa:67.5->70.0%, gsm8k:55.0->65.0%] | hold_bal 77.75% -> 80.75% | accepted=True (w*=1, s*=1.0)
+  [Judge R6 (28.2s)] linear_cot:143/150 (95.3%, +24, +26/-2, p=3.032e-06) | commonsense_qa:109/150 (72.7%, +5, +8/-3, p=0.2266) | openbookqa:104/150 (69.3%, -4, +3/-7, p=0.3438) | gsm8k:77/150 (51.3%, +18, +29/-11, p=0.006427) | C:249/250 (99.6%, -1, +0/-1, p=1) | svamp[ZS]:104/150 (69.3%, +4, +15/-11, p=0.5572) | arc_easy[ZS]:132/150 (88.0%, +0, +2/-2, p=1) | arc_challenge[ZS]:109/150 (72.7%, -4, +3/-7, p=0.3438) || AVG=77.65% (+5.65 pts) | ZS_AVG=76.67% (+0.00 pts) [round 740.4s]
+
+=== DONE runs/v2-joint-resume-teacher7b-6n-q15/benchmark_report.json in 4713.9s ===

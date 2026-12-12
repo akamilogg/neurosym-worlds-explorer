@@ -1,0 +1,19 @@
+=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP (live, host=qwen15 [1.54B, 28L x 8960], W=12, ticks=3000, rounds=['gsm8k'], always=['C'], zs_probes=['svamp', 'arc_easy', 'arc_challenge'], stack_budget=sqrt(max=3.0), sc=0.5, td=True, sg_only=True, learn=lamarck, day_backend=hf, gen=vllm, dtype=bfloat16, attn=sdpa, vram=8.6GB) ===
+    [vLLM] engine up in 20.7s (gpu_util=0.82, HF host parked on CPU)
+  [Round 0 · Qwen Base (35.8s)] gsm8k:59/150 (39.3%) | C:250/250 (100.0%) | svamp[ZS]:98/150 (65.3%) | arc_easy[ZS]:132/150 (88.0%) | arc_challenge[ZS]:111/150 (74.0%) || AVG=69.66% | ZS_AVG=75.78%
+
+--- ROUND 1/1: DAY=gsm8k [fresh: gsm8k[4920..5260]], REHEARSAL=['C'] (stack=0) ---
+    [vLLM] engine up in 19.2s (gpu_util=0.82, HF host parked on CPU)
+  Day 1 (gsm8k, 41.5s): greedy=52/120, discovered=41 (t_proj=0, t_raw=0, t_unreach=0, t_bare=0), kept=41/120 (34.2%, filtered trunc=7/unreach=4/lucky=0)
+  Trace 1 around Qwen+stack (27.0s): 201 qs, 541 steps (pruned 85.2%, bifs=129)
+    sleep 1 tick  500/3000 ( 42.0s) alive=2301 net=+1.00 norm=0.74 bus=0.11
+    sleep 1 tick 1000/3000 ( 83.7s) alive=2369 net=+2.17 norm=0.80 bus=0.09
+    sleep 1 tick 1500/3000 (124.2s) alive=2339 net=+1.42 norm=0.82 bus=0.13
+    sleep 1 tick 2000/3000 (164.0s) alive=2350 net=+0.67 norm=0.83 bus=0.18
+    sleep 1 tick 2500/3000 (206.0s) alive=2342 net=+2.25 norm=0.84 bus=0.16
+    sleep 1 tick 3000/3000 (246.5s) alive=2359 net=+1.17 norm=0.85 bus=0.14
+    [vLLM] engine up in 16.3s (gpu_util=0.80, HF host parked on CPU)
+  Consolidate 1 (47.2s, evals=6, aborts=2, strict=True, top_ws=[5, 11, 1, 3], sur=[-0.0097, 0.0762, 0.0249, 0.0473, 0.0462, 0.1001, 0.0473, 0.0193, 0.0213, 0.0462, 0.0254, 0.0793]): gsm8k_hold 41.25% -> 57.50% | hold_bal 70.00% -> 78.12% | accepted=True (w*=1, s*=1.0)
+  [Judge R1 (19.4s)] gsm8k:73/150 (48.7%, +14, +29/-15, p=0.04877) | C:250/250 (100.0%, +0) | svamp[ZS]:116/150 (77.3%, +18, +25/-7, p=0.002102) | arc_easy[ZS]:131/150 (87.3%, -1, +2/-3, p=1) | arc_challenge[ZS]:112/150 (74.7%, +1, +4/-3, p=1) || AVG=74.34% (+4.68 pts) | ZS_AVG=79.78% (+4.00 pts) [round 383.3s]
+
+=== DONE runs/ab-gsm8k-disc-A-s100/benchmark_report.json in 432.1s ===

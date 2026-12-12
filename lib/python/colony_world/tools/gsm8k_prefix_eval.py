@@ -3,21 +3,31 @@
 Run from the repo root: python -m colony_world.tools.gsm8k_prefix_eval {host,teacher,report}
 Phases (argv[1]):
   host     clean 1.5B + prefixes through ColonyVLLMEngine (same path as the loop's Judge). Saves the prompt token ids.
-  teacher  Qwen2.5-3B in plain vLLM on the SAME prompt token ids, same greedy params, stop and verifier.
+  teacher  a teacher (default Qwen2.5-3B) in plain vLLM on the SAME prompt token ids, same greedy params, stop and
+           verifier. Env TEACHER (model path), TAG (default 3B), DTYPE (default bfloat16).
   report   accuracy, lengths, truncation, run-to-run agreement and McNemar.
 Each config is generated in 4 passes: prefix cache on x2, off x2 (reproducibility).
 Env: N (default 1319), OUT (default runs/gsm8k_full_prefix_eval).
+Env: STACK_DIRS (run dirs whose champions form the stack, in order), PREFIXES (stack sizes to measure), HOST_VLLM.
 """
 import gc, json, math, os, sys, time
 from pathlib import Path
 
 N = int(os.environ.get("N", "1319"))
 OUT = Path(os.environ.get("OUT", "runs/gsm8k_full_prefix_eval"))
-STACK_DIRS = ("runs/v2-joint-multidomain-6n-q15,runs/v2-joint-resume-teacher3b-6n-q15,"
-              "runs/v2-joint-resume-vllm-6n-q15,runs/v2-joint-resume-vllm-6n-q15-night6")
-PREFIXES = [0, 8, 9, 10, 11, 12, 13]
+STACK_DIRS = os.environ.get("STACK_DIRS", "runs/v2-joint-multidomain-6n-q15,runs/v2-joint-resume-teacher3b-6n-q15,"
+                            "runs/v2-joint-resume-vllm-6n-q15,runs/v2-joint-resume-vllm-6n-q15-night6")
+PREFIXES = [int(x) for x in os.environ.get("PREFIXES", "0,8,9,10,11,12,13").split(",")]
 PASSES = [("on", 1), ("off", 1), ("on", 2), ("off", 2)]
 MAX_TOK = 192
+HOST_VLLM = os.environ.get("HOST_VLLM", "runs/.models/qwen15")  # host weights vLLM loads (an ext4 copy is faster)
+TEACHER = os.environ.get("TEACHER", "runs/.models/qwen3b")
+TAG = os.environ.get("TAG", "3B")
+DTYPE = os.environ.get("DTYPE", "bfloat16")
+
+
+def _teacher_file(tag):
+    return OUT / f"teacher{tag.lower()}.json"
 
 
 def _load(path):
@@ -51,7 +61,7 @@ def phase_host():
                                      answers=[t["answer"] for t in tasks], task_ids=[t["id"] for t in tasks]))
     cps = resolve_resume_checkpoints(STACK_DIRS)
     print(f"{len(cps)} checkpoints: {[str(c) for c in cps]}", flush=True)
-    assert len(cps) == 13, len(cps)
+    assert len(cps) >= max(PREFIXES), len(cps)
     stack = []
     for cp in cps:
         ck = torch.load(cp, map_location="cpu")
@@ -60,7 +70,7 @@ def phase_host():
     res_path = OUT / "host.json"
     res = _load(res_path)
     for cache, rep in PASSES:
-        eng = ColonyVLLMEngine(model, dev, tok, "/home/camilo/models/qwen15", 0.04, stack_budget="sqrt",
+        eng = ColonyVLLMEngine(model, dev, tok, HOST_VLLM, 0.04, stack_budget="sqrt",
                                stack_cap_max=3.0, log=print, enable_prefix_caching=(cache == "on"))
         try:
             for R in PREFIXES:
@@ -89,25 +99,25 @@ def phase_teacher():
     ids, im_end = p["ids"], int(p["im_end"])
     tasks = load_benchmark("gsm8k", n_life=0, n_holdout=0, n_reserved=N)["reserved"]
     assert [t["id"] for t in tasks] == p["task_ids"]
-    tok3 = AutoTokenizer.from_pretrained("runs/.models/qwen3b")
+    tok3 = AutoTokenizer.from_pretrained(TEACHER)
     tok15 = AutoTokenizer.from_pretrained("runs/.models/qwen15")
-    assert tok3.get_vocab() == tok15.get_vocab(), "3B and 1.5B tokenizers differ"
+    assert tok3.get_vocab() == tok15.get_vocab(), f"{TAG} and 1.5B tokenizers differ"
     assert tok3.convert_tokens_to_ids("<|im_end|>") == im_end
     max_p = max(len(x) for x in ids)
     print(f"max prompt {max_p} tokens", flush=True)
     assert max_p + MAX_TOK <= 1152
     sp = SamplingParams(n=1, temperature=0.0, top_p=1.0, top_k=-1, repetition_penalty=1.0, max_tokens=MAX_TOK,
                         stop_token_ids=[im_end])
-    res_path = OUT / "teacher3b.json"
+    res_path = _teacher_file(TAG)
     res = _load(res_path)
     for cache, rep in PASSES:
-        key = f"3B|{cache}{rep}"
+        key = f"{TAG}|{cache}{rep}"
         if key in res:
             continue
         free, total = torch.cuda.mem_get_info()
         util = max(0.3, min(0.9, (free - 0.05 * 2**30) / total))
         t0 = time.time()
-        llm = LLM(model="runs/.models/qwen3b", dtype="bfloat16", enforce_eager=True, generation_config="vllm",
+        llm = LLM(model=TEACHER, dtype=DTYPE, enforce_eager=True, generation_config="vllm",
                   max_model_len=1152, max_num_batched_tokens=1152, max_num_seqs=32, gpu_memory_utilization=util,
                   seed=0, enable_prefix_caching=(cache == "on"))
         t1 = time.time()
@@ -147,8 +157,12 @@ def _mcnemar(b, c):
 
 def phase_report():
     res = dict(_load(OUT / "host.json"))
-    res.update(_load(OUT / "teacher3b.json"))
-    cfgs = [f"R{R}" for R in PREFIXES] + ["3B"]
+    tags = []
+    for f in sorted(OUT.glob("teacher*.json")):
+        d = _load(f)
+        res.update(d)
+        tags += [t for t in dict.fromkeys(k.split("|")[0] for k in d) if t not in tags]
+    cfgs = [f"R{R}" for R in PREFIXES] + tags
     passes = [f"{c}{r}" for c, r in PASSES]
     lines = ["| config | " + " | ".join(passes) + " | mean % | 95% CI | test[150:] % | len | trunc % | on1=on2 | off1=off2 | on1=off1 |",
              "|" + "---|" * (len(passes) + 9)]
@@ -177,6 +191,7 @@ def phase_report():
     lines.append("McNemar (pass off1 when present): rescued / damaged / p")
     pairs = [("R0", "R8"), ("R0", "R13"), ("R8", "R13"), ("R12", "R13"), ("R13", "3B"), ("R8", "3B"), ("R0", "3B")]
     pairs += [(f"R{a}", f"R{b}") for a, b in zip(PREFIXES[1:-1], PREFIXES[2:])]
+    pairs += [(f"R{R}", t) for t in tags for R in (0, 8, 13)] + [(a, b) for a in tags for b in tags if a < b]
     for a, b in dict.fromkeys(pairs):
         if a in first and b in first:
             ra, rb = first[a]["right"], first[b]["right"]

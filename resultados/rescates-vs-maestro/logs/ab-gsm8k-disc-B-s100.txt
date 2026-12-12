@@ -1,0 +1,20 @@
+  [Teacher cache hit] qwen7b-awq on gsm8k_4920_5260: 244/340 (71.8%) <- qwen7b-awq_gsm8k_4920_5260.json
+=== V2 MULTI-BENCHMARK DAY/NIGHT LOOP (live, host=qwen15 [1.54B, 28L x 8960], W=12, ticks=3000, rounds=['gsm8k'], always=['C'], zs_probes=['svamp', 'arc_easy', 'arc_challenge'], stack_budget=sqrt(max=3.0), sc=0.5, td=True, sg_only=True, learn=lamarck, day_backend=hf, gen=vllm, dtype=bfloat16, attn=sdpa, vram=8.6GB) ===
+    [vLLM] engine up in 19.0s (gpu_util=0.82, HF host parked on CPU)
+  [Round 0 · Qwen Base (35.1s)] gsm8k:57/150 (38.0%) | C:250/250 (100.0%) | svamp[ZS]:104/150 (69.3%) | arc_easy[ZS]:132/150 (88.0%) | arc_challenge[ZS]:112/150 (74.7%) || AVG=69.00% | ZS_AVG=77.33%
+
+--- ROUND 1/1 [TEACHER]: DAY=gsm8k [fresh: gsm8k[4920..5260]], REHEARSAL=['C'] (stack=0) ---
+    [vLLM] engine up in 16.2s (gpu_util=0.82, HF host parked on CPU)
+  Day 1 (gsm8k, 35.3s): greedy=49/120, discovered=40 (t_proj=23, t_raw=17, t_unreach=30, t_bare=13), kept=40/120 (33.3%, filtered trunc=0/unreach=0/lucky=0)
+  Trace 1 around Qwen+stack (26.8s): 200 qs, 603 steps (pruned 81.0%, bifs=339)
+    sleep 1 tick  500/3000 ( 46.1s) alive=2467 net=+0.00 norm=0.37 bus=0.04
+    sleep 1 tick 1000/3000 ( 89.7s) alive=2113 net=+0.00 norm=0.38 bus=0.05
+    sleep 1 tick 1500/3000 (135.0s) alive=2197 net=+0.00 norm=0.37 bus=0.05
+    sleep 1 tick 2000/3000 (178.6s) alive=2325 net=+0.00 norm=0.40 bus=0.05
+    sleep 1 tick 2500/3000 (222.0s) alive=2114 net=+0.00 norm=0.41 bus=0.05
+    sleep 1 tick 3000/3000 (266.1s) alive=2251 net=+0.00 norm=0.40 bus=0.06
+    [vLLM] engine up in 21.2s (gpu_util=0.80, HF host parked on CPU)
+  Consolidate 1 (46.2s, evals=6, aborts=3, strict=True, top_ws=[8, 11, 4, 5], sur=[0.0036, 0.0042, 0.0052, 0.0052, 0.0063, 0.0057, 0.0057, 0.0057, 0.0089, 0.0047, 0.0047, 0.0089]): gsm8k_hold 41.25% -> 43.75% | hold_bal 70.00% -> 71.25% | accepted=True (w*=5, s*=0.5)
+  [Judge R1 (15.1s)] gsm8k:60/150 (40.0%, +3, +7/-4, p=0.5488) | C:250/250 (100.0%, +0) | svamp[ZS]:102/150 (68.0%, -2, +2/-4, p=0.6875) | arc_easy[ZS]:132/150 (88.0%, +0) | arc_challenge[ZS]:113/150 (75.3%, +1, +2/-1, p=1) || AVG=70.00% (+1.00 pts) | ZS_AVG=77.11% (-0.22 pts) [round 391.1s]
+
+=== DONE runs/ab-gsm8k-disc-B-s100/benchmark_report.json in 445.1s ===
