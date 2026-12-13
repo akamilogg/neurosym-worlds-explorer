@@ -1,0 +1,20 @@
+{
+  "gsm8k_calc": {
+    "right": 179,
+    "right_eos": 179,
+    "stopped": 249,
+    "trunc": 1,
+    "n": 250,
+    "pct": 71.6,
+    "avg_len": 92.9
+  },
+  "C": {
+    "right": 249,
+    "right_eos": 249,
+    "stopped": 250,
+    "trunc": 0,
+    "n": 250,
+    "pct": 99.6,
+    "avg_len": 3.0
+  }
+}

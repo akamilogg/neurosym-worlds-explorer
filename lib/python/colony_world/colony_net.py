@@ -59,6 +59,7 @@ class ColonyConfig:
     step_credit: float = 0.0        # >0 (e.g. 0.3): bounded partial-step shaping on still-failing multi-token qs
     prefix_credit: bool = False     # if True: causal prefix-gated partial credit (only up to 1st failing step k*)
     margin_tau: float = 0.0         # >0 (e.g. 1.0): smooth sigmoid boundary shaping for scale-invariant ignition on large H!
+    partial_mode: str = "sigmoid"   # "sigmoid" (legacy) | "tanh_fail" (non-vanishing progress on failing bifurcations)
     kappa: float = 120.0            # energy per rescue/damage
     damage_mult: float = 1.0        # >1.0 (e.g. 2.0): asymmetric penalty multiplier on whole-answer damages (M_old > 0 -> M_new <= 0)
     basal: float = 2400.0           # basal energy per world per tick
@@ -629,19 +630,35 @@ class ColonyNet:
         sc_eff = cfg.step_credit if step_credit_override is None else float(step_credit_override)
         if sc_eff > 0.0:
             still_fail = (M_old <= 0) & (M_new <= 0)  # (W, Q)
-            if cfg.margin_tau > 0.0:
+            if cfg.partial_mode == "tanh_fail" and cfg.margin_tau > 0.0:
+                active = ok_w
+                if cfg.prefix_credit:
+                    fail = ((mk <= 0) & ok_w).int()
+                    previous_failures = fail.cumsum(dim=2) - fail
+                    active = ok_w & (previous_failures == 0)
+                neg_act = active & (mk <= 0)
+                pos_act = active & (mk > 0)
                 inv_t = 1.0 / cfg.margin_tau
-                v_k = (torch.sigmoid((mk + shk) * inv_t) - torch.sigmoid(mk * inv_t)) * ok_w.float()
+                # Non-vanishing bounded progress on failing bifurcations (works on deep negative margins too!),
+                # while only penalizing regression on already-passing steps (never rewards inflating +3 -> +4).
+                v_neg = torch.tanh(shk * inv_t) * neg_act.float()
+                v_pos = (torch.sigmoid((mk + shk) * inv_t) - torch.sigmoid(mk * inv_t)).clamp_max(0.0) * pos_act.float()
+                n_neg = neg_act.float().sum(dim=2, keepdim=True).clamp_min(1.0)
+                partial = (sc_eff / n_neg) * (v_neg + v_pos) * still_fail.unsqueeze(2).float()
             else:
-                v_k = (((mk + shk) > 0).float() - (mk > 0).float()) * ok_w.float()  # (W, Q, Kmax) in {-1, 0, +1}
-            n_steps_q = ok_w.float().sum(dim=2, keepdim=True).clamp_min(1.0)
-            partial = (sc_eff / n_steps_q) * v_k * still_fail.unsqueeze(2).float()
-            if cfg.prefix_credit:
-                # Causal prefix gate: on a still-failing sequence, only credit/penalize steps up to the
-                # FIRST originally failing step k* (repairs reasoning bifurcations in autoregressive order!).
-                fail = ((mk <= 0) & ok_w).int()
-                previous_failures = fail.cumsum(dim=2) - fail
-                partial = partial * (previous_failures == 0).float()
+                if cfg.margin_tau > 0.0:
+                    inv_t = 1.0 / cfg.margin_tau
+                    v_k = (torch.sigmoid((mk + shk) * inv_t) - torch.sigmoid(mk * inv_t)) * ok_w.float()
+                else:
+                    v_k = (((mk + shk) > 0).float() - (mk > 0).float()) * ok_w.float()  # (W, Q, Kmax) in {-1, 0, +1}
+                n_steps_q = ok_w.float().sum(dim=2, keepdim=True).clamp_min(1.0)
+                partial = (sc_eff / n_steps_q) * v_k * still_fail.unsqueeze(2).float()
+                if cfg.prefix_credit:
+                    # Causal prefix gate: on a still-failing sequence, only credit/penalize steps up to the
+                    # FIRST originally failing step k* (repairs reasoning bifurcations in autoregressive order!).
+                    fail = ((mk <= 0) & ok_w).int()
+                    previous_failures = fail.cumsum(dim=2) - fail
+                    partial = partial * (previous_failures == 0).float()
             if pay_mask is not None:
                 partial = partial * pay_mask.unsqueeze(2)
             if nr_w is not None:

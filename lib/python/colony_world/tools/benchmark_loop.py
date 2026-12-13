@@ -469,16 +469,26 @@ def ensure_teacher_traces(teacher_spec: dict, bench_map: dict, round_list: list,
 
         # Fast path B: In-process vLLM (Linux / WSL2 RTX 3090 -> Continuous Batching; skip >=3B teachers on <=16GB)
         is_large = ("phi" in m_tag.lower() or "3b" in m_tag.lower() or "4b" in m_tag.lower() or "7b" in m_tag.lower())
+        is_awq = ("awq" in m_tag.lower())
+        if not is_awq:
+            cfg_f = Path(t_path) / "config.json"
+            if cfg_f.exists():
+                try:
+                    qc = json.loads(cfg_f.read_text(encoding="utf-8")).get("quantization_config") or {}
+                    is_awq = str(qc.get("quant_method", "")).lower() == "awq"
+                except Exception:
+                    pass
+        vllm_dtype = "float16" if is_awq else "bfloat16"
         use_gen_vllm = (gen_backend == "vllm")
         if use_gen_vllm or (day_backend == "vllm" and not (is_large and (prof["offload_3b"] or prof["vram_gb"] < 16.0))):
             vs_kw = {}
             if use_gen_vllm:
                 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
                 free_b, total_b = torch.cuda.mem_get_info()
-                # 3B bf16 on 8 GB: settings measured to fit (util 0.86, 1152-token steps, 32 sequences)
-                vs_kw = dict(gpu_memory_utilization=max(0.3, min(0.9, (free_b - 0.05 * 2**30) / total_b)),
-                             max_model_len=1152, max_num_batched_tokens=1152, max_num_seqs=32)
-            with VLLMResidentSession(t_path, dtype="bfloat16", enforce_eager=is_large, log=log, **vs_kw) as vsess:
+                mml = 1536 if prof["vram_gb"] >= 11.0 else 1152
+                vs_kw = dict(gpu_memory_utilization=max(0.3, min(0.86, (free_b - 0.35 * 2**30) / total_b)),
+                             max_model_len=mml, max_num_batched_tokens=mml, max_num_seqs=32)
+            with VLLMResidentSession(t_path, dtype=vllm_dtype, enforce_eager=is_large, log=log, **vs_kw) as vsess:
                 for out_key, b_name, tasks, c_file, c_stem in missing:
                     tb = time.time()
                     max_nt = max(int(t.get("max_new_tokens", 128)) + 48 for t in tasks)
@@ -607,6 +617,54 @@ PROJ_PROMPTS = {
 }
 
 
+def extract_minimal_hint(teacher_text: str, gold_answer: str, verifier: str = "number",
+                         prefix_frac: float = 0.35, max_chars: int = 180) -> str:
+    """100% model- and language-agnostic minimal hint: takes only the opening prefix (`prefix_frac`)
+    of a verified teacher trace after stripping the final answer, with zero phrasing/language heuristics.
+
+    Forces the student to genuinely complete the solution in its own on-policy dialect without answer copying.
+    """
+    from colony_world.benchmarks import _normalize_number, extract_answer
+
+    raw = (teacher_text or "").strip()
+    if not raw:
+        return ""
+    # Remove explicit answer lines/tails (benchmark format markers, not model-specific phrasing)
+    body_lines = []
+    for ln in raw.splitlines():
+        s = re.sub(r"(?:^|\b)Answer\s*:.*$|####.*$|\\boxed\{.*$", "", ln, flags=re.IGNORECASE).strip()
+        if s:
+            body_lines.append(s)
+    if not body_lines:
+        return ""
+
+    # Drop the concluding line when multiple lines exist so the final result is never included
+    body = " ".join(body_lines[:-1] if len(body_lines) >= 2 else body_lines)
+    body = re.sub(r"\s+", " ", body).strip()
+    if len(body) < 12:
+        return ""
+
+    # Pure structural prefix cut (model-, architecture-, and language-agnostic)
+    cut = min(max_chars, max(32, int(len(body) * float(prefix_frac))))
+    hint = body[:cut]
+    if cut < len(body):
+        hint = hint.rsplit(" ", 1)[0].rstrip(",;:")
+    hint = hint.strip()
+    if not hint:
+        return ""
+
+    # Structural answer-leakage guard: reject if the prefix already ends with the gold answer
+    if verifier in ("number", "boxed"):
+        gold_n = _normalize_number(str(gold_answer))
+        if gold_n and len(gold_n) >= 2 and extract_answer(hint, "number") == gold_n:
+            return ""
+    elif verifier == "mcq":
+        g = str(gold_answer).strip().upper()
+        if re.fullmatch(rf"\(?{re.escape(g)}\)?\.?", hint, flags=re.IGNORECASE):
+            return ""
+    return hint if len(hint) >= 8 else ""
+
+
 def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta, layers,
                       samples=8, temperature=0.6, max_bifs=8, min_margin=-6.0, seed=0, max_bifs_per_100=0.0,
                       teacher_rows=None, teacher_mode="hybrid", proj_samples=3,
@@ -717,7 +775,7 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
         is_greedy = [r is not None for r in refs]
 
         # 2. On-policy sampling on greedy failures (Continuous Batching in vLLM or length-bucketed HF!)
-        do_onpolicy = (teacher_rows is None) or (teacher_mode == "hybrid")
+        do_onpolicy = (teacher_rows is None) or (teacher_mode in ("hybrid", "hint"))
         fail_qs = sorted([qi for qi in range(len(tasks)) if refs[qi] is None], key=lambda q: len(enc[q]))
         verified_onpolicy = []  # (qi, seq)
         hits_by_q = {}
@@ -860,7 +918,22 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
             ]
             if rem_qs:
                 rew_enc = {}
-                if teacher_mode != "raw":
+                if teacher_mode == "hint":
+                    hint_qs = []
+                    for qi in rem_qs:
+                        h_txt = extract_minimal_hint(
+                            t_by_q[qi]["text"], tasks[qi]["answer"], tasks[qi]["verifier"]
+                        )
+                        if not h_txt:
+                            continue
+                        p_hint = (
+                            f"{tasks[qi]['prompt']}\n"
+                            f"Hint (first step only; complete the rest yourself): {h_txt}"
+                        )
+                        rew_enc[qi] = plain.encode(p_hint)
+                        hint_qs.append(qi)
+                    rem_qs = sorted(hint_qs, key=lambda q: len(rew_enc[q]))
+                elif teacher_mode != "raw":
                     for qi in rem_qs:
                         p_rew = (
                             PROJ_PROMPTS[proj_prompt] + "\n"
@@ -870,12 +943,13 @@ def sample_day_traces(model, tok, plain, tasks, im_end, dev, stack_members, beta
                         rew_enc[qi] = plain.encode(p_rew)
                     rem_qs.sort(key=lambda q: len(rew_enc[q]))
 
-                for qi in rem_qs:
-                    raw_seq = tok.encode(t_by_q[qi]["text"], add_special_tokens=False) + [im_end]
-                    if len(raw_seq) <= max_nt + 32:
-                        cand_pool_teacher.append((qi, raw_seq, "raw"))
+                if teacher_mode != "hint":
+                    for qi in rem_qs:
+                        raw_seq = tok.encode(t_by_q[qi]["text"], add_special_tokens=False) + [im_end]
+                        if len(raw_seq) <= max_nt + 32:
+                            cand_pool_teacher.append((qi, raw_seq, "raw"))
 
-                if teacher_mode != "raw":
+                if teacher_mode != "raw" and rem_qs:
                     if gen_engine is not None:
                         # Projections are generated by the clean host (no stack), as on the HF path.
                         p_in = [(rew_enc[qi], 0) for qi in rem_qs]
@@ -1745,6 +1819,8 @@ def main():
     ap.add_argument("--prefix-credit", action="store_true")
     ap.add_argument("--margin-tau", type=float, default=0.0,
                     help=">0 (e.g. 1.0): smooth sigmoid partial-step shaping to prevent cold-start starvation on large hosts (1.5B+)")
+    ap.add_argument("--partial-mode", default="sigmoid", choices=("sigmoid", "tanh_fail"),
+                    help="partial-step shaping curve on still-failing traces: 'sigmoid' (legacy) or 'tanh_fail' (non-vanishing progress on deep negative margins)")
     ap.add_argument("--channel-credit", type=float, default=0.4)
     ap.add_argument("--damage-mult", type=float, default=1.0,
                     help=">1.0 (e.g. 2.0): task-agnostic asymmetric damage penalty multiplier on already-passing questions (M_old > 0 -> M_new <= 0)")
@@ -1758,8 +1834,8 @@ def main():
                     help="optional teacher path/id or per-bench map (e.g. arc_challenge=../../runs/.models/qwen15,gsm8k=../../runs/.models/phi35)")
     ap.add_argument("--teacher-rounds", default="",
                     help="optional comma-separated 1-based round numbers where --teacher-model is active (empty = all rounds); lets you interleave pure on-policy & teacher rounds")
-    ap.add_argument("--teacher-mode", default="hybrid", choices=("hybrid", "project", "raw"),
-                    help="how to combine teacher rescues with student exploration")
+    ap.add_argument("--teacher-mode", default="hybrid", choices=("hybrid", "project", "raw", "hint"),
+                    help="how to combine teacher rescues with student exploration ('hint' = minimal 1-step hint-guided on-policy self-play)")
     ap.add_argument("--resume-stack", default="",
                     help="optional comma-separated round*_champion.pt paths or run directory to preload into stack before Round 1")
     ap.add_argument("--resume-life-offset", type=int, default=0,
@@ -2254,6 +2330,7 @@ def main():
             channel_credit=a.channel_credit, channel_mode=a.mode, kappa=120.0,
             damage_mult=a.damage_mult,
             step_credit=a.step_credit, prefix_credit=a.prefix_credit, margin_tau=a.margin_tau,
+            partial_mode=a.partial_mode,
             margin_noise=a.margin_noise, prio_temp=a.prio_temp, learn_mode=a.learn,
         )
         colony = ColonyNet(cfg, device=dev, seed=a.seed + 100 * rnd, nbr=nbr, cw=cw)

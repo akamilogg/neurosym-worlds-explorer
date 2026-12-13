@@ -840,6 +840,54 @@ class Mem1AndRoundQuestionsFix(unittest.TestCase):
         c_sm.sleep_tick(torch.tensor([0]), seq_idx, G, seq_m.clone(), X)
         self.assertGreater(float(c_sm.earned[c_sm.alive].sum()), 0.1)
 
+    def test_tanh_fail_partial_mode_ignites_deep_negative_without_positive_inflation(self):
+        """Verify partial_mode='tanh_fail' gives strong non-vanishing credit on deep negative margins (-4.0),
+        ignores positive-step inflation (mk > 0, shk > 0 -> 0), and never dilutes whole-answer damage."""
+        L, H = 2, 16
+        # Step 0: deeply failing (-4.0), Step 1: already passing (+2.0)
+        seq_idx = torch.tensor([[0, 1]], dtype=torch.long)
+        X = torch.zeros(2, L * H)
+        seq_m = torch.tensor([[-4.0, +2.0]])
+
+        def _make(pmode, tau):
+            cfg = ColonyConfig(
+                L=L, H=H, W=1, n_max=16, n0=8, bus_dim=2, pca_dim=0,
+                n_hops=1, channel_mode="cut", learn_mode="none",
+                step_credit=0.5, margin_tau=tau, partial_mode=pmode,
+                kappa=100.0, mortality=0.0, metabolism=0.0, basal=0.0,
+            )
+            c = ColonyNet(cfg, device="cpu", seed=5)
+            c.W0[:, 0, :] = 0.0
+            c.W0[:, 0, 0] = 5.0
+            c.U.zero_()
+            c.E[c.alive] = 100.0
+            return c
+
+        # 1. Small positive shift on deep negative step 0 (-4.0): tanh_fail >> sigmoid!
+        G_neg = torch.zeros(2, L * H)
+        G_neg[0, :] = 0.25
+        c_sig = _make("sigmoid", 1.0)
+        c_tf = _make("tanh_fail", 0.35)
+        c_sig.sleep_tick(torch.tensor([0]), seq_idx, G_neg, seq_m.clone(), X)
+        c_tf.sleep_tick(torch.tensor([0]), seq_idx, G_neg, seq_m.clone(), X)
+        e_sig = float(c_sig.earned[c_sig.alive].sum())
+        e_tf = float(c_tf.earned[c_tf.alive].sum())
+        self.assertGreater(e_tf, 10.0 * e_sig)
+
+        # 2. Positive shift ONLY on already-passing step 1 (+2.0): tanh_fail pays 0 (no reward hacking!)
+        G_pos = torch.zeros(2, L * H)
+        G_pos[1, :] = 0.5
+        c_tf2 = _make("tanh_fail", 0.35)
+        c_tf2.sleep_tick(torch.tensor([0]), seq_idx, G_pos, seq_m.clone(), X)
+        self.assertAlmostEqual(float(c_tf2.earned[c_tf2.alive].sum()), 0.0, places=5)
+
+        # 3. Negative shift on already-passing step 1 (+0.2 -> -0.5): tanh_fail penalizes regression!
+        G_reg = torch.zeros(2, L * H)
+        G_reg[1, :] = -1.0
+        c_tf3 = _make("tanh_fail", 0.35)
+        c_tf3.sleep_tick(torch.tensor([0]), seq_idx, G_reg, torch.tensor([[-4.0, +0.2]]), X)
+        self.assertLess(float(c_tf3.earned[c_tf3.alive].sum()), -1.0)
+
     def test_multi_colony_t_gt_1_replay_matches_t_eq_1_exact(self):
         """Prove MultiColonySinglePassHook T>1 with replay_td matches T==1 KV-cached autoregressive pass bit-for-bit."""
         from colony_world.dual_surrogate import MultiColonySinglePassHook

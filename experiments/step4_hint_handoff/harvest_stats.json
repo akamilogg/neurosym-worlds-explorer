@@ -1,0 +1,58 @@
+{
+  "scan_n": 1200,
+  "greedy_ok": 934,
+  "pass8_own_solved": 189,
+  "hard_zero_qs": 77,
+  "teacher_solved_with_hint": 41,
+  "hint_selfplay_solved": 26,
+  "own_320_reach_10": {
+    "n": 40,
+    "mean_bifs": 4.83,
+    "mean_len": 102.5
+  },
+  "hint_reach_10": {
+    "n": 4,
+    "mean_bifs": 5.5,
+    "mean_len": 112.2
+  },
+  "hint_reach_12": {
+    "n": 8,
+    "mean_bifs": 7.5,
+    "mean_len": 120.5
+  },
+  "hint_reach_15": {
+    "n": 14,
+    "mean_bifs": 10.14,
+    "mean_len": 145.0
+  },
+  "sample_hints": [
+    {
+      "qi": 264,
+      "bifs": 4,
+      "worst_m": -2.25,
+      "len": 95,
+      "hint": "To calculate the monthly earnings of the Italian restaurant, we need to break down the earnings into weekdays and weekends, and then sum them up for the entire month. 1. **Weekday"
+    },
+    {
+      "qi": 995,
+      "bifs": 3,
+      "worst_m": -1.75,
+      "len": 6,
+      "hint": "To solve this problem, let's break it down step by step. 1. **Determine their current ages:** - They have been married for 30 years. - When they got married, Josh was 22 years"
+    },
+    {
+      "qi": 1018,
+      "bifs": 7,
+      "worst_m": -1.12,
+      "len": 114,
+      "hint": "To determine how many times a year Ron gets to pick a new book, we need to calculate the total number of members in the book club and then find out how many times each member gets"
+    },
+    {
+      "qi": 1134,
+      "bifs": 8,
+      "worst_m": -4.25,
+      "len": 234,
+      "hint": "To solve this problem, we need to determine the total number of lollipops that Henry, Alison, and Diane have combined, and then calculate how many days it will take for them to"
+    }
+  ]
+}
