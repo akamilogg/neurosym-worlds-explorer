@@ -9,7 +9,8 @@ Phases (argv[1]):
 Each config is generated in 4 passes: prefix cache on x2, off x2 (reproducibility).
 Env: N (default 1319), OUT (default runs/gsm8k_full_prefix_eval).
 Env: PROTOCOL of the host phase (use one OUT per protocol): concise (default; the loop's prompt, 192 tokens), free (the same
-  without "Be concise (2-4 short lines, no LaTeX)", 768), std (Qwen's math prompt, \\boxed, 768), bare (only the question, 768).
+  without "Be concise (2-4 short lines, no LaTeX)", 768), std (Qwen's math prompt, \\boxed, 768), bare (only the question, 768),
+  calc (the loop's prompt with "Show your calculations." before "Be concise", 192).
 Env: PASSES (default on1,off1,on2,off2).
 Env: DOSES (default 1): strengths at which every stack is measured; "R1@3" is the one-colony stack at dose 3 (f_scale, applied
   after the stack cap). MAX_NEW: answer limit of the host phase (default: the protocol's).
@@ -56,6 +57,9 @@ def _protocol_tasks(tasks):
     for t in tasks:
         assert t["prompt"].startswith("Problem: ") and t["prompt"].endswith("\n" + CONCISE_NUM_SUFFIX)
         q = t["prompt"][len("Problem: "):-len(CONCISE_NUM_SUFFIX) - 1]
+        if PROTOCOL == "calc":
+            out.append(dict(t, prompt=f"Problem: {q}\nShow your calculations. {CONCISE_NUM_SUFFIX}"))
+            continue
         prompt, ver = {"free": (f"Problem: {q}\nEnd with 'Answer: <number>'.", "number"),
                        "std": (f"{q}\n{STANDARD_MATH_SUFFIX}", "boxed"), "bare": (q, "boxed")}[PROTOCOL]
         out.append(dict(t, prompt=prompt, verifier=ver, max_new_tokens=768))
@@ -85,7 +89,9 @@ def phase_host():
     starts = [_start_of(plain, t["prompt"]) for t in tasks]
     old = _load(OUT / "prompts.json")
     assert not old or old["ids"] == prompts, f"{OUT} holds another protocol or question set"
-    _save(OUT / "prompts.json", dict(ids=prompts, starts=starts, im_end=im_end,
+    max_new = max(int(t["max_new_tokens"]) for t in tasks)
+    assert old.get("max_new", max_new) == max_new, f"{OUT} was measured with MAX_NEW={old['max_new']}"
+    _save(OUT / "prompts.json", dict(ids=prompts, starts=starts, im_end=im_end, max_new=max_new,
                                      answers=[t["answer"] for t in tasks], task_ids=[t["id"] for t in tasks]))
     cps = resolve_resume_checkpoints(STACK_DIRS)
     print(f"{len(cps)} checkpoints: {[str(c) for c in cps]}", flush=True)

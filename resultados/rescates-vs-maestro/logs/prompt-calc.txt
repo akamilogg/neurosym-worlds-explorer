@@ -1,0 +1,42 @@
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+=== calc A100d doses 1,2,3
+protocol calc; first prompt: "Problem: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nShow your calculations. Be concise (2-4 short lines, no LaTeX). End with 'Answer: <number>'."
+1 checkpoints: ['resultados/rescates-vs-maestro/colonias/A100d/round1_champion.pt']
+[0;36m(EngineCore_DP0 pid=520)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=520)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=520)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=520)[0;0m 
+    [vLLM] engine up in 16.2s (gpu_util=0.82, HF host parked on CPU)
+R0|on1: 867/1319 (65.73%) len=103.6 trunc=5 [78.6s]
+R1|on1: 913/1319 (69.22%) len=119.0 trunc=2 [74.3s]
+R1@2|on1: 939/1319 (71.19%) len=135.9 trunc=6 [81.9s]
+R1@3|on1: 950/1319 (72.02%) len=149.4 trunc=5 [86.3s]
+[0;36m(EngineCore_DP0 pid=674)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=674)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=674)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=674)[0;0m 
+    [vLLM] engine up in 11.8s (gpu_util=0.81, HF host parked on CPU)
+R0|off1: 870/1319 (65.96%) len=102.0 trunc=1 [74.1s]
+R1|off1: 919/1319 (69.67%) len=119.9 trunc=5 [75.2s]
+R1@2|off1: 945/1319 (71.65%) len=136.6 trunc=4 [80.7s]
+R1@3|off1: 947/1319 (71.80%) len=151.9 trunc=9 [91.1s]
+=== calc A101d doses 1,2,3
+protocol calc; first prompt: "Problem: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nShow your calculations. Be concise (2-4 short lines, no LaTeX). End with 'Answer: <number>'."
+1 checkpoints: ['resultados/rescates-vs-maestro/colonias/A101d/round1_champion.pt']
+[0;36m(EngineCore_DP0 pid=929)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=929)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=929)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=929)[0;0m 
+    [vLLM] engine up in 14.7s (gpu_util=0.82, HF host parked on CPU)
+R1|on1: 893/1319 (67.70%) len=121.9 trunc=4 [90.2s]
+R1@2|on1: 885/1319 (67.10%) len=145.2 trunc=0 [84.7s]
+R1@3|on1: 866/1319 (65.66%) len=173.8 trunc=5 [99.0s]
+[0;36m(EngineCore_DP0 pid=1081)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1081)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1081)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1081)[0;0m 
+    [vLLM] engine up in 12.5s (gpu_util=0.81, HF host parked on CPU)
+R1|off1: 896/1319 (67.93%) len=121.2 trunc=3 [86.2s]
+R1@2|off1: 883/1319 (66.94%) len=145.2 trunc=5 [88.2s]
+R1@3|off1: 856/1319 (64.90%) len=174.9 trunc=8 [101.7s]
+=== DONE

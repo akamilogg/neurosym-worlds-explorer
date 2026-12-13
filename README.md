@@ -538,6 +538,7 @@ top of each says how far it was built (some predate their implementation and lag
 | Document | About |
 |---|---|
 | [INFORME.md](INFORME.md), [EVAL-UNKNOWN-WORLD.md](EVAL-UNKNOWN-WORLD.md) | the report, and how to evaluate the unknown-world researcher |
+| [HALLAZGOS-COLONIAS.md](HALLAZGOS-COLONIAS.md) | the colonies on a frozen Qwen2.5-1.5B: what holds, what fell and what is missing, across all their reports |
 | [SPEC-OBJETIVO.md](SPEC-OBJETIVO.md), [SPEC-MODELO-DEL-MUNDO.md](SPEC-MODELO-DEL-MUNDO.md) | the objective as a contract; discovering rules and validating them |
 | [SPEC-MUNDO-FISICO.md](SPEC-MUNDO-FISICO.md), [SPEC-MUNDO-3D.md](SPEC-MUNDO-3D.md) | the physical world, and particles in 3D simulated by Blender |
 | [SPEC-EUREKA-NAVEGACION.md](SPEC-EUREKA-NAVEGACION.md), [SPEC-C302-LAZO-CERRADO.md](SPEC-C302-LAZO-CERRADO.md) | c302 from EurekaBench as a world of the harness, and its closed loop |

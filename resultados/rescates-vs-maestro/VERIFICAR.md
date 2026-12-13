@@ -24,6 +24,7 @@ hf download Qwen/Qwen2.5-1.5B-Instruct --revision 989aa7980e4cf806f80c7fef2b1adb
 
 ```bash
 PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh vllm     # resultado principal, ~15 min
+PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh calc     # lo mismo con «Show your calculations.», ~25 min
 PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh stacks   # pilas y A/B con todas las trazas, ~15 min
 ```
 
@@ -41,6 +42,12 @@ gsm8k test completo (1319 preguntas), prompt conciso, greedy. Columna «informe�
 | A101d, dosis 1 / 3 | `R1`, `R1@3` | 43.4 / **51.8** % |
 | B100d (7B), dosis 1 / 12 | `R1`, `R1@12` | 35.9 / 34.7 % |
 | B101d (7B), dosis 1 / 12 | `R1`, `R1@12` | 38.3 / 46.9 % |
+
+| fase `calc` | config | informe (media de 2 pasadas) |
+|---|---|---|
+| huésped | `R0` | 65.8 % |
+| A100d, dosis 1 / 2 / 3 | `R1`, `R1@2`, `R1@3` | 69.4 / **71.4** / 71.9 % |
+| A101d, dosis 1 / 2 / 3 | `R1`, `R1@2`, `R1@3` | 67.8 / 67.0 / 65.3 % |
 
 | fase `stacks` | config | informe (media de 4 pasadas) | desde el repo (1 pasada) |
 |---|---|---|---|

@@ -11,6 +11,9 @@ exacto; una pregunta cuenta como acertada si lo está en ≥ 3 de las 4 pasadas.
 de la varianza entre colonias entrenadas con otra semilla, que aquí es grande (§4). Datos por pregunta en `resultados/rescates-vs-maestro/`.
 §6 y §7 tienen su propio protocolo, que se indica allí.
 
+> **Actualización.** Este informe no incluía un control importante: el huésped **sin colonia** con «Show your calculations.» en el mismo prompt, que da
+> 65.8 %, más que A100d a dosis 3 (§6). La lectura conjunta con los demás informes está en [HALLAZGOS-COLONIAS.md](HALLAZGOS-COLONIAS.md).
+
 ---
 
 ## 0. Resumen
@@ -164,6 +167,22 @@ A101d con el prompt estándar: 74.1 % (p = 0.44 / 0.20).
 - **Sigue dependiendo del prompt, aunque menos:** la distancia entre el peor y el mejor prompt baja de 38 a 25 puntos.
 - **No sube el techo:** con los prompts que dejan razonar no hay una mejora clara, y tampoco daño.
 
+**Añadido: pedir el cálculo sin quitar «Be concise».** La [revisión externa](INFORME-AMPLIFICACION-VECTOR-2026-12-12.md) vio que basta anteponer «Show your
+calculations.» al prompt conciso. Aquí, con las colonias en vivo, vLLM, 2 pasadas, hasta 512 tokens y el verificador del bucle:
+
+| conciso + «Show your calculations.» | acierto | tokens | frente al huésped, p (pasada 1 / 2) |
+|---|---|---|---|
+| huésped | 65.8 | 103 | |
+| A100d, dosis 1 | 69.4 | 119 | 0.002 / 7·10⁻⁴ |
+| **A100d, dosis 2** | **71.4** | 136 | 10⁻⁵ / 3·10⁻⁶ |
+| A100d, dosis 3 | 71.9 | 151 | 10⁻⁶ / 10⁻⁵ |
+| A101d, dosis 1 | 67.8 | 122 | 0.08 / 0.07 |
+| A101d, dosis 2 | 67.0 | 145 | 0.31 / 0.46 |
+| A101d, dosis 3 | 65.3 | 174 | 1 / 0.44 |
+
+- **La frase sola supera a la colonia sola**, también a dosis 3 (61.3 %, p ≤ 0.001), con los mismos tokens.
+- **A100d suma sobre la frase, A101d no claramente.** Con un límite de 192 tokens esa ganancia desaparece (63.1 el huésped, 63.0 A100d a dosis 2).
+
 Las respuestas se leen aquí con un lector corregido: la regla de respaldo del verificador del bucle (último número del texto) no reconoce un número que
 cierra frase con punto («is $694.»). Cambia 1.1–1.3 puntos con la pregunta sola, 0.4–0.5 con el prompt libre y ≤ 0.15 con los demás. **El bucle no se
 ha tocado**; los resultados de §1–§5 usan el verificador original.
@@ -267,7 +286,10 @@ límite no la recorta. Mismo test, prompt conciso, hasta 512 tokens, 1 pasada, d
   B100d no mejora a ninguna dosis y acaba empeorando (36.0 % a 16). B101d sí mejora: 57.5 % a dosis 12 en el barrido, 48.3 % en el test, por debajo de
   A101d (p = 0.007) y A100d a dosis 3.
 
-### Otras tareas (A100d; 400 preguntas de entrenamiento, 300 en svamp)
+### Otras tareas (A100d; 400 preguntas, 300 en svamp)
+
+Las de svamp, openbookqa y arc_challenge son del **test**; las de commonsense_qa, de **validación**, y las de gsm8k, de entrenamiento. La primera versión
+decía que todas eran de entrenamiento (`vector_dose.py` solo distingue particiones en gsm8k). La dosis 3 se eligió con gsm8k, no con ellas.
 
 | | huésped | dosis 1 | dosis 3 | dosis 6 | aleatorio, dosis 3 |
 |---|---|---|---|---|---|
@@ -288,8 +310,11 @@ Los datos de entrenamiento de gsm8k con el prompt estándar dan 86 % al huésped
   útil. No se ha probado un maestro que desarrolle el cálculo.
 - **La hipótesis de partida** (la colonia orienta lo que el huésped ya tiene latente) sale reforzada: la dirección aprendida hace que calcule paso a paso
   donde se lo saltaba, una aleatoria no, y el límite es lo que el huésped ya sabe hacer con un buen prompt.
-- **Uso práctico:** respuestas breves con mejor acierto (58.8 % con 99 tokens, frente a 73.9 % con 305). No libera del todo del prompt. Como el efecto es
-  propio de la tarea, encaja con un router que aplique la dosis solo donde toca; esa combinación no se ha medido.
+- **Uso práctico:** si se puede tocar el prompt, pedir el cálculo da más que la colonia sola (65.8 % con 103 tokens). Las dos cosas juntas, 71.4 % con 136,
+  frente a 73.8 % con 305 del prompt estándar. Como el efecto es propio de la tarea, encaja con un router que aplique la dosis solo donde toca; esa
+  combinación no se ha medido.
+- **Sesgo contra el 7B:** sus trazas se admiten con hasta 15 bifurcaciones y Sleep recibe como mucho 12 pasos. Las que pasan de 12 pueden contar como
+  reparadas sin estarlo. Además, las 31 colonias se entrenaron con un fallo en `prefix_credit`, ya corregido (ver HALLAZGOS §5).
 
 Pruebas siguientes, por orden:
 
@@ -323,7 +348,7 @@ los otros 11 mundos. Para repetir la tabla de vLLM de §7 (~15 min en una RTX 40
 PY=python bash lib/python/colony_world/tools/prompt_dose_tests.sh vllm
 ```
 
-Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7, y `stacks` mide una pasada de R8, los tres R13 de §2 y las
+La fase `calc` mide la tabla añadida en §6 (~25 min). Las fases `prompts`, `sweep` y `confirm` del mismo script repiten el resto de §6 y §7, y `stacks` mide una pasada de R8, los tres R13 de §2 y las
 colonias de §4 con todas las trazas.
 Medidas así desde el repo, las pilas dan 48.8 (R8), 49.7, 49.3 y 49.1 % (los R13), a menos de 0.6 puntos de §2.
 
@@ -346,7 +371,7 @@ Opciones nuevas de `tools/benchmark_loop.py`; sin ellas el bucle se comporta com
 | `teacher_slices.py` | 7B frente a 3B en las rebanadas de vida |
 | `projection_inspect.py` | cuántas proyecciones conservan el cálculo |
 | `vector_dose.py` | barrido de dosis del vector medio de cada colonia, con control aleatorio (§7) |
-| `prompt_dose_tests.sh` | §6 y §7 enteros: `vllm`, `prompts`, `sweep` y `confirm`; `stacks` para §2 y §4 |
+| `prompt_dose_tests.sh` | §6 y §7 enteros: `vllm`, `calc`, `prompts`, `sweep` y `confirm`; `stacks` para §2 y §4 |
 | `slim_champion.py` | reduce un checkpoint a su mundo campeón y comprueba que es la misma colonia |
 | `prompt_dose_report.py` | tablas de §6 y §7 y cosenos entre vectores |
 
@@ -362,5 +387,5 @@ python -m colony_world.tools.gsm8k_ab_report --load ../../resultados/rescates-vs
 
 En `ab_per_question.json`, `A100d` es el brazo A con semilla 100 y solo rescates; sin la `d`, con todas las trazas. En `pilas_per_question.json`, los
 sufijos `3B`, `7Bh` y `7Bp` son los runs 3B hybrid, 7B hybrid y 7B project. La salida completa de `prompt_dose_report`, con todas las
-dosis, está en `prompts_dosis_tablas.md`, y la tabla de vLLM en `dosis_vllm_summary.md`. Las respuestas completas se quedan en `runs/`, que no se
+dosis, está en `prompts_dosis_tablas.md`, la tabla de vLLM en `dosis_vllm_summary.md` y la de la frase en `prompt_calc_summary.md`. Las respuestas completas se quedan en `runs/`, que no se
 versiona.

@@ -8,6 +8,9 @@ Entorno: WSL Ubuntu, venv `/home/camilo/.venv-colony-vllm` (torch 2.9.1+cu128, t
 Todas las comparaciones son **pareadas** (mismas preguntas, mismo troceado en lotes de 48 ordenados por longitud: con bf16 el relleno cambia
 la salida greedy) y se contrastan con **McNemar exacto**. Los datos por pregunta están en `resultados/vector-direccion-12n/`.
 
+> **Lectura conjunta con los informes posteriores:** [HALLAZGOS-COLONIAS.md](HALLAZGOS-COLONIAS.md). Matiza el punto 7: aquí cambian a la vez los datos, el
+> objetivo, la fuerza y la selección, así que la ventaja sobre el gradiente no prueba por sí sola que la dé la búsqueda evolutiva.
+
 ---
 
 ## 0. Resumen en ocho puntos
