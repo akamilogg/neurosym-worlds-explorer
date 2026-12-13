@@ -25,9 +25,12 @@ import sys
 import time
 from pathlib import Path
 
-if sys.platform != "win32":
+if sys.platform != "win32" and __name__ == "__main__":
     # Prevents ~2.7 GB CUDA caching-allocator fragmentation from variable B_s in Sleep,
     # keeping Qwen-1.5B + pool 100% VRAM-resident on 12 GB Linux/WSL2 GPUs!
+    # Guarded by __name__ == "__main__" so vLLM V1 spawned EngineCore child processes
+    # (which re-import this module as __mp_main__) do NOT inherit expandable_segments:True,
+    # which triggers WSL2 dxgkrnl `Failed to create GPU mapping`!
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
@@ -1149,12 +1152,14 @@ def _unpack_from_host(x):
 
 
 def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8,
-                     trace_bs=None, stack_budget="shared", stack_cap_max=2.5):
+                     trace_bs=None, stack_budget="shared", stack_cap_max=2.5, keep_all_neg=True):
     """Trace exact 24L+ bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
 
     Batches `trace_bs` length-bucketed questions per forward/backward pass (4-5x faster on RTX 3080Ti/3090
     while preserving 100% mathematical equivalence to B=1, because batch rows never interact).
     `train_items`: list of (group_name, task_dict, ref_token_ids, margin_cutoff, max_steps).
+    When `keep_all_neg=True` (default), all negative bifurcations (`m0 <= 0`) on admitted traces are retained
+    even when `len(neg_ks) > max_steps`, preventing silent bifurcation clipping on teacher/CoT traces.
     """
     L = len(layers)
     H = model.config.intermediate_size
@@ -1179,7 +1184,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
     sts = [_start_of(plain, t["prompt"]) for _, t, _, _, _ in train_items]
     full_ids = [pids[qi] + train_items[qi][2][:-1] for qi in range(n_q)]
     group_idx = {}
-    tot_raw, tot_kept, tot_bifs = 0, 0, 0
+    tot_raw, tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs = 0, 0, 0, 0, 0
     for qi, (grp, _, ref, _, _) in enumerate(train_items):
         group_idx.setdefault(grp, []).append(qi)
         if grp != "C":
@@ -1214,7 +1219,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
             batches.append(cur)
 
         def _trace_batch(b_i, b_idxs):
-            nonlocal tot_kept, tot_bifs
+            nonlocal tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs
             B = len(b_idxs)
             mx = max(len(full_ids[qi]) for qi in b_idxs)
             inp = torch.full((B, mx), pad_id, dtype=torch.long, device=dev)
@@ -1305,7 +1310,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                             key=lambda k: float(ms_cpu[k]),
                         )
                         if len(neg_ks) >= max_s:
-                            active_ks = neg_ks[:max_s]
+                            active_ks = list(neg_ks) if keep_all_neg else neg_ks[:max_s]
                         else:
                             active_ks = sorted(neg_ks + pos_cand[:max_s - len(neg_ks)])
                         if not active_ks:
@@ -1313,6 +1318,9 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                         if grp != "C":
                             tot_kept += len(active_ks)
                             tot_bifs += len(neg_ks)
+                            tot_kept_bifs += len(neg_ks) if keep_all_neg else min(len(neg_ks), max_s)
+                            if len(neg_ks) > max_neg_bifs:
+                                max_neg_bifs = len(neg_ks)
                         ms_b.append(ms)
                         ms_cpu_b.append(ms_cpu)
                         active_ks_b.append(active_ks)
@@ -1363,7 +1371,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
         pending, b_i, n_splits = list(batches), 0, 0
         while pending:
             b_idxs = pending.pop(0)
-            snap = ([len(per_q[qi]) for qi in b_idxs], tot_kept, tot_bifs)
+            snap = ([len(per_q[qi]) for qi in b_idxs], tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs)
             try:
                 _trace_batch(b_i, b_idxs)
             except RuntimeError as e:
@@ -1371,7 +1379,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                     raise
                 for qi, n0 in zip(b_idxs, snap[0]):
                     del per_q[qi][n0:]
-                tot_kept, tot_bifs = snap[1], snap[2]
+                tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs = snap[1], snap[2], snap[3], snap[4]
                 h = len(b_idxs) // 2
                 pending[:0] = [b_idxs[:h], b_idxs[h:]]
                 n_splits += 1
@@ -1433,7 +1441,11 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
         m0=torch.tensor(m_list, dtype=torch.float32),
         G=torch.stack(G_list), X=X_norm, mu_x=mu_x.half(), sd_x=sd_x.half(),
         Z=Z_norm, pca_bases=pca_bases, off=off, seq_idx=seq_idx,
-        trace_stats=dict(raw_toks=tot_raw, kept_steps=tot_kept, neg_bifs=tot_bifs),
+        trace_stats=dict(
+            raw_toks=tot_raw, kept_steps=tot_kept, neg_bifs=tot_bifs,
+            kept_neg_bifs=tot_kept_bifs, clipped_neg_bifs=tot_bifs - tot_kept_bifs,
+            max_neg_bifs=max_neg_bifs,
+        ),
     )
 
 
@@ -1545,12 +1557,19 @@ def _eval_suite_vllm(engine, plain, im_end, bench_map, split, stack_members, ear
         names = [t_name] + [n for n in names if n != t_name]
     for name in names:
         ts = bench_map[name][split]
-        ok, _, lens, _ = engine.greedy_bench(ts, plain, stack_members, im_end)
-        n_ok = int(ok.sum())
+        ok, _, lens, seqs = engine.greedy_bench(ts, plain, stack_members, im_end)
+        ok_list = [bool(x) for x in ok.cpu().tolist()]
+        hit_list = [bool(h) for _, h in seqs]
+        n_ok = sum(ok_list)
+        n_stop = sum(hit_list)
+        n_ok_eos = sum(1 for o_i, h_i in zip(ok_list, hit_list) if o_i and h_i)
         pct = round(100.0 * n_ok / max(len(ts), 1), 2)
-        out[name] = dict(right=n_ok, n=len(ts), pct=pct, avg_len=round(sum(lens) / max(len(lens), 1), 1))
+        out[name] = dict(
+            right=n_ok, right_eos=n_ok_eos, stopped=n_stop, trunc=len(ts) - n_stop,
+            n=len(ts), pct=pct, avg_len=round(sum(lens) / max(len(lens), 1), 1),
+        )
         if return_vec:
-            vecs[name] = ok.cpu().tolist()
+            vecs[name] = ok_list
         if early_abort_target is not None and name == early_abort_target[0]:
             min_pct = float(early_abort_target[1])
             strict = bool(early_abort_target[2]) if len(early_abort_target) >= 3 else False
@@ -1602,15 +1621,26 @@ def eval_suite(model, tok, plain, im_end, dev, bench_map, split, stack_members, 
             b = bench_map[name]
             ts = b[split]
             bs = prof["exact_bs"] if b["verifier"] == "exact" else prof["eval_bs"]
-            ok, _, lens = batched_greedy_bench(model, tok, plain, ts, im_end, dev, hook=hook, batch_size=bs)
-            n_ok = int(ok.sum())
+            res_bgb = batched_greedy_bench(
+                model, tok, plain, ts, im_end, dev, hook=hook, batch_size=bs, return_seqs=True,
+            )
+            if len(res_bgb) == 4:
+                ok, _, lens, seqs = res_bgb
+                hit_list = [bool(h) for _, h in seqs]
+            else:
+                ok, _, lens = res_bgb
+                hit_list = [True] * len(ts)
+            ok_list = [bool(x) for x in ok.cpu().tolist()]
+            n_ok = sum(ok_list)
+            n_stop = sum(hit_list)
+            n_ok_eos = sum(1 for o_i, h_i in zip(ok_list, hit_list) if o_i and h_i)
             pct = round(100.0 * n_ok / max(len(ts), 1), 2)
             out[name] = dict(
-                right=n_ok, n=len(ts), pct=pct,
-                avg_len=round(sum(lens) / max(len(lens), 1), 1),
+                right=n_ok, right_eos=n_ok_eos, stopped=n_stop, trunc=len(ts) - n_stop,
+                n=len(ts), pct=pct, avg_len=round(sum(lens) / max(len(lens), 1), 1),
             )
             if return_vec:
-                vecs[name] = ok.cpu().tolist()
+                vecs[name] = ok_list
             if early_abort_target is not None and name == early_abort_target[0]:
                 min_pct = float(early_abort_target[1])
                 strict = bool(early_abort_target[2]) if len(early_abort_target) >= 3 else False
@@ -1736,6 +1766,8 @@ def main():
                     help="row offset into life splits when resuming after prior nights so new nights use strictly unseen train slices")
     ap.add_argument("--resume-holdout-offset", type=int, default=0,
                     help="row offset into holdout splits when resuming (wraps modulo split size if dataset validation is smaller)")
+    ap.add_argument("--holdout-offset", type=int, default=-1,
+                    help=">=0: fixed starting row of holdout inside train-split benchmarks (e.g. 6000 for gsm8k), guaranteeing life and holdout never overlap across resumes")
     ap.add_argument("--start-round", type=int, default=1,
                     help="skip rounds before this one (their life/holdout slices, seeds and teacher rounds are still "
                          "counted, so round K runs exactly as in the full schedule); pair with --resume-stack holding "
@@ -1827,6 +1859,10 @@ def main():
     probe_list = [x.strip() for x in a.zero_shot_probes.split(",") if x.strip() and x.strip() not in unique_benches]
 
     # 1. Load all benchmarks (strictly disjoint life / holdout / reserved)
+    if a.resume_life_offset > 0 and a.holdout_offset < 0:
+        log(f"  [WARNING] --resume-life-offset={a.resume_life_offset} without --holdout-offset: on train-split "
+            f"benchmarks, life[offset:] may overlap earlier runs' default holdout. Pass --holdout-offset (e.g. 6000) "
+            f"to pin a strictly disjoint holdout block.")
     life_per_occ = (
         max(a.n_life, a.max_life if a.max_life > 0 else 480)
         if a.min_discoveries > 0 else a.n_life
@@ -1843,6 +1879,7 @@ def main():
                 n_life=a.resume_life_offset + life_per_occ * n_occ_life,
                 n_holdout=a.n_holdout * n_occ_hold,
                 n_reserved=a.n_reserved,
+                holdout_offset=a.holdout_offset,
             )
     probe_map = {
         name: load_benchmark(name, n_life=0, n_holdout=0, n_reserved=a.n_reserved)
@@ -2050,9 +2087,10 @@ def main():
         pool_cache_file = None
         if a.cache_pool and len(stack) == 0:
             key_dict = dict(
-                host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
+                v=2, host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
                 samples=a.samples, temp=a.temperature, max_bifs=a.max_bifs, min_m=a.min_margin,
-                m_cut=a.margin_cutoff, max_s=a.max_steps,
+                m_cut=a.margin_cutoff, max_s=a.max_steps, beta=a.beta, pca_k=a.pca_k,
+                life_off=a.resume_life_offset, bifs100=a.max_bifs_per_100, gen=a.gen_backend,
                 t_mod={t: teacher_spec.get(t, teacher_spec.get("*", "")) for t in day_targets} if is_joint else teacher_spec.get(b_name, teacher_spec.get("*", "")),
                 t_mode=a.teacher_mode, proj_s=a.proj_samples, dtype=str(hs["dtype"]), rep_pen=1.0,
                 seed=a.seed + 1000 * rnd,
@@ -2172,8 +2210,10 @@ def main():
             )
             ts = rpool["trace_stats"]
             pruned_pct = 100.0 * (ts["raw_toks"] - ts["kept_steps"]) / max(ts["raw_toks"], 1)
+            clip_tag = f", clipped={ts.get('clipped_neg_bifs', 0)}" if ts.get("clipped_neg_bifs", 0) else ""
+            maxb_tag = f", max_bifs={ts.get('max_neg_bifs', 0)}" if ts.get("max_neg_bifs", 0) > a.max_steps else ""
             log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
-                f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']})")
+                f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']}{clip_tag}{maxb_tag})")
             if pool_cache_file is not None:
                 torch.save(dict(kept_by_target=kept_by_target, day_stats=day_stats, rpool=rpool), pool_cache_file)
 
@@ -2435,8 +2475,9 @@ def main():
             if k in probe_map:
                 v["zero_shot_probe"] = True
             p_str = f", +{resc}/-{dam}, p={pval:.4g}" if (resc + dam) > 0 else ""
+            tr_str = f", trunc={v['trunc']}" if v.get("trunc", 0) > 0 else ""
             tag = "[ZS]" if k in probe_map else ""
-            parts.append(f"{k}{tag}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_str})")
+            parts.append(f"{k}{tag}:{v['right']}/{v['n']} ({v['pct']:.1f}%, {d0:+d}{p_str}{tr_str})")
         zs_tag_r = (
             f" | ZS_AVG={zs_avg_r:.2f}% ({zs_avg_r - zs_avg_base:+.2f} pts)"
             if zs_avg_r is not None else ""
