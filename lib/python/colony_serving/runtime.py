@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 import torch
 
-from .bundle import ARCH_V2_SPARSE_MLP_BUS
+from .bundle import ARCH_V2_SPARSE_MLP_BUS, ARCH_V2_SPARSE_VECTOR
 
 
 @dataclass
@@ -846,3 +846,114 @@ class StackedColonyOp(ColonyRuntimeOp):
         for u, du in parts_u:
             tot.index_add_(1, torch.searchsorted(union_neu, u), du)
         return (union_neu, tot)
+
+
+@register_arch(ARCH_V2_SPARSE_VECTOR)
+class V2SparseVectorOp(ColonyRuntimeOp):
+    """Stateless sparse direction-vector operator (`<40 KB` bundle, zero bus/PCA/recurrent overhead).
+
+    Applies `dh_l[u_l] += (f_scale * beta * layer_dose[l] * active_mask * ||h_l||) * v_l` per layer.
+    Supports single calibrated colonies, multi-seed soups, per-layer doses, tensor parallelism, and
+    heterogeneous continuous batching in vLLM.
+    """
+
+    def __init__(
+        self,
+        manifest: Dict[str, Any],
+        tensors: Dict[str, torch.Tensor],
+        device: torch.device,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+    ):
+        super().__init__(manifest, tensors, device=device, tp_rank=tp_rank, tp_size=tp_size)
+        self.beta = float(manifest.get("beta", 0.04))
+        self.H_local = self.H // self.tp_size
+        self.h_start = self.tp_rank * self.H_local
+        self.h_end = self.h_start + self.H_local
+
+        if "layer_doses" in tensors:
+            ld = tensors["layer_doses"].float().cpu().tolist()
+        elif manifest.get("layer_doses") is not None:
+            ld = [float(x) for x in manifest["layer_doses"]]
+        else:
+            ld = [1.0] * self.L
+        self.layer_doses: List[float] = [float(x) for x in ld]
+
+        layer_ptr = tensors["layer_ptr"].cpu().tolist()
+        neu_all = tensors["neu"].to(self.device, dtype=torch.long)
+        vec_all = tensors["vec"].to(self.device, dtype=torch.float32)
+
+        self.by_layer: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+        for l_i in range(self.L):
+            a, b = int(layer_ptr[l_i]), int(layer_ptr[l_i + 1])
+            if b <= a or self.layer_doses[l_i] == 0.0:
+                self.by_layer.append(None)
+                continue
+            u_l = neu_all[a:b]
+            v_l = vec_all[a:b]
+            if self.tp_size > 1:
+                m = (u_l >= self.h_start) & (u_l < self.h_end)
+                if not bool(m.any().item()):
+                    self.by_layer.append(None)
+                    continue
+                u_l = (u_l[m] - self.h_start).contiguous()
+                v_l = (v_l[m] * self.layer_doses[l_i]).contiguous()
+            else:
+                u_l = u_l.contiguous()
+                v_l = (v_l * self.layer_doses[l_i]).contiguous()
+            self.by_layer.append((u_l, v_l))
+
+    def init_request_state(self) -> Dict[str, Any]:
+        return {}
+
+    def begin_step(
+        self,
+        n_tokens: int,
+        *,
+        group: Optional[ColonyTokenGroup] = None,
+        meta: Optional[ColonyBatchMetadata] = None,
+        req_states: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        scale_vec: Optional[torch.Tensor] = None
+        if meta is not None:
+            if group is not None and not group.is_full_batch and group.tok_indices is not None:
+                f_sc = meta.token_f_scales.index_select(0, group.tok_indices)
+                act_m = 1.0 if meta.all_active else meta.token_active.index_select(0, group.tok_indices).float()
+            else:
+                f_sc = meta.token_f_scales
+                act_m = 1.0 if meta.all_active else meta.token_active.float()
+            scale_vec = (f_sc * (self.beta * act_m)).unsqueeze(1)
+        return dict(scale_vec=scale_vec)
+
+    def on_layer_pre(self, layer_i: int, h_in_sub: torch.Tensor, step_scratch: Dict[str, Any]) -> None:
+        return None
+
+    def on_mlp_down_proj_pre(
+        self,
+        layer_i: int,
+        x_sub: torch.Tensor,
+        tok_indices: Optional[torch.Tensor],
+        meta: ColonyBatchMetadata,
+        step_scratch: Dict[str, Any],
+        req_states: Dict[str, Dict[str, Any]],
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        spec = self.by_layer[layer_i]
+        if spec is None or x_sub.shape[0] == 0:
+            return None
+        u_l, v_l = spec
+        h_nrm = torch.linalg.vector_norm(x_sub, dim=1, keepdim=True, dtype=torch.float32)
+        if self.tp_size > 1 and torch.distributed.is_initialized():
+            sq = h_nrm.pow(2)
+            torch.distributed.all_reduce(sq, op=torch.distributed.ReduceOp.SUM)
+            h_nrm = sq.sqrt()
+        scale_vec = step_scratch.get("scale_vec")
+        if scale_vec is None:
+            if isinstance(tok_indices, torch.Tensor):
+                act_m = meta.token_active.index_select(0, tok_indices).float().unsqueeze(1)
+                f_sc = meta.token_f_scales.index_select(0, tok_indices).unsqueeze(1)
+            else:
+                act_m = meta.token_active.float().unsqueeze(1)
+                f_sc = meta.token_f_scales.unsqueeze(1)
+            scale_vec = f_sc * (self.beta * act_m)
+        delta_u = (h_nrm.mul_(scale_vec) * v_l.unsqueeze(0)).to(x_sub.dtype)
+        return (u_l, delta_u)

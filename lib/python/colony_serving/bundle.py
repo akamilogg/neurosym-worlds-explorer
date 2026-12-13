@@ -16,11 +16,14 @@ from safetensors.torch import save_file as st_save_file
 
 BUNDLE_SCHEMA_VERSION = 1
 ARCH_V2_SPARSE_MLP_BUS = "v2_sparse_mlp_bus"
+ARCH_V2_SPARSE_VECTOR = "v2_sparse_vector"
 
 
 def strip_format_instructions(text: str) -> str:
     """Remove benchmark prompt wrappers/instructions so routing captures the TASK, never the prompt template."""
     s = re.sub(r"^\s*(Problem|Question)\s*:\s*", "", str(text), flags=re.IGNORECASE)
+    s = re.sub(r"Show your calculations\.?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"Please reason step by step\b.*?$", "", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"Be concise\b.*?$", "", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"Think briefly\b.*?$", "", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"Answer with the number only\.?", "", s, flags=re.IGNORECASE)
@@ -189,6 +192,114 @@ def export_colony_bundle(
         "step_decay": float(colony.cfg.step_decay),
         "top_down": bool(getattr(colony.cfg, "top_down", False)),
         "channel_mode": str(colony.cfg.channel_mode),
+        "weights_dtype": str(dtype).split(".")[-1],
+        "weights_bytes": int(size_bytes),
+        "domain_tags": list(domain_tags or []),
+        "metrics": dict(metrics or {}),
+        "routing": routing_meta,
+    }
+    with open(out_path / "manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    return out_path
+
+
+def export_vector_bundle(
+    out_dir: Path,
+    colony_id: str,
+    *,
+    union: Sequence[Optional[torch.Tensor]],
+    constant: Sequence[Optional[torch.Tensor]],
+    L: int,
+    H: int,
+    d_model: int = 0,
+    beta: float = 0.04,
+    f_scale: float = 1.0,
+    layer_doses: Optional[Sequence[float]] = None,
+    base_model_id: str = "qwen15",
+    domain_tags: Optional[List[str]] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+    routing_signature: Optional[Dict[str, Any]] = None,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Export a sparse constant direction vector (or multi-seed vector soup) into a <40 KB `.colony` bundle.
+
+    Stores CSR `(layer_ptr, neu, vec)` + optional per-layer `layer_doses` `(L,)` + optional embedded
+    `routing_proto` for zero-friction System 1 auto-routing in vLLM (`arch = "v2_sparse_vector"`).
+    """
+    L_i, H_i = int(L), int(H)
+    if len(union) != L_i or len(constant) != L_i:
+        raise ValueError(f"Expected union/constant of length L={L_i}, got {len(union)} / {len(constant)}")
+
+    layer_ptr = torch.zeros(L_i + 1, dtype=torch.int32)
+    neu_parts: List[torch.Tensor] = []
+    vec_parts: List[torch.Tensor] = []
+    for li in range(L_i):
+        u_l, v_l = union[li], constant[li]
+        if u_l is None or v_l is None or u_l.numel() == 0:
+            layer_ptr[li + 1] = layer_ptr[li]
+            continue
+        u_t = u_l.detach().to(torch.int64).cpu().reshape(-1)
+        v_t = v_l.detach().float().cpu().reshape(-1)
+        if u_t.numel() != v_t.numel():
+            raise ValueError(f"Layer {li}: union ({u_t.numel()}) != constant ({v_t.numel()})")
+        order = torch.argsort(u_t)
+        u_s = u_t[order]
+        v_s = v_t[order]
+        neu_parts.append(u_s.to(torch.int32))
+        vec_parts.append(v_s)
+        layer_ptr[li + 1] = layer_ptr[li] + int(u_s.numel())
+
+    n_entries = int(layer_ptr[-1].item())
+    if n_entries == 0:
+        raise ValueError("Cannot export empty vector bundle (0 non-empty entries across all layers).")
+
+    tensors: Dict[str, torch.Tensor] = {
+        "layer_ptr": layer_ptr.contiguous(),
+        "neu": torch.cat(neu_parts).contiguous(),
+        "vec": torch.cat(vec_parts).to(dtype).contiguous(),
+    }
+    has_ld = layer_doses is not None
+    if has_ld:
+        ld_t = torch.tensor([float(x) for x in layer_doses], dtype=torch.float32)
+        if ld_t.numel() != L_i:
+            raise ValueError(f"layer_doses length ({ld_t.numel()}) != L ({L_i})")
+        tensors["layer_doses"] = ld_t.contiguous()
+
+    routing_meta: Optional[Dict[str, Any]] = None
+    if routing_signature is not None and "proto" in routing_signature:
+        tensors["routing_proto"] = routing_signature["proto"].detach().float().to(dtype).cpu().contiguous()
+        routing_meta = dict(
+            encoder=str(routing_signature.get("encoder", "host_mid_layer")),
+            layer=int(routing_signature.get("layer", L_i // 2)),
+            sim_mean=float(routing_signature.get("sim_mean", 0.70)),
+            sim_p10=float(routing_signature.get("sim_p10", 0.45)),
+            neu_p95=float(routing_signature.get("neu_p95", 0.30)),
+            ood_floor=float(routing_signature.get("ood_floor", 0.36)),
+        )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    weights_file = out_path / "weights.safetensors"
+    st_save_file(tensors, str(weights_file))
+    size_bytes = weights_file.stat().st_size
+
+    manifest = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "arch": ARCH_V2_SPARSE_VECTOR,
+        "colony_id": str(colony_id),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "base_model_id": str(base_model_id),
+        "host_signature": _compute_host_signature(L_i, H_i, int(d_model), base_model_id),
+        "L": L_i,
+        "H": H_i,
+        "d_model": int(d_model),
+        "n_alive": n_entries,
+        "bus_dim": 0,
+        "pca_dim": 0,
+        "beta": float(beta),
+        "default_f_scale": float(f_scale),
+        "has_layer_doses": bool(has_ld),
+        "layer_doses": [float(x) for x in layer_doses] if has_ld else None,
         "weights_dtype": str(dtype).split(".")[-1],
         "weights_bytes": int(size_bytes),
         "domain_tags": list(domain_tags or []),

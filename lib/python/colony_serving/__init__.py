@@ -7,7 +7,15 @@ Decouples evolving colony research (Sleep / Darwin / Lamarck / Credit) from prod
   - Lightweight `<2ms` `ColonyRouter` (`explicit`, `auto` with confidence fallback, `canary`)
   - vLLM plugin (`vllm.general_plugins`) + HuggingFace reference engine for exact parity testing
 """
-from .bundle import BUNDLE_SCHEMA_VERSION, export_colony_bundle, load_colony_manifest, strip_format_instructions
+from .bundle import (
+    ARCH_V2_SPARSE_MLP_BUS,
+    ARCH_V2_SPARSE_VECTOR,
+    BUNDLE_SCHEMA_VERSION,
+    export_colony_bundle,
+    export_vector_bundle,
+    load_colony_manifest,
+    strip_format_instructions,
+)
 from .registry import ColonyRegistry
 from .router import ColonyRouter, HostEmbeddingEncoder, HostMidLayerEncoder, RouteDecision
 from .runtime import (
@@ -16,6 +24,7 @@ from .runtime import (
     ColonyRuntimeOp,
     StackedColonyOp,
     V2SparseMLPBusOp,
+    V2SparseVectorOp,
     build_runtime_op,
 )
 from .vllm_plugin import (
@@ -26,6 +35,8 @@ from .vllm_plugin import (
 
 __all__ = [
     "ARCH_REGISTRY",
+    "ARCH_V2_SPARSE_MLP_BUS",
+    "ARCH_V2_SPARSE_VECTOR",
     "BUNDLE_SCHEMA_VERSION",
     "ColonyBatchMetadata",
     "ColonyRegistry",
@@ -36,10 +47,12 @@ __all__ = [
     "RouteDecision",
     "StackedColonyOp",
     "V2SparseMLPBusOp",
+    "V2SparseVectorOp",
     "VLLMHTTPProxyEngine",
     "build_runtime_op",
     "encode_colony_request_id",
     "export_colony_bundle",
+    "export_vector_bundle",
     "load_colony_manifest",
     "parse_colony_request_id",
     "strip_format_instructions",

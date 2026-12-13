@@ -241,7 +241,9 @@ class HostMidLayerEncoder:
         neu_p95 = float(sims_neu.quantile(0.95).item())
         sim_mean = float(sims_in.mean().item())
         sim_p10 = float(sims_in.quantile(0.10).item())
-        ood_floor = float(neu_p95 + ood_margin)
+        # Self-calibrate OOD floor between neutral p95 and in-domain p10: stays permissive on broad domains
+        # while tightly rejecting unrelated structured tasks (e.g. science MCQ) on sharp specialist domains!
+        ood_floor = float(max(neu_p95 + ood_margin, neu_p95 + 0.70 * max(0.0, sim_p10 - neu_p95)))
         return dict(
             encoder="host_mid_layer",
             layer=self.target_layer,

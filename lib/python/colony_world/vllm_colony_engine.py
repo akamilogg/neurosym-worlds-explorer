@@ -141,6 +141,89 @@ class ColonyVLLMEngine:
             self._registered.add(sid)
         return sid
 
+    def register_bundle(self, bundle_path, colony_id=None):
+        """Register an existing `.colony` bundle directory (e.g. a `v2_sparse_vector` soup) in the vLLM worker."""
+        from colony_serving.bundle import load_colony_manifest
+        bpath = Path(bundle_path)
+        cid = str(colony_id or load_colony_manifest(bpath)["colony_id"])
+        self.acquire()
+        if cid not in self._registered:
+            self.llm.collective_rpc(_rpc_register, args=([(cid, str(bpath))], []))
+            self._registered.add(cid)
+        return cid
+
+    def generate_routed(self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0, eos_id=None):
+        """Heterogeneous batched generation where each prompt carries its own `(colony_id_or_None, dose)` route!
+
+        Allows mixing routed math prompts (`('math_soup', 2.0)`) and clean-host non-math prompts (`(None, 0.0)`)
+        in the exact same vLLM continuous-batching pass!
+        """
+        from vllm import SamplingParams
+        from vllm.sampling_params import RequestOutputKind
+        from colony_serving.vllm_plugin import encode_colony_request_id
+        if not prompts:
+            return []
+        assert len(prompts) == len(routes), (len(prompts), len(routes))
+        self.acquire()
+        greedy = float(temperature) == 0.0
+        mts = max_tokens if isinstance(max_tokens, (list, tuple)) else [int(max_tokens)] * len(prompts)
+        eng = self.llm.llm_engine
+        rid2i = {}
+        self._n += 1
+        tag = f"rt{self._n}"
+        for i, ((ids, st), (cid, dose), mt) in enumerate(zip(prompts, routes, mts)):
+            sp = SamplingParams(
+                n=int(n), temperature=float(temperature), top_p=1.0 if greedy else float(top_p),
+                top_k=-1 if greedy else self.top_k, repetition_penalty=1.0, max_tokens=int(mt),
+                stop_token_ids=[int(eos_id)] if eos_id is not None else None,
+                seed=None if greedy else int(seed) * 1000003 + i, output_kind=RequestOutputKind.FINAL_ONLY,
+            )
+            rid = encode_colony_request_id(cid, float(dose), int(st), f"{tag}_{i}")
+            rid2i[rid] = i
+            eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp)
+        outs = [None] * len(prompts)
+        t0 = time.time()
+        while eng.has_unfinished_requests():
+            for o in eng.step():
+                if o.finished:
+                    outs[rid2i[o.request_id]] = o.outputs
+        self.stats["gen_s"] += time.time() - t0
+        res = []
+        for comp_list in outs:
+            row = []
+            for c in comp_list:
+                tids = list(c.token_ids)
+                hit = c.finish_reason == "stop"
+                if eos_id is not None:
+                    if eos_id in tids:
+                        tids = tids[:tids.index(eos_id) + 1]
+                    elif hit:
+                        tids = tids + [int(eos_id)]
+                self.stats["tokens"] += len(tids)
+                row.append((tids, bool(hit), self.tok.decode(tids, skip_special_tokens=True)))
+            res.append(row)
+        return res
+
+    def greedy_bench_bundle(self, tasks, plain, colony_id, im_end, dose=1.0):
+        """Evaluate `tasks` through a registered `.colony` bundle (or `colony_id=None` for clean host)."""
+        from colony_world.benchmarks import verify_answer
+        from colony_world.tools.colony_sleep import _start_of
+        prompts = [(plain.encode(t["prompt"]), _start_of(plain, t["prompt"])) for t in tasks]
+        routes = [(colony_id, float(dose))] * len(tasks)
+        outs = self.generate_routed(
+            prompts, routes, n=1, temperature=0.0,
+            max_tokens=[int(t.get("max_new_tokens", 128)) for t in tasks], eos_id=im_end,
+        )
+        right = torch.zeros(len(tasks), dtype=torch.bool)
+        texts, lens, seqs = [], [], []
+        for i, (t, row) in enumerate(zip(tasks, outs)):
+            seq, hit, txt = row[0]
+            right[i] = verify_answer(txt, t["answer"], t["verifier"])
+            texts.append(txt)
+            lens.append(len(seq))
+            seqs.append((seq, hit))
+        return right, texts, lens, seqs
+
     # ---------------- generation ----------------
     def generate(self, prompts, members=None, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0,
                  eos_id=None, dose=1.0):
