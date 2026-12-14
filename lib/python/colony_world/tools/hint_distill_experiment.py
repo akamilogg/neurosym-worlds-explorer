@@ -395,6 +395,11 @@ def phase_train(args):
 
             print(f"\n=== STEP 4 SLEEP + CONSOLIDATE (seed {S}, {args.pool_mode}, {args.partial_mode}) ===", flush=True)
             gen_engine.release()
+            # Keep HF host off GPU during Sleep so 8 GB GPUs never spill into WDDM shared memory!
+            model.to("cpu")
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
             seq_idx = rpool_cpu["seq_idx"].to(dev)
             G_gpu = rpool_cpu["G"].view(rpool_cpu["G"].shape[0], L * H).to(dev)
             X_gpu = rpool_cpu["X"].to(dev)

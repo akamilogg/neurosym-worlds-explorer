@@ -204,9 +204,16 @@ def main():
         cps = resolve_resume_checkpoints(rdir)
         if not cps:
             continue
-        rpt = json.loads((Path(rdir) / "benchmark_report.json").read_text(encoding="utf-8"))
-        r1 = rpt["rounds"][0]
-        hold_gains[lab] = max(0.5, float(r1["holdout_after"]) - float(r1["holdout_before"]))
+        rdir_p = Path(rdir)
+        if (rdir_p / "benchmark_report.json").exists():
+            rpt = json.loads((rdir_p / "benchmark_report.json").read_text(encoding="utf-8"))
+            r1 = rpt["rounds"][0]
+            hold_gains[lab] = max(0.5, float(r1["holdout_after"]) - float(r1["holdout_before"]))
+        elif (rdir_p / "done.json").exists():
+            dj = json.loads((rdir_p / "done.json").read_text(encoding="utf-8"))
+            hold_gains[lab] = max(0.5, float(dj["hold_after"]) - float(dj["hold_before"]))
+        else:
+            hold_gains[lab] = 1.0
         vf = out / f"vec_{lab}.pt"
         if vf.exists():
             vecs[lab] = torch.load(vf, weights_only=False)
@@ -218,7 +225,7 @@ def main():
                         mu_x=ck["mu_x"], sd_x=ck["sd_x"], pca_bases=ck.get("pca_bases"))]
         cv_raw = calibrate_stack_vector(
             model, tok, plain, im_end, dev, st_unit, cal_tasks, a.beta, layers,
-            stack_budget="independent", stack_cap_max=3.0, batch_size=48, mode="generate",
+            stack_budget="independent", stack_cap_max=3.0, batch_size=32, mode="generate",
         )
         cv = vector_to_cpu(cv_raw)
         torch.save(cv, vf)
@@ -236,16 +243,17 @@ def main():
         print(f"  {k:12s}: mean_layer_cos={v['mean_layer_cos']:+.4f}, global_cos={v['global_cos']:+.4f}", flush=True)
     res["residual_cosines"] = cos_table
 
-    ref_name = "s201" if "s201" in vecs else sorted(vecs.keys())[0]
+    top_by_hold = sorted(vecs.keys(), key=lambda k: (hold_gains.get(k, 0.0), k), reverse=True)
+    ref_name = top_by_hold[0]
+    partner_name = top_by_hold[1] if len(top_by_hold) >= 2 else ref_name
     ref_targets = [
         float((W[li][:, vecs[ref_name]["union"][li].long()] @ vecs[ref_name]["constant"][li].float()).norm().item())
         for li in range(L)
     ]
     res["ref_post_norm_pct"] = [round(100.0 * a.beta * x, 3) for x in ref_targets]
-    print(f"Reference ({ref_name}) mean residual write at dose 1 = {sum(res['ref_post_norm_pct'])/L:.3f}% of |h|", flush=True)
+    print(f"Reference ({ref_name}, partner={partner_name}) mean residual write at dose 1 = {sum(res['ref_post_norm_pct'])/L:.3f}% of |h|", flush=True)
 
-    # Random partner on s203's exact neuron support
-    partner_name = "s203" if "s203" in vecs else sorted(vecs.keys())[-1]
+    # Random partner on partner_name's exact neuron support
     gen = torch.Generator().manual_seed(42)
     rand_u, rand_c = [], []
     for li in range(L):
@@ -260,13 +268,16 @@ def main():
         rand_c.append(r * (ref_targets[li] / max(rn, 1e-12)))
     vecs_with_rand = dict(vecs, _rand=dict(layers=list(range(L)), union=rand_u, constant=rand_c))
 
+    ref_key = f"v_{ref_name}"
+    part_key = f"v_{partner_name}"
+    ctrl_key = f"ctrl_{ref_name}_rand"
     candidates = {
-        "v_s201": _build_norm_matched_soup(vecs_with_rand, {"s201": 1.0}, W, ref_targets, L, H),
-        "v_s203": _build_norm_matched_soup(vecs_with_rand, {"s203": 1.0}, W, ref_targets, L, H),
-        "soup_top2": _build_norm_matched_soup(vecs_with_rand, {"s201": 1.0, "s203": 1.0}, W, ref_targets, L, H),
-        "soup_all4": _build_norm_matched_soup(vecs_with_rand, {k: 1.0 for k in vecs}, W, ref_targets, L, H),
-        "soup_w4": _build_norm_matched_soup(vecs_with_rand, hold_gains, W, ref_targets, L, H),
-        "ctrl_s201_rand": _build_norm_matched_soup(vecs_with_rand, {"s201": 1.0, "_rand": 1.0}, W, ref_targets, L, H),
+        ref_key: _build_norm_matched_soup(vecs_with_rand, {ref_name: 1.0}, W, ref_targets, L, H),
+        part_key: _build_norm_matched_soup(vecs_with_rand, {partner_name: 1.0}, W, ref_targets, L, H),
+        "soup_top2": _build_norm_matched_soup(vecs_with_rand, {ref_name: 1.0, partner_name: 1.0}, W, ref_targets, L, H),
+        "soup_all": _build_norm_matched_soup(vecs_with_rand, {k: 1.0 for k in vecs}, W, ref_targets, L, H),
+        "soup_weighted": _build_norm_matched_soup(vecs_with_rand, hold_gains, W, ref_targets, L, H),
+        ctrl_key: _build_norm_matched_soup(vecs_with_rand, {ref_name: 1.0, "_rand": 1.0}, W, ref_targets, L, H),
     }
 
     # Compute System 1 HostMidLayerEncoder routing signature on the 64 calibration math prompts
@@ -383,27 +394,27 @@ def main():
         print("\n=== PHASE 2A: UNTOUCHED VALIDATION (250 qs) — SOUPS & RANDOM-PARTNER CONTROL ===", flush=True)
         _run_val("host", None, 0.0)
         val_doses = (1.0, 1.5, 2.0, 2.5, 3.0)
-        for cname in ("v_s201", "v_s203", "soup_top2", "soup_all4", "soup_w4", "ctrl_s201_rand"):
+        for cname in (ref_key, part_key, "soup_top2", "soup_all", "soup_weighted", ctrl_key):
             for d in val_doses:
                 _run_val(f"{cname}@{d:g}", cname, d)
 
         # Pick best soup (strictly among the 3 soups) and best single seed on validation
         soup_scores = []
-        for cname in ("soup_top2", "soup_all4", "soup_w4"):
+        for cname in ("soup_top2", "soup_all", "soup_weighted"):
             for d in val_doses:
                 sr = _summ(val_res[f"{cname}@{d:g}"])
                 soup_scores.append((sr["pct"], -sr["avg_len"], cname, d))
         soup_scores.sort(reverse=True)
         _, _, best_soup_name, best_soup_dose = soup_scores[0]
 
-        s201_scores = [(_summ(val_res[f"v_s201@{d:g}"])["pct"], -_summ(val_res[f"v_s201@{d:g}"])["avg_len"], d) for d in val_doses]
-        s201_scores.sort(reverse=True)
-        best_s201_dose = s201_scores[0][2]
+        ref_scores = [(_summ(val_res[f"{ref_key}@{d:g}"])["pct"], -_summ(val_res[f"{ref_key}@{d:g}"])["avg_len"], d) for d in val_doses]
+        ref_scores.sort(reverse=True)
+        best_ref_dose = ref_scores[0][2]
 
         print(
             f"\n  >> Validation winner: {best_soup_name}@{best_soup_dose:g} "
             f"({_summ(val_res[f'{best_soup_name}@{best_soup_dose:g}'])['pct']:.2f}%) | "
-            f"Best single seed: v_s201@{best_s201_dose:g} ({_summ(val_res[f'v_s201@{best_s201_dose:g}'])['pct']:.2f}%)",
+            f"Best single seed: {ref_key}@{best_ref_dose:g} ({_summ(val_res[f'{ref_key}@{best_ref_dose:g}'])['pct']:.2f}%)",
             flush=True,
         )
 
@@ -525,9 +536,11 @@ def main():
         eng.register_bundle(uniform_bdir, colony_id="winner_uniform")
 
         res["val_selection"] = dict(
+            ref_key=ref_key,
+            partner_key=part_key,
             best_soup_name=best_soup_name,
             best_soup_dose=best_soup_dose,
-            best_s201_dose=best_s201_dose,
+            best_ref_dose=best_ref_dose,
             best_band_name=best_band_name,
             best_band_vec=best_band_vec,
             best_layer_doses=best_layer_doses,
@@ -545,14 +558,17 @@ def main():
         print("\n=== PHASE 3A: BLIND CONFIRMATION ON FULL TEST SUITES ===", flush=True)
         test_jobs = [
             ("host", None, 0.0),
-            (f"v_s201@{best_s201_dose:g}", "v_s201", best_s201_dose),
-            (f"ctrl_s201_rand@{best_soup_dose:g}", "ctrl_s201_rand", best_soup_dose),
+            (f"{ref_key}@{best_ref_dose:g}", ref_key, best_ref_dose),
+            (f"{ctrl_key}@{best_soup_dose:g}", ctrl_key, best_soup_dose),
             (f"{best_soup_name}@{best_soup_dose:g}", best_soup_name, best_soup_dose),
         ]
-        # Always test soup_top2 as well if another soup won on validation, for clean comparison
+        # Always include dose=1.0 soup_all (zero holdout dose-overfitting) + soup_top2 for clean comparison
+        if all(j[0] != "soup_all@1" for j in test_jobs):
+            test_jobs.append(("soup_all@1", "soup_all", 1.0))
         if best_soup_name != "soup_top2":
             t2_d = max(val_doses, key=lambda d: _summ(val_res[f"soup_top2@{d:g}"])["pct"])
-            test_jobs.append((f"soup_top2@{t2_d:g}", "soup_top2", t2_d))
+            if all(j[0] != f"soup_top2@{t2_d:g}" for j in test_jobs):
+                test_jobs.append((f"soup_top2@{t2_d:g}", "soup_top2", t2_d))
         if best_band_name != "uniform":
             test_jobs.append((f"{best_soup_name}_layered@{best_soup_dose:g}", "winner_layered", best_soup_dose))
 
@@ -661,13 +677,14 @@ def _write_summary(res: dict, out: Path):
             h = td.get("host")
             lines.append(f"### `{tname}` (`{len(h['right']) if h else 0}` qs)")
             lines.append("")
-            lines.append("| Config | Acc % | EOS-Acc % | Avg Tok | <=192 | <=256 | <=384 | vs Host | vs `v_s201` |")
+            s_ref_key = next((k for k in td if k.startswith("v_")), None)
+            ref_hdr = s_ref_key.split("@")[0] if s_ref_key else "single"
+            lines.append(f"| Config | Acc % | EOS-Acc % | Avg Tok | <=192 | <=256 | <=384 | vs Host | vs `{ref_hdr}` |")
             lines.append("|---|---:|---:|---:|---:|---:|---:|---|---|")
-            s201_key = next((k for k in td if k.startswith("v_s201@")), None)
             for k, rec in td.items():
                 sr = _summ(rec)
                 vh = "-" if (k == "host" or h is None) else f"+{_paired(h['right'], rec['right'])[0]}/-{_paired(h['right'], rec['right'])[1]} (p={_paired(h['right'], rec['right'])[2]:.3g})"
-                vs = "-" if (s201_key is None or k == s201_key or k == "host") else f"+{_paired(td[s201_key]['right'], rec['right'])[0]}/-{_paired(td[s201_key]['right'], rec['right'])[1]} (p={_paired(td[s201_key]['right'], rec['right'])[2]:.3g})"
+                vs = "-" if (s_ref_key is None or k == s_ref_key or k == "host") else f"+{_paired(td[s_ref_key]['right'], rec['right'])[0]}/-{_paired(td[s_ref_key]['right'], rec['right'])[1]} (p={_paired(td[s_ref_key]['right'], rec['right'])[2]:.3g})"
                 dl = sr["deadlines"]
                 lines.append(
                     f"| {k} | {sr['pct']:.2f} | {sr['pct_eos']:.2f} | {sr['avg_len']:.1f} | "

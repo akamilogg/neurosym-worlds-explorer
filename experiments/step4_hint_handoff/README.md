@@ -64,3 +64,13 @@ dentro de `$OUT_DIR/` en el nuevo equipo y lanzas exactamente el mismo comando d
    - Pareada **Arm A0 (Paso 2 `sigmoid`) vs Arm A1 (`own_only`, `tanh_fail`) vs Arm B (`own + hint`, `tanh_fail`)** con media de 5 semillas ± IC 95%, ITT-5 y McNemar pareado.
    - Probar **`soup(Arm A + Arm B)`** (`vector_soup_experiment.py`) para verificar si las direcciones aprendidas con `tanh_fail` / pistas del 7B superan `soup_top2` (`70.43%` `gsm8k_calc`, `84.00%` `svamp_calc`).
 4. **Restriccion de diseno obligatoria:** mantener 100% generalidad (cero heuristicas, regexes ni limpieza especifica de modelo, arquitectura o idioma).
+
+---
+
+## 4. Resultados finales del Paso 4 (completado en RTX 4060 8 GB · WSL2)
+
+Ver tablas completas y analisis en **`step4_results_summary.md`**:
+- **`Arm A1` (`own_40`, `tanh_fail`):** **5/5** semillas aceptadas (`holdout 77.76%`), **5/5** por encima del host a dosis fija `@d1` (**`67.67 ± 1.42%`**, `+1.64 pp`, IC 95% estrictamente > 0, mitad de varianza que Arm A0), `gsm_symbolic_calc +2.20 pp`, `gsm8k_std +0.10 pp`, `C = 99.92%`.
+- **`Arm B` (`own_40 + hint_14`, `tanh_fail`):** resultado negativo limpio frente a `Arm A1` (`65.73%` `@champ` / `66.75%` `@d1`, `gsm_symbolic_calc -2.17 pp`, `gsm8k_std -0.85 pp`): mezclar las 14 pistas profundas (`mean_bifs=10.14`) diluyo el score sustituto de `Sleep` (~40% menos).
+- **Vector Soup sobre las 5 semillas `Arm A1` (`soup_armA1_tanh`):** 10/10 pares con coseno residual positivo; **`soup_top2@1.5` (`24.9 KB`)** logra **`69.37%`** en `gsm8k_calc_512` (`+3.26 pp, p=0.0048`), **`75.74%`** en `gsm8k_std` (nuevo maximo, vs `75.21%` en Paso 3) y **`64.00%`** en `gsm_symbolic_calc`; **`soup_all@1`** (dosis fija `1.0`, cero ajuste) alcanza **`69.07%`** (`+2.96 pp, p=0.0097`, `115t`) con `C = 100.00%` en vLLM ruteado con System 1.
+
