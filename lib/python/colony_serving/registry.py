@@ -8,7 +8,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
-from .bundle import load_colony_manifest, load_colony_tensors
+from .bundle import (
+    SERVING_MODE_CAPABILITY,
+    SERVING_MODE_EFFICIENCY,
+    infer_serving_mode,
+    load_colony_manifest,
+    load_colony_tensors,
+    normalize_serving_mode,
+)
 from .runtime import ColonyRuntimeOp, StackedColonyOp, build_runtime_op
 
 
@@ -202,9 +209,12 @@ class ColonyRegistry:
             tot_alive += int(mc.get("n_alive", 0))
             tot_bytes += int(mc.get("weights_bytes", 0))
             any_td = any_td or bool(mc.get("top_down", False))
+        modes = {infer_serving_mode(self._registered[cid].manifest) for cid, _ in members}
+        stack_mode = SERVING_MODE_EFFICIENCY if modes == {SERVING_MODE_EFFICIENCY} else SERVING_MODE_CAPABILITY
         return dict(
             schema_version=m0.get("schema_version", 1),
             arch="v2_stacked_colony",
+            serving_mode=stack_mode,
             colony_id=stack_id,
             host_signature=m0.get("host_signature"),
             L=self.host_L,
@@ -244,6 +254,23 @@ class ColonyRegistry:
             if spec is not None:
                 return all(cid in self._registered for cid, _ in spec)
             return False
+
+    def get_serving_mode(self, colony_id: str) -> str:
+        """Return the normalized serving mode ('efficiency' | 'capability') for a registered colony or stack."""
+        return infer_serving_mode(self.get_manifest(colony_id))
+
+    def list_by_mode(self, serving_mode: str) -> List[str]:
+        """Return registered colony & stack IDs matching `serving_mode` ('efficiency' | 'capability')."""
+        target = normalize_serving_mode(serving_mode)
+        with self._lock:
+            out = [
+                cid for cid, entry in self._registered.items()
+                if infer_serving_mode(entry.manifest) == target
+            ]
+            for sid, members in self._stacks.items():
+                if infer_serving_mode(self._build_stack_manifest(sid, members)) == target:
+                    out.append(sid)
+            return out
 
     def get_manifest(self, colony_id: str) -> Dict[str, Any]:
         with self._lock:
@@ -345,9 +372,11 @@ class ColonyRegistry:
 
     def free_request(self, req_id: str) -> None:
         with self._lock:
-            self._req_states.pop(req_id, None)
+            st = self._req_states.pop(req_id, None)
             cid = self._req_colony.pop(req_id, None)
             op = self._gpu_lru.get(cid) if cid is not None else None
+            if op is not None and st is not None and hasattr(op, "free_request_state"):
+                op.free_request_state(st)
             fz = getattr(op, "_fused_stack", None) if op is not None else None
             if fz:
                 fz.release(req_id)
@@ -360,6 +389,7 @@ class ColonyRegistry:
                 out.append(dict(
                     colony_id=cid,
                     arch=m.get("arch"),
+                    serving_mode=infer_serving_mode(m),
                     schema_version=m.get("schema_version"),
                     host_signature=m.get("host_signature"),
                     n_alive=m.get("n_alive"),
@@ -376,6 +406,7 @@ class ColonyRegistry:
                 out.append(dict(
                     colony_id=sid,
                     arch=m["arch"],
+                    serving_mode=m["serving_mode"],
                     schema_version=m["schema_version"],
                     host_signature=m["host_signature"],
                     n_alive=m["n_alive"],

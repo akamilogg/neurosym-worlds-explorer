@@ -1,0 +1,667 @@
+"""Unit, exact Day/Night parity, causality, and high-rank conditional rescue tests for Colony Physics v3."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from colony_serving import (  # noqa: E402
+    ARCH_V3_SSM_GRAPH,
+    SERVING_MODE_CAPABILITY,
+    SERVING_MODE_EFFICIENCY,
+    ColonyBatchMetadata,
+    ColonyRegistry,
+    V3SSMGraphOp,
+    export_v3_bundle,
+    export_vector_bundle,
+    load_colony_manifest,
+)
+from colony_serving.fused import get_fused  # noqa: E402
+from colony_world.v3 import (  # noqa: E402
+    ColonyNetV3,
+    ColonyV3Config,
+    ColonyV3ResidualHook,
+    causal_ssm_scan,
+    compute_proprio_from_logits,
+    effective_rank,
+    mean_pairwise_cosine,
+)
+
+
+class _TinyLayer(nn.Module):
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.eye_(self.proj.weight)
+
+    def forward(self, x: torch.Tensor):
+        # Return tuple like HF DecoderLayer `(hidden_states,)`
+        return (x + 0.05 * torch.tanh(self.proj(x)),)
+
+
+class _TinyTransformer(nn.Module):
+    def __init__(self, L: int = 4, d_model: int = 64, vocab: int = 32):
+        super().__init__()
+        self.config = type("Cfg", (), {"hidden_size": d_model, "num_hidden_layers": L})()
+        self.model = nn.Module()
+        self.model.embed = nn.Embedding(vocab, d_model)
+        self.model.layers = nn.ModuleList([_TinyLayer(d_model) for _ in range(L)])
+        self.lm_head = nn.Linear(d_model, vocab, bias=False)
+
+    def forward(self, input_ids: torch.Tensor):
+        h = self.model.embed(input_ids)
+        for lay in self.model.layers:
+            h = lay(h)[0]
+        logits = self.lm_head(h)
+        return type("Out", (), {"logits": logits, "last_hidden": h})()
+
+
+class TestColonyV3(unittest.TestCase):
+    def test_01_causal_ssm_scan_prefill_equals_step_by_step(self):
+        torch.manual_seed(0)
+        rhos = (0.0, 0.5, 0.85, 0.96)
+        x = torch.randn(2, 7, 32)
+        full, st_full = causal_ssm_scan(x, rhos, state=None)
+
+        st = None
+        outs = []
+        for t in range(7):
+            o_t, st = causal_ssm_scan(x[:, t:t + 1, :], rhos, state=st)
+            outs.append(o_t)
+        stream = torch.cat(outs, dim=1)
+        self.assertTrue(torch.allclose(full, stream, atol=1e-6))
+        self.assertTrue(torch.allclose(st_full, st, atol=1e-6))
+
+    def test_02_day_hook_matches_night_forward_exact(self):
+        """Prove live `ColonyV3ResidualHook` (prefill + 3 decode steps) matches `ColonyNetV3.forward_worlds()` <1e-4."""
+        torch.manual_seed(7)
+        L, D, P = 4, 64, 16
+        model = _TinyTransformer(L=L, d_model=D, vocab=24)
+        model.eval()
+
+        cfg = ColonyV3Config(
+            W=2, N=20, init_alive=16, patch_size=P, global_dim=8,
+            hidden_dim=8, key_dim=4, msg_dim=8, write_rank=2,
+            comm_decay=0.7, beta=0.05, f_scale=1.0, seed=11,
+        )
+        col = ColonyNetV3(L=L, d_model=D, cfg=cfg, device="cpu")
+        basis = torch.linalg.qr(torch.randn(L, D, 8))[0]
+        col.set_global_basis(basis)
+
+        # Prompt of length 3 + 2 decode steps (total 5 tokens; armed starting at pos=2 = last prompt token!)
+        toks = torch.tensor([[1, 4, 9, 2, 7]])
+        # First, run cleanly WITH hook and record pre-hook layer outputs + post-hook deltas + causal proprioception
+        hook = ColonyV3ResidualHook.from_colony(model, col, world_j=0)
+
+        # Instrument model layers BEFORE hook? Easier: hook modifies output in-place on layer output,
+        # so for exact 1-step parity check, we check prefill(0..2) + decode(3) + decode(4) where
+        # each step's layer input h_in_l is recorded right before hook modifies it!
+        raw_h_per_step = []   # list of (L, D) raw layer outputs BEFORE colony delta
+        applied_deltas = []   # list of (L, D) actual colony deltas added by hook
+        u_props_used = []
+
+        # Wrap hook cleanly: run live prefill + 2 decode steps on independent 1-token inputs (stateless tiny layer)
+        # Note: `_TinyLayer` has no KV attention, so `model(toks[:, :3])` + `model(toks[:, 3:4])` + `model(toks[:, 4:5])`
+        # produces the exact same sequence as a KV-cached decode!
+        hook.arm(start_pos=2)
+
+        # Capture exact raw layer outputs & hook outputs using a tiny spy wrapper
+        # Actually, let's capture the pre-colony `h` for each forward pass by comparing against unhooked `_TinyLayer`
+        # sequentially step by step!
+        step_inputs = [toks[:, :3], toks[:, 3:4], toks[:, 4:5]]
+        ssm_state = [None] * L
+        H_ssm_trace = []
+        hn_trace = []
+        u_trace = []
+        live_last_hidden = []
+
+        # Helper to compute exact pre-delta `h` at each layer for the current step given hooked `h` flow
+        # Even cleaner: hook runs AFTER layer `li`, so record `h_before` with a pre-registered hook BEFORE ColonyV3ResidualHook!
+        hook.close()
+        cap_before = {}
+        cap_after = {}
+        pre_handles = []
+        for li in range(L):
+            def _make_cap_b(li=li):
+                def _cb(mod, args, out):
+                    cap_before[li] = out[0].detach().clone()
+                    return out
+                return _cb
+            pre_handles.append(model.model.layers[li].register_forward_hook(_make_cap_b()))
+
+        hook = ColonyV3ResidualHook.from_colony(model, col, world_j=0)
+
+        post_handles = []
+        for li in range(L):
+            def _make_cap_a(li=li):
+                def _ca(mod, args, out):
+                    cap_after[li] = out[0].detach().clone()
+                    return out
+                return _ca
+            post_handles.append(model.model.layers[li].register_forward_hook(_make_cap_a()))
+
+        hook.arm(start_pos=2)
+        prev_logits = None
+        gen_step = 0
+        for s_i, inp_s in enumerate(step_inputs):
+            cap_before.clear()
+            cap_after.clear()
+            with torch.no_grad():
+                out_s = model(inp_s)
+
+            # Update our reference SSM scan on exact pre-delta `cap_before[li]`
+            H_step_layers = []
+            hn_layers = []
+            delta_layers = []
+            for li in range(L):
+                hb = cap_before[li]   # (1, T_s, D)
+                ha = cap_after[li]    # (1, T_s, D)
+                ssm_l, ssm_state[li] = causal_ssm_scan(hb, cfg.ssm_rhos, ssm_state[li])
+                # Armed position is the LAST token of this forward (`pos=2` in prefill, `pos=0` in decode!)
+                H_step_layers.append(ssm_l[0, -1])                # (M, D)
+                hn_layers.append(hb[0, -1].float().norm())
+                delta_layers.append((ha[0, -1] - hb[0, -1]).float())
+
+            if prev_logits is None:
+                u_step = torch.zeros(3)
+            else:
+                u_step = compute_proprio_from_logits(prev_logits, gen_step)[0]
+            prev_logits = out_s.logits[:, -1, :].detach()
+            gen_step += 1
+
+            H_ssm_trace.append(torch.stack(H_step_layers, dim=0))  # (L, M, D)
+            hn_trace.append(torch.stack(hn_layers, dim=0))         # (L,)
+            u_trace.append(u_step)
+            applied_deltas.append(torch.stack(delta_layers, dim=0))
+
+        for h in pre_handles + post_handles:
+            h.remove()
+        hook.close()
+
+        H_ssm_t = torch.stack(H_ssm_trace, dim=0)     # (3, L, M, D)
+        U_prop_t = torch.stack(u_trace, dim=0)        # (3, 3)
+        hn_t = torch.stack(hn_trace, dim=0)           # (3, L)
+        seq_ids = torch.tensor([0, 0, 0], dtype=torch.long)
+        live_dh = torch.stack(applied_deltas, dim=0)  # (3, L, D)
+
+        with torch.no_grad():
+            night_dh, _ = col.forward_worlds(
+                H_ssm_t, U_prop_t, h_norm=hn_t, seq_ids=seq_ids, world_indices=[0],
+            )
+        max_err = float((live_dh - night_dh[0]).abs().max().item())
+        self.assertLess(max_err, 1e-4, f"Day/Night residual delta mismatch: max_err={max_err}")
+        self.assertGreater(float(live_dh.abs().max().item()), 1e-5, "Sanity: hook wrote non-zero residual deltas")
+
+    def test_03_communication_causality_and_self_exclusion(self):
+        torch.manual_seed(3)
+        L, D, P = 4, 64, 16
+        cfg = ColonyV3Config(W=1, N=4, init_alive=1, patch_size=P, global_dim=4, comm_decay=0.7, seed=3)
+        col = ColonyNetV3(L=L, d_model=D, cfg=cfg, device="cpu")
+
+        # Test A: Single isolated individual -> self-exclusion forces r_i == 0 exactly!
+        H = torch.randn(3, L, len(cfg.ssm_rhos), D)
+        U = torch.rand(3, 3)
+        with torch.no_grad():
+            _, aux_one = col.forward_worlds(H, U, return_aux=True)
+        self.assertTrue(torch.allclose(aux_one["r_i"], torch.zeros_like(aux_one["r_i"]), atol=1e-7))
+
+        # Test B: Place emitter at layer 3, listener at layer 0 -> within single step (seq_ids=None),
+        # layer 0 listener MUST receive 0 from layer 3 emitter (strict intra-token causality!),
+        # whereas layer 3 listener MUST receive non-zero from layer 0 emitter!
+        with torch.no_grad():
+            col.alive[:2] = True
+            col.layer[0] = 0
+            col.layer[1] = 3
+            _, aux_causal = col.forward_worlds(H[:1], U[:1], seq_ids=None, return_aux=True)
+        r_l0 = aux_causal["r_i"][0]  # (1, Dm)
+        r_l3 = aux_causal["r_i"][1]  # (1, Dm)
+        self.assertTrue(torch.allclose(r_l0, torch.zeros_like(r_l0), atol=1e-7), "Layer 0 saw future layer 3!")
+        self.assertGreater(float(r_l3.abs().max().item()), 1e-4, "Layer 3 did not receive upstream layer 0 signal!")
+
+        # Test C: Across consecutive tokens of the SAME sequence (seq_ids=[0, 0]), layer 0 at t=1
+        # DOES receive the inter-token recurrent memory from layer 3 at t=0!
+        with torch.no_grad():
+            _, aux_inter = col.forward_worlds(H[:2], U[:2], seq_ids=torch.tensor([0, 0]), return_aux=True)
+        self.assertTrue(torch.allclose(aux_inter["r_i"][0, 0], torch.zeros(cfg.msg_dim), atol=1e-7))
+        self.assertGreater(float(aux_inter["r_i"][0, 1].abs().max().item()), 1e-4, "Inter-token memory failed!")
+
+        # Test D: comm_mode="cut" silences all communication cleanly
+        with torch.no_grad():
+            _, aux_cut = col.forward_worlds(H[:2], U[:2], seq_ids=torch.tensor([0, 0]), comm_mode_override="cut", return_aux=True)
+        self.assertTrue(torch.allclose(aux_cut["r_i"], torch.zeros_like(aux_cut["r_i"]), atol=1e-7))
+
+    def test_04_orthogonal_high_rank_fork_rescue_and_silence(self):
+        """Synthetic high-rank test mirroring gsm8k_std (24 orthogonal forks + 24 safe ok tokens).
+
+        Any rank-1 static vector is mathematically unable to rescue 24 orthogonal forks simultaneously.
+        ColonyNetV3 MUST achieve high rescue rate, high effective rank (`erank >= 6`), low pairwise cosine,
+        zero damages on safe tokens, and lower gate activity on safe tokens than on failing forks!
+        """
+        torch.manual_seed(17)
+        L, D, P = 4, 64, 16
+        n_fail, n_safe = 24, 24
+        S = n_fail + n_safe
+
+        # Build 24 mutually orthogonal state-gradient pairs in R^(L*D) = R^256
+        Q_mat = torch.linalg.qr(torch.randn(L * D, n_fail))[0].T  # (24, 256) orthonormal rows!
+        G_fail = Q_mat.view(n_fail, L, D) * 3.5                   # each orthogonal fork needs its own direction!
+        # Context signature in SSM state encodes which orthogonal fork we are in (with realistic noise)
+        H_fail_inst = Q_mat.view(n_fail, L, D) * 4.0 + 0.15 * torch.randn(n_fail, L, D)
+        H_safe_inst = 0.4 * torch.randn(n_safe, L, D)
+        G_safe = torch.randn(n_safe, L, D) * 1.5
+
+        H_inst = torch.cat([H_fail_inst, H_safe_inst], dim=0)
+        G_res = torch.cat([G_fail, G_safe], dim=0)
+
+        # Build 4-scale SSM tensor (M=4) where medium/slow scales carry cleaner signal on forks
+        H_ssm = torch.stack([
+            H_inst,
+            0.8 * H_inst + 0.2 * torch.randn_like(H_inst),
+            1.1 * H_inst,
+            0.9 * H_inst,
+        ], dim=2)  # (S, L, 4, D)
+
+        # Realistic host proprioception mirroring our gsm8k_std diagnostic (6x entropy, 13x tighter gap on forks!)
+        U_fail = torch.stack([
+            torch.full((n_fail,), 0.72),
+            torch.full((n_fail,), 0.55),
+            torch.linspace(0.05, 0.30, n_fail),
+        ], dim=1)
+        U_safe = torch.stack([
+            torch.full((n_safe,), 0.14),
+            torch.full((n_safe,), 0.01),
+            torch.linspace(0.05, 0.90, n_safe),
+        ], dim=1)
+        U_prop = torch.cat([U_fail, U_safe], dim=0)
+
+        m0 = torch.cat([torch.full((n_fail,), -0.4), torch.full((n_safe,), 3.0)], dim=0)
+        ok_mask = (m0 > 0)
+        h_norm = torch.ones(S, L) * 15.0
+
+        cfg = ColonyV3Config(
+            W=4, N=48, init_alive=40, patch_size=P, global_dim=16,
+            hidden_dim=16, key_dim=8, msg_dim=16, write_rank=4,
+            gate_bias=-1.5, beta=0.05, lr=0.06, episode=2,
+            silence_cost=0.05, recomb_every=40, seed=17,
+        )
+        col = ColonyNetV3(L=L, d_model=D, cfg=cfg, device="cpu")
+        col.fit_contrastive_global_basis(H_ssm, m0, G_res=G_res)
+        Z_glob = col.compute_global_z(H_ssm)
+
+        st = None
+        for _ in range(100):
+            st = col.sleep_tick(H_ssm, U_prop, G_res, m0, h_norm, Z_glob=Z_glob, ok_mask=ok_mask)
+
+        assert st is not None
+        self.assertGreaterEqual(st["best_flips"], 18.0, f"Expected >=18/24 orthogonal rescues, got {st}")
+        self.assertEqual(st["best_dams"], 0.0, f"Unexpected damages on safe tokens: {st}")
+        self.assertGreaterEqual(st["erank_fail"], 6.0, f"Writes collapsed toward low rank! {st}")
+        self.assertLess(st["cos_fail"], 0.35, f"Writes collapsed toward constant vector! {st}")
+        self.assertLess(st["gate_safe"], st["gate_fail"], f"Did not learn silence on safe tokens! {st}")
+
+    def test_05_checkpoint_roundtrip(self):
+        cfg = ColonyV3Config(W=4, N=16, init_alive=12, patch_size=16, global_dim=4, seed=5)
+        col = ColonyNetV3(L=4, d_model=64, cfg=cfg, device="cpu")
+        with tempfile.TemporaryDirectory() as td:
+            p = str(Path(td) / "champ_v3.pt")
+            col.save_checkpoint(p, world_j=0, metrics={"erank": 12.5})
+            ck = torch.load(p, map_location="cpu", weights_only=False)
+            self.assertEqual(ck["arch"], "v3_ssm_graph")
+            self.assertEqual(ck["snapshot"]["n_alive"], 12)
+            self.assertAlmostEqual(ck["metrics"]["erank"], 12.5)
+
+    def test_06_v3_ssm_graph_serving_op_bidirectional_and_down_proj(self):
+        """Verify `V3SSMGraphOp` bundle export, down_proj sparse actuation, and bi-directional comm (L0->L3 & L3->L0 t+1)."""
+        torch.manual_seed(19)
+        L, H, D = 4, 128, 64
+        P_r, P_m = 16, 16
+        M_sc, Dh, Dk, Dm, R = 4, 12, 6, 8, 2
+        in_dim = P_r + P_m + 1
+        comm_out = 2 * Dk + Dm + 1
+        act_in = Dh + Dm
+
+        # Place individual 0 at layer 0 and individual 1 at layer 3 -> test early->late (same tok) AND late->early (next tok)!
+        layer = torch.tensor([0, 3], dtype=torch.long)
+        res_patch = torch.tensor([0, 2], dtype=torch.long)
+        mlp_patch = torch.tensor([1, 5], dtype=torch.long)
+        w_ssm = torch.randn(2, M_sc) * 0.3
+        w_sense = torch.randn(2, Dh, in_dim) * 0.5
+        b_sense = torch.zeros(2, Dh)
+        w_comm = torch.randn(2, comm_out, Dh) * 0.8
+        b_comm = torch.zeros(2, comm_out)
+        w_act = torch.randn(2, R + 1, act_in) * 0.8
+        b_act = torch.zeros(2, R + 1)
+        write_dict = torch.randn(2, R, P_m)
+
+        with tempfile.TemporaryDirectory() as td:
+            b_live = export_v3_bundle(
+                Path(td) / "v3_live.colony", "v3_live",
+                L=L, H=H, d_model=D, layer=layer, res_patch=res_patch, mlp_patch=mlp_patch,
+                w_ssm=w_ssm, w_sense=w_sense, b_sense=b_sense, w_comm=w_comm, b_comm=b_comm,
+                w_act=w_act, b_act=b_act, write_dict=write_dict,
+                res_patch_size=P_r, mlp_patch_size=P_m, key_dim=Dk, msg_dim=Dm, write_rank=R,
+                comm_decay=0.7, comm_mode="live", gate_bias=0.0, beta=0.05, dtype=torch.float32,
+            )
+            b_cut = export_v3_bundle(
+                Path(td) / "v3_cut.colony", "v3_cut",
+                L=L, H=H, d_model=D, layer=layer, res_patch=res_patch, mlp_patch=mlp_patch,
+                w_ssm=w_ssm, w_sense=w_sense, b_sense=b_sense, w_comm=w_comm, b_comm=b_comm,
+                w_act=w_act, b_act=b_act, write_dict=write_dict,
+                res_patch_size=P_r, mlp_patch_size=P_m, key_dim=Dk, msg_dim=Dm, write_rank=R,
+                comm_decay=0.7, comm_mode="cut", gate_bias=0.0, beta=0.05, dtype=torch.float32,
+            )
+            # Also register a Mode 1 efficiency vector in the SAME registry to prove dual-mode coexistence!
+            b_eff = export_vector_bundle(
+                Path(td) / "eff.colony", "eff",
+                union=[torch.tensor([0, 1])] * L, constant=[torch.tensor([0.5, -0.5])] * L,
+                L=L, H=H, d_model=D,
+            )
+
+            m = load_colony_manifest(b_live)
+            self.assertEqual(m["arch"], ARCH_V3_SSM_GRAPH)
+            self.assertEqual(m["serving_mode"], SERVING_MODE_CAPABILITY)
+
+            reg = ColonyRegistry(device="cpu", host_L=L, host_H=H, host_d_model=D)
+            reg.register(b_live)
+            reg.register(b_cut)
+            reg.register(b_eff)
+            self.assertEqual(reg.list_by_mode(SERVING_MODE_CAPABILITY), ["v3_live", "v3_cut"])
+            self.assertEqual(reg.list_by_mode(SERVING_MODE_EFFICIENCY), ["eff"])
+
+            op_live = reg.get_op("v3_live")
+            op_cut = reg.get_op("v3_cut")
+            self.assertIsInstance(op_live, V3SSMGraphOp)
+            self.assertIsNone(get_fused(op_live))
+
+            def _run_2_tokens(op):
+                st = op.init_request_state()
+                req_states = {"r0": st}
+                out_l0, out_l3 = [], []
+                for step_i in range(2):
+                    meta = ColonyBatchMetadata.from_dense_batch(
+                        1, 1, [op.colony_id], ["r0"], [1.0], [0], device=torch.device("cpu"), is_decode=(step_i > 0)
+                    )
+                    grp = meta.build_token_groups(torch.device("cpu"))[op.colony_id]
+                    sc = op.begin_step(1, group=grp, meta=meta, req_states=req_states)
+                    h_in = torch.randn(1, D, generator=torch.Generator().manual_seed(100 + step_i))
+                    x_in = torch.randn(1, H, generator=torch.Generator().manual_seed(200 + step_i))
+                    for li in range(L):
+                        op.on_layer_pre(li, h_in, sc)
+                        res = op.on_mlp_down_proj_pre(li, x_in, grp.tok_indices, meta, sc, req_states)
+                        if li == 0:
+                            out_l0.append(res[1].clone())
+                        elif li == 3:
+                            out_l3.append(res[1].clone())
+                return out_l0, out_l3
+
+            l0_live, l3_live = _run_2_tokens(op_live)
+            l0_cut, l3_cut = _run_2_tokens(op_cut)
+
+            # Token 0, layer 0: no upstream emitters yet -> live == cut!
+            self.assertTrue(torch.allclose(l0_live[0], l0_cut[0], atol=1e-6))
+            # Token 0, layer 3: early layer 0 signaled late layer 3 -> live != cut!
+            self.assertGreater(float((l3_live[0] - l3_cut[0]).abs().max()), 1e-4, "L0->L3 same-token comm failed!")
+            # Token 1, layer 0: late layer 3 from token 0 signaled early layer 0 on token 1 -> live != cut!
+            self.assertGreater(float((l0_live[1] - l0_cut[1]).abs().max()), 1e-4, "L3->L0 next-token comm failed!")
+
+    def test_07_evodevo_genome_dream_surrogate_and_concept_tap(self):
+        """Verify compact Evo-Devo DNA development, bundle export, Dream Surrogate anti-damage penalty, and ConceptTap."""
+        from colony_serving.vllm_plugin import ConceptTap
+        from colony_world.v3 import (
+            DreamScoreWeights,
+            DreamSurrogateEvaluator,
+            EvoDevoConfig,
+            EvoDevoDeveloper,
+        )
+
+        # 1. Evo-Devo DNA compression (~50x smaller than raw 160K weights) + batched development parity + bundle export
+        cfg_qwen = EvoDevoConfig(L=28, H=8960, D=1536, N=84, n_species=6)
+        dev_qwen = EvoDevoDeveloper(cfg_qwen, device="cpu")
+        self.assertLess(dev_qwen.dna_dim, 4000, f"Expected compact DNA <4000, got {dev_qwen.dna_dim}")
+
+        cfg = EvoDevoConfig(L=4, H=128, D=64, N=12, n_species=4, P_r=16, P_m=16, K_r=4, K_m=4, K_w=4)
+        dev = EvoDevoDeveloper(cfg, device="cpu")
+        th0 = dev.init_dna(seed=7)
+        th1 = dev.init_dna(seed=11)
+        ph_single = dev.develop_batch(th0)
+        ph_batch = dev.develop_batch(torch.stack([th0, th1], dim=0))
+        for k in ph_single:
+            self.assertTrue(torch.allclose(ph_single[k], ph_batch[k][0], atol=1e-6), f"Batch parity mismatch on {k}")
+
+        child_sp = dev.crossover(th0, th1, gen=torch.Generator().manual_seed(3), mode="species")
+        child_md = dev.crossover(th0, th1, gen=torch.Generator().manual_seed(5), mode="module")
+        self.assertEqual(child_sp.shape, th0.shape)
+        self.assertEqual(child_md.shape, th0.shape)
+        self.assertFalse(torch.allclose(child_sp, th0))
+        self.assertFalse(torch.allclose(child_md, th0))
+
+        with tempfile.TemporaryDirectory() as td:
+            bpath = dev.export_bundle(th0, Path(td) / "evodevo.colony", "evodevo_0")
+            m = load_colony_manifest(bpath)
+            self.assertEqual(m["arch"], ARCH_V3_SSM_GRAPH)
+            self.assertEqual(m["serving_mode"], SERVING_MODE_CAPABILITY)
+            reg = ColonyRegistry(device="cpu", host_L=cfg.L, host_H=cfg.H, host_d_model=cfg.D)
+            reg.register(bpath)
+            self.assertIsInstance(reg.get_op("evodevo_0"), V3SSMGraphOp)
+
+        # 2. Dream Surrogate anti-damage penalty strictly prefers quiet/safe genome over noisy indiscriminate genome!
+        torch.manual_seed(21)
+        Q, T, D_c = 6, 4, 16
+        c_host = torch.nn.functional.normalize(torch.randn(Q, T, D_c), dim=-1)
+        pool = dict(
+            h_ssm=torch.randn(Q, T, cfg.N, cfg.M_sc, cfg.P_r, dtype=torch.bfloat16),
+            x_mlp=torch.randn(Q, T, cfg.N, cfg.P_m, dtype=torch.bfloat16),
+            h_nrm=torch.full((Q, T, cfg.L), 10.0),
+            c_host=c_host,
+            beat_mask=torch.ones(Q, T, dtype=torch.bool),
+            kinds=["fail", "fail", "ok", "ok", "c", "c"],
+            fail_refs=[
+                (0, torch.nn.functional.normalize(torch.randn(T, D_c), dim=-1), c_host[0], 0.0),
+                (1, torch.nn.functional.normalize(torch.randn(T, D_c), dim=-1), c_host[1], 0.0),
+            ],
+            W_dream=torch.eye(D_c),
+            P_ind=torch.randn(cfg.N, cfg.P_m, D_c) * 0.2,
+        )
+        ev = DreamSurrogateEvaluator(pool, dev, gate_bias=-2.0, beta=0.05, device="cpu")
+        # Construct silent DNA vs loud indiscriminate DNA
+        blk_silent = dev.unpack(th0)
+        blk_silent["layer_gate_bias"] = torch.full((cfg.L,), -8.0)
+        th_silent = dev.pack(blk_silent)
+
+        blk_loud = dev.unpack(th0)
+        blk_loud["layer_gate_bias"] = torch.full((cfg.L,), +4.0)
+        th_loud = dev.pack(blk_loud)
+
+        out = ev.evaluate_population(torch.stack([th_silent, th_loud], dim=0), weights=DreamScoreWeights())
+        self.assertGreater(float(out["act_ok"][1]), float(out["act_ok"][0]) + 1e-3)
+        self.assertGreater(float(out["drift_ok"][1]), float(out["drift_ok"][0]) + 1e-4)
+        self.assertGreater(
+            float(out["score"][0]), float(out["score"][1]),
+            f"Anti-damage DreamSurrogate failed to penalize indiscriminate noisy seed: {out}",
+        )
+
+        # 3. ConceptTap zero-extra-pass chunk pooling parity (including trailing sliver merge)
+        tap = ConceptTap(layer_idx=2, chunk_size=4)
+        vecs = torch.arange(1, 10, dtype=torch.float32).unsqueeze(1).expand(9, 8)  # 9 decode tokens -> 2 chunks (4 + 5)
+        for t in range(9):
+            meta = ColonyBatchMetadata(
+                token_colony_ids=[None],
+                token_req_ids=["req_a"],
+                token_active=torch.tensor([True]),
+                token_f_scales=torch.tensor([0.0]),
+                req_is_decode={"req_a": True},
+                req_last_tok_idx={"req_a": 0},
+                all_active=True,
+            )
+            tap.record(meta, vecs[t:t + 1])
+        popped = tap.pop(["req_a", "missing"])
+        self.assertIsNone(popped["missing"])
+        c_a = popped["req_a"]
+        self.assertEqual(tuple(c_a.shape), (2, 8))
+        # Chunk 0 = mean(1..4)=2.5; Chunk 1 = mean(5..8)=6.5 merged with 1 trailing token (9) -> mean(5..9)=7.0!
+        self.assertAlmostEqual(float(c_a[0, 0].item()), 2.5, places=2)
+        self.assertAlmostEqual(float(c_a[1, 0].item()), 7.0, places=2)
+
+    def test_08_living_critic_organ_and_closed_loop(self):
+        """Verify Two-Organ LivingCriticColony: passing-manifold Dream surprise, ColBERT consensus, and anti-damage evolution."""
+        from colony_world.v3 import (
+            CriticOrganConfig,
+            DIM_COMMIT,
+            DIM_SINGLE,
+            LivingCriticColony,
+            auroc_score,
+            extract_cross_candidate_features,
+            extract_single_features,
+            fit_passing_manifold,
+        )
+
+        torch.manual_seed(31)
+        D = 32
+        # Build synthetic passing manifold (smooth coherent conceptual evolution) vs failing chaotic trajectories
+        A_true = torch.eye(D) * 0.92 + torch.randn(D, D) * 0.04
+        pass_seqs = []
+        for _ in range(40):
+            c = [torch.randn(D)]
+            for _ in range(7):
+                c.append(c[-1] @ A_true.T + 0.08 * torch.randn(D))
+            pass_seqs.append(torch.stack(c, dim=0))
+        manifold = fit_passing_manifold(pass_seqs, concept_dim=16, ridge_lam=2.0)
+        self.assertGreater(manifold["cos_dream"], 0.85)
+
+        # Build 120 synthetic questions (90 pass-draft, 30 fail-draft, M=4 candidates each)
+        Q, M = 120, 4
+        X_s = torch.zeros(Q, DIM_SINGLE)
+        X_cm = torch.zeros(Q, M, DIM_COMMIT)
+        y_ok = torch.zeros(Q, M, dtype=torch.bool)
+
+        for qi in range(Q):
+            draft_pass = (qi < 90)
+            # True coherent conclusion cluster for this question
+            target_dir = torch.nn.functional.normalize(torch.randn(D), dim=-1)
+            sf_list = []
+            c_list = []
+            for m in range(M):
+                is_right = draft_pass if m == 0 else (True if (not draft_pass and m >= 2) else (draft_pass and m != 1))
+                y_ok[qi, m] = is_right
+                if is_right:
+                    pr = torch.stack([
+                        torch.full((24,), 0.15) + 0.05 * torch.rand(24),
+                        torch.full((24,), 6.0) + 0.5 * torch.rand(24),
+                        torch.full((24,), 0.10) + 0.05 * torch.rand(24),
+                    ], dim=1)
+                    # Smooth coherent trajectory converging near target_dir
+                    c = [torch.randn(D) * 0.3 + target_dir]
+                    for _ in range(5):
+                        c.append(c[-1] @ A_true.T + 0.05 * torch.randn(D) + 0.3 * target_dir)
+                    c_t = torch.stack(c, dim=0)
+                else:
+                    pr = torch.stack([
+                        torch.full((24,), 1.10) + 0.25 * torch.rand(24),
+                        torch.full((24,), 0.45) + 0.20 * torch.rand(24),
+                        torch.full((24,), 0.90) + 0.25 * torch.rand(24),
+                    ], dim=1)
+                    # Chaotic off-manifold trajectory
+                    c_t = torch.randn(6, D) * 1.5
+                sf = extract_single_features(pr, c_t, manifold)
+                sf_list.append(sf)
+                c_list.append(c_t)
+            sf_m = torch.stack(sf_list, dim=0)
+            xc_m = extract_cross_candidate_features(sf_m, c_list)
+            X_s[qi] = sf_m[0]
+            X_cm[qi] = torch.cat([sf_m, xc_m], dim=-1)
+
+        # Strict train/test split (80 train / 40 unseen test)
+        tr_idx = torch.cat([torch.arange(0, 60), torch.arange(90, 110)])
+        te_idx = torch.cat([torch.arange(60, 90), torch.arange(110, 120)])
+        cfg = CriticOrganConfig(n_agents=8, target_trigger_rate=0.30, damage_mult=3.0, w_evo=32, gens=60, seed=31)
+        critic = LivingCriticColony(manifold, cfg=cfg)
+        tr_stats = critic.evolve(X_s[tr_idx], ~y_ok[tr_idx, 0], X_cm[tr_idx], y_ok[tr_idx], device="cpu")
+        self.assertGreater(tr_stats["train_trigger_auroc"], 0.90)
+
+        # Unseen generalization + save/load roundtrip
+        with tempfile.TemporaryDirectory() as td:
+            p = critic.save(Path(td) / "critic.pt", metrics=tr_stats)
+            loaded = LivingCriticColony.load(p)
+        pred = loaded.predict_closed_loop(X_s[te_idx], X_cm[te_idx])
+        te_auroc = auroc_score(~y_ok[te_idx, 0], pred["risk"])
+        chosen_ok = y_ok[te_idx].gather(1, pred["chosen_idx"][:, None]).squeeze(1)
+        draft_ok = y_ok[te_idx, 0]
+        resc = int(((~draft_ok) & chosen_ok).sum().item())
+        brok = int((draft_ok & (~chosen_ok)).sum().item())
+        self.assertGreater(te_auroc, 0.90)
+        self.assertGreaterEqual(resc, 7, f"Expected >=7/10 rescues on unseen test, got {resc}r/{brok}b")
+        self.assertEqual(brok, 0, f"Expected 0 breaks on unseen test, got {resc}r/{brok}b")
+
+    def test_09_multilayer_concept_tap_and_two_organ_serving_bundle(self):
+        """Verify dual-layer ConceptTap([1, 3]) + TwoOrganSymbiontBundle export/load with Mode 1 untouched."""
+        from colony_serving import (
+            ARCH_V3_TWO_ORGAN_SYMBIONT,
+            SERVING_MODE_CAPABILITY,
+            TwoOrganSymbiontBundle,
+        )
+        from colony_serving.vllm_plugin import ConceptTap
+        from colony_world.v3 import (
+            CriticOrganConfig,
+            EvoDevoConfig,
+            EvoDevoDeveloper,
+            LivingCriticColony,
+            extract_cross_candidate_features,
+            extract_single_features,
+            fit_passing_manifold,
+        )
+
+        # 1. Dual-layer ConceptTap capture + vLLM V1 `-<hex>` suffix pop parity
+        tap = ConceptTap([1, 3], chunk_size=4)
+        for t in range(5):
+            meta = ColonyBatchMetadata(
+                token_colony_ids=[None],
+                token_req_ids=["col|none|0|10|rt1_0-deadbeef"],
+                token_active=torch.tensor([True]),
+                token_f_scales=torch.tensor([0.0]),
+                req_is_decode={"col|none|0|10|rt1_0-deadbeef": True},
+                req_last_tok_idx={"col|none|0|10|rt1_0-deadbeef": 0},
+                all_active=True,
+            )
+            tap.record(meta, torch.full((1, 8), float(t + 1)), layer_i=1)
+            tap.record(meta, torch.full((1, 8), float(10 * (t + 1))), layer_i=3)
+        popped = tap.pop(["col|none|0|10|rt1_0"])
+        d0 = popped["col|none|0|10|rt1_0"]
+        self.assertEqual(set(d0.keys()), {1, 3})
+        self.assertEqual(tuple(d0[1].shape), (1, 8))
+        self.assertAlmostEqual(float(d0[1][0, 0].item()), 3.0, places=2)   # mean(1..5)=3.0
+        self.assertAlmostEqual(float(d0[3][0, 0].item()), 30.0, places=2)  # mean(10..50)=30.0
+
+        # 2. Dual-layer manifold + TwoOrganSymbiontBundle with Organ 2 `v3_ssm_graph` specialist
+        torch.manual_seed(41)
+        pass_l = [torch.randn(5, 16) for _ in range(10)]
+        pass_m = [torch.randn(5, 16) for _ in range(10)]
+        man = fit_passing_manifold(pass_l, pass_concepts_mid=pass_m, concept_dim=8)
+        self.assertIn("mid", man)
+        sf = extract_single_features(torch.rand(12, 3), pass_l[0], man, concepts_mid=pass_m[0])
+        xc = extract_cross_candidate_features(sf.unsqueeze(0).expand(4, -1), pass_l[:4], concepts_mid_list=pass_m[:4])
+        self.assertEqual(xc.shape, (4, 24))
+
+        crit = LivingCriticColony(man, cfg=CriticOrganConfig(n_agents=4, w_evo=8, gens=5))
+        ed = EvoDevoDeveloper(EvoDevoConfig(L=4, H=128, D=64, N=8, n_species=2, P_r=16, P_m=16, K_r=4, K_m=4, K_w=4))
+        with tempfile.TemporaryDirectory() as td:
+            o2_p = ed.export_bundle(ed.init_dna(seed=1), Path(td) / "sp0.colony", "sp0")
+            b_dir = TwoOrganSymbiontBundle.export(
+                Path(td) / "sym.colony", "sym_v3", crit,
+                L=4, H=128, d_model=64, tap_layers=[1, 3], k_alt=7,
+                organ2_bundles=[("sp0", o2_p)], organ2_pulses=3,
+            )
+            loaded = TwoOrganSymbiontBundle.load(b_dir)
+            self.assertEqual(loaded.manifest["arch"], ARCH_V3_TWO_ORGAN_SYMBIONT)
+            self.assertEqual(loaded.serving_mode, SERVING_MODE_CAPABILITY)
+            self.assertEqual(loaded.tap_layers, [1, 3])
+            self.assertEqual(len(loaded.organ2_paths), 1)
+            self.assertTrue((loaded.organ2_paths[0][1] / "weights.safetensors").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

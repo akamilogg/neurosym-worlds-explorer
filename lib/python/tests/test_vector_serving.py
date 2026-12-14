@@ -11,11 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from colony_serving import (  # noqa: E402
     ARCH_V2_SPARSE_VECTOR,
+    SERVING_MODE_CAPABILITY,
+    SERVING_MODE_EFFICIENCY,
     ColonyBatchMetadata,
     ColonyRegistry,
     ColonyRouter,
     V2SparseVectorOp,
     export_vector_bundle,
+    infer_serving_mode,
     load_colony_manifest,
     strip_format_instructions,
 )
@@ -146,6 +149,95 @@ class TestVectorServingAndDoseRouting(unittest.TestCase):
         s2 = strip_format_instructions("What is 2+2?\nPlease reason step by step, and put your final answer within \\boxed{}.")
         self.assertEqual(s1, "What is 2+2?")
         self.assertEqual(s2, "What is 2+2?")
+
+    def test_dual_mode_serving_lock_in_efficiency_vs_capability(self):
+        """Mode 1 ('efficiency') and Mode 2 ('capability') coexist cleanly in one Registry/Router with zero leakage."""
+        L, H = 4, 8
+        sig = dict(
+            encoder="host_mid_layer",
+            layer=2,
+            proto=F.normalize(torch.tensor([1.0, 0.1, 0.0, 0.0]), dim=0),
+            sim_mean=0.95,
+            sim_p10=0.80,
+            neu_p95=0.25,
+            ood_floor=0.40,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            # Mode 1: default vector bundle -> serving_mode == "efficiency"
+            b_eff = export_vector_bundle(
+                Path(td) / "math_eff.colony",
+                "math_eff",
+                union=[torch.tensor([0, 1])] * L,
+                constant=[torch.tensor([0.5, -0.5])] * L,
+                L=L,
+                H=H,
+                f_scale=1.5,
+                routing_signature=sig,
+            )
+            # Mode 2: capability-tagged bundle for the exact same domain
+            b_cap = export_vector_bundle(
+                Path(td) / "math_cap.colony",
+                "math_cap",
+                union=[torch.tensor([2, 3])] * L,
+                constant=[torch.tensor([0.4, 0.4])] * L,
+                L=L,
+                H=H,
+                f_scale=1.0,
+                routing_signature=sig,
+                serving_mode=SERVING_MODE_CAPABILITY,
+            )
+
+            m_eff = load_colony_manifest(b_eff)
+            m_cap = load_colony_manifest(b_cap)
+            self.assertEqual(m_eff["serving_mode"], SERVING_MODE_EFFICIENCY)
+            self.assertEqual(m_cap["serving_mode"], SERVING_MODE_CAPABILITY)
+            self.assertLess(m_eff["weights_bytes"], 40 * 1024)
+
+            # Legacy manifest without explicit serving_mode auto-infers safely
+            self.assertEqual(infer_serving_mode({"arch": ARCH_V2_SPARSE_VECTOR}), SERVING_MODE_EFFICIENCY)
+            self.assertEqual(infer_serving_mode({"arch": "v2_sparse_mlp_bus"}), SERVING_MODE_CAPABILITY)
+
+            reg = ColonyRegistry(device="cpu", host_L=L, host_H=H)
+            router = ColonyRouter(encoder=_TinyDummyEncoder())
+            reg.bind_router(router)
+            reg.register(b_eff)
+            reg.register(b_cap)
+
+            self.assertEqual(reg.list_by_mode(SERVING_MODE_EFFICIENCY), ["math_eff"])
+            self.assertEqual(reg.list_by_mode(SERVING_MODE_CAPABILITY), ["math_cap"])
+
+            math_q = "Problem: Ana bought 5 apples and 3 more. Show your calculations."
+            ood_q = "Question: Which planet is closest to the Sun?\nA) Mercury\nB) Venus"
+
+            # Explicit serving_mode selects strictly within that mode
+            d_eff = router.route(math_q, serving_mode="efficiency", registry=reg)
+            self.assertEqual(d_eff.colony_id, "math_eff")
+            self.assertEqual(d_eff.serving_mode, SERVING_MODE_EFFICIENCY)
+            self.assertAlmostEqual(d_eff.f_scale, 1.5)
+
+            d_cap = router.route(math_q, serving_mode="capability", registry=reg)
+            self.assertEqual(d_cap.colony_id, "math_cap")
+            self.assertEqual(d_cap.serving_mode, SERVING_MODE_CAPABILITY)
+            self.assertAlmostEqual(d_cap.f_scale, 1.0)
+
+            # OpenAI model shorthand `qwen15@efficiency` works identically
+            d_short = router.route_messages(
+                [{"role": "user", "content": math_q}],
+                model="qwen15@efficiency",
+                registry=reg,
+            )
+            self.assertEqual(d_short.colony_id, "math_eff")
+            self.assertEqual(d_short.serving_mode, SERVING_MODE_EFFICIENCY)
+
+            # OOD still falls back cleanly to clean host even when serving_mode="efficiency"
+            d_ood = router.route(ood_q, serving_mode="efficiency", registry=reg)
+            self.assertIsNone(d_ood.colony_id)
+            self.assertEqual(d_ood.f_scale, 0.0)
+            self.assertEqual(d_ood.serving_mode, SERVING_MODE_EFFICIENCY)
+
+            # Invalid serving_mode fails loudly
+            with self.assertRaises(ValueError):
+                router.route(math_q, serving_mode="bogus_mode", registry=reg)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from .bundle import strip_format_instructions
+from .bundle import infer_serving_mode, normalize_serving_mode, strip_format_instructions
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[+\-*/=^%$€£]+|[?!.]")
 _BACKGROUND_CLASS = "__clean_host__"
@@ -271,6 +271,7 @@ class RouteDecision:
     probs: Dict[str, float] = field(default_factory=dict)
     decision_reason: str = "explicit"
     context_shift: bool = False
+    serving_mode: Optional[str] = None
 
 
 class ColonyRouter:
@@ -370,6 +371,7 @@ class ColonyRouter:
             sim_p10=float(rm.get("sim_p10", 0.45)),
             neu_p95=float(rm.get("neu_p95", 0.30)),
             ood_floor=float(rm.get("ood_floor", 0.35)),
+            serving_mode=infer_serving_mode(manifest),
         )
         if manifest.get("default_f_scale") is not None and str(colony_id) not in self._colony_f_scales:
             self._colony_f_scales[str(colony_id)] = float(manifest["default_f_scale"])
@@ -590,6 +592,37 @@ class ColonyRouter:
             return (base.strip(), cid if cid else None)
         return (s.strip(), None)
 
+    @staticmethod
+    def parse_model_serving_mode(model_name: Optional[str]) -> Optional[str]:
+        """Parse optional `model='qwen15@efficiency'` or `'qwen15@capability'` shorthand."""
+        if not model_name:
+            return None
+        base, _ = ColonyRouter.parse_model_colony(model_name)
+        if "@" in base:
+            _, mode_s = base.rsplit("@", 1)
+            return normalize_serving_mode(mode_s)
+        return None
+
+    def _colony_matches_mode(self, cid: str, serving_mode: Optional[str], registry=None) -> bool:
+        if serving_mode is None:
+            return True
+        if registry is not None and registry.has(cid):
+            return registry.get_serving_mode(cid) == serving_mode
+        sig = self._bundle_sigs.get(cid)
+        if sig is not None and sig.get("serving_mode") is not None:
+            return sig["serving_mode"] == serving_mode
+        return True
+
+    def _resolve_colony_mode(self, cid: Optional[str], requested_mode: Optional[str], registry=None) -> Optional[str]:
+        if cid is None:
+            return requested_mode
+        if registry is not None and registry.has(cid):
+            return registry.get_serving_mode(cid)
+        sig = self._bundle_sigs.get(cid)
+        if sig is not None and sig.get("serving_mode") is not None:
+            return str(sig["serving_mode"])
+        return requested_mode
+
     def _resolve_f_scale(self, colony_id: Optional[str], override: Optional[float], registry=None) -> float:
         if override is not None:
             return float(override)
@@ -606,6 +639,7 @@ class ColonyRouter:
         text: str,
         *,
         f_scale: Optional[float] = None,
+        serving_mode: Optional[str] = None,
         registry=None,
     ) -> Optional[RouteDecision]:
         """Zero-friction modular System 1 routing directly against embedded `.colony` bundle signatures!
@@ -620,6 +654,7 @@ class ColonyRouter:
         active_sigs = {
             cid: s for cid, s in self._bundle_sigs.items()
             if (registry is None or registry.has(cid))
+            and self._colony_matches_mode(cid, serving_mode, registry=registry)
             and not (is_emb_only and int(s.get("layer", 0)) > 0)
             and (enc_layer is None or int(s.get("layer", 0)) == int(enc_layer))
         }
@@ -681,6 +716,7 @@ class ColonyRouter:
                 ood_sim=round(best_cos, 6),
                 probs=probs_map,
                 decision_reason=reason,
+                serving_mode=serving_mode,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
@@ -698,6 +734,7 @@ class ColonyRouter:
             ood_sim=round(best_cos, 6),
             probs=probs_map,
             decision_reason=reason,
+            serving_mode=self._resolve_colony_mode(best_cid, serving_mode, registry=registry),
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
@@ -706,6 +743,7 @@ class ColonyRouter:
         text: str,
         *,
         f_scale: Optional[float] = None,
+        serving_mode: Optional[str] = None,
         registry=None,
     ) -> RouteDecision:
         """System 1 calibrated scoring for a single text span.
@@ -713,7 +751,9 @@ class ColonyRouter:
         Prefers zero-friction embedded `.colony` signatures (task-invariant `HostMidLayerEncoder`) whenever
         available, falling back seamlessly to `fit_domain` hybrid lexical+embedding routing.
         """
-        sig_dec = self._score_bundle_signatures(text, f_scale=f_scale, registry=registry)
+        sig_dec = self._score_bundle_signatures(
+            text, f_scale=f_scale, serving_mode=serving_mode, registry=registry,
+        )
         if sig_dec is not None:
             return sig_dec
 
@@ -722,12 +762,14 @@ class ColonyRouter:
         active_domains = [
             cid for cid in self._domain_examples.keys()
             if (registry is None or registry.has(cid))
+            and self._colony_matches_mode(cid, serving_mode, registry=registry)
         ]
         if not active_domains:
             return RouteDecision(
                 colony_id=None, f_scale=0.0, mode="auto", confidence=0.0,
                 certainty=0.0, prob_top1=0.0, entropy_norm=1.0, ood_sim=0.0,
-                decision_reason="no_domains", latency_ms=(time.perf_counter() - t0) * 1000.0,
+                decision_reason="no_domains", serving_mode=serving_mode,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
         # 1. Lexical cosine scores
@@ -872,6 +914,7 @@ class ColonyRouter:
                 ood_sim=round(ood_sim, 6),
                 probs=probs_map,
                 decision_reason=reason,
+                serving_mode=serving_mode,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
@@ -890,6 +933,7 @@ class ColonyRouter:
             ood_sim=round(ood_sim, 6),
             probs=probs_map,
             decision_reason=reason,
+            serving_mode=self._resolve_colony_mode(cand_cid, serving_mode, registry=registry),
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
@@ -901,10 +945,14 @@ class ColonyRouter:
         colony_id: Optional[str] = None,
         f_scale: Optional[float] = None,
         req_id: Optional[str] = None,
+        serving_mode: Optional[str] = None,
         registry=None,
     ) -> RouteDecision:
         """Route a single prompt (explicit > canary > calibrated System 1 auto with safe fallback to clean host)."""
         t0 = time.perf_counter()
+        eff_mode = normalize_serving_mode(serving_mode)
+        if eff_mode is None and model is not None:
+            eff_mode = self.parse_model_serving_mode(model)
 
         # Check `model='base:colony_id'` syntax if explicit `colony_id` not supplied
         if colony_id is None and model is not None:
@@ -919,7 +967,7 @@ class ColonyRouter:
                 return RouteDecision(
                     colony_id=None, f_scale=0.0, mode="explicit", confidence=1.0,
                     certainty=1.0, prob_top1=1.0, entropy_norm=0.0, ood_sim=1.0,
-                    decision_reason="explicit_clean_host",
+                    decision_reason="explicit_clean_host", serving_mode=eff_mode,
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                 )
             if registry is not None and not registry.has(colony_id):
@@ -929,6 +977,7 @@ class ColonyRouter:
                 f_scale=self._resolve_f_scale(str(colony_id), f_scale, registry=registry),
                 mode="explicit", confidence=1.0, certainty=1.0, prob_top1=1.0,
                 entropy_norm=0.0, ood_sim=1.0, decision_reason="explicit_colony",
+                serving_mode=self._resolve_colony_mode(str(colony_id), eff_mode, registry=registry),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
@@ -945,11 +994,12 @@ class ColonyRouter:
                 f_scale=self._resolve_f_scale(chosen, f_scale, registry=registry),
                 mode="canary", confidence=1.0, certainty=1.0, prob_top1=1.0,
                 entropy_norm=0.0, ood_sim=1.0, decision_reason="canary_split",
+                serving_mode=self._resolve_colony_mode(chosen, eff_mode, registry=registry),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
         # 3. Calibrated System 1 auto routing
-        return self._score_auto_single(prompt, f_scale=f_scale, registry=registry)
+        return self._score_auto_single(prompt, f_scale=f_scale, serving_mode=eff_mode, registry=registry)
 
     def route_messages(
         self,
@@ -960,6 +1010,7 @@ class ColonyRouter:
         f_scale: Optional[float] = None,
         req_id: Optional[str] = None,
         prev_colony_id: Optional[str] = None,
+        serving_mode: Optional[str] = None,
         registry=None,
     ) -> RouteDecision:
         """Context-shift-aware System 1 routing for multi-turn conversations.
@@ -973,6 +1024,9 @@ class ColonyRouter:
           - Flags `context_shift=True` whenever the active colony changes relative to earlier turns / `prev_colony_id`.
         """
         t0 = time.perf_counter()
+        eff_mode = normalize_serving_mode(serving_mode)
+        if eff_mode is None and model is not None:
+            eff_mode = self.parse_model_serving_mode(model)
         user_turns = [
             str(m.get("content", "")).strip()
             for m in messages
@@ -980,7 +1034,10 @@ class ColonyRouter:
         ]
         if not user_turns:
             joined = " ".join(str(m.get("content", "")) for m in messages)
-            return self.route(joined, model=model, colony_id=colony_id, f_scale=f_scale, req_id=req_id, registry=registry)
+            return self.route(
+                joined, model=model, colony_id=colony_id, f_scale=f_scale,
+                req_id=req_id, serving_mode=eff_mode, registry=registry,
+            )
 
         latest = user_turns[-1]
         # Explicit / canary bypasses multi-turn heuristics immediately
@@ -989,24 +1046,34 @@ class ColonyRouter:
             if parsed_cid is not None:
                 colony_id = parsed_cid
         if colony_id not in (None, "auto", "canary"):
-            return self.route(latest, model=model, colony_id=colony_id, f_scale=f_scale, req_id=req_id, registry=registry)
+            return self.route(
+                latest, model=model, colony_id=colony_id, f_scale=f_scale,
+                req_id=req_id, serving_mode=eff_mode, registry=registry,
+            )
         if colony_id == "canary" or (colony_id is None and self._canary is not None):
-            return self.route(latest, model=model, colony_id=colony_id, f_scale=f_scale, req_id=req_id, registry=registry)
+            return self.route(
+                latest, model=model, colony_id=colony_id, f_scale=f_scale,
+                req_id=req_id, serving_mode=eff_mode, registry=registry,
+            )
 
         # Single-turn conversation -> direct System 1 decision
         if len(user_turns) == 1:
-            dec = self._score_auto_single(latest, f_scale=f_scale, registry=registry)
+            dec = self._score_auto_single(latest, f_scale=f_scale, serving_mode=eff_mode, registry=registry)
             if prev_colony_id is not None and dec.colony_id != prev_colony_id:
                 dec.context_shift = True
             return dec
 
         # Multi-turn conversation: score latest turn vs prior conversation context!
-        dec_latest = self._score_auto_single(latest, f_scale=f_scale, registry=registry)
+        dec_latest = self._score_auto_single(latest, f_scale=f_scale, serving_mode=eff_mode, registry=registry)
 
         # Determine prior domain from explicit prev_colony_id or from earlier user turns
         prior_cid = prev_colony_id
+        if prior_cid is not None and not self._colony_matches_mode(prior_cid, eff_mode, registry=registry):
+            prior_cid = None
         if prior_cid is None:
-            dec_prior = self._score_auto_single(" ".join(user_turns[:-1][-3:]), f_scale=f_scale, registry=registry)
+            dec_prior = self._score_auto_single(
+                " ".join(user_turns[:-1][-3:]), f_scale=f_scale, serving_mode=eff_mode, registry=registry,
+            )
             prior_cid = dec_prior.colony_id
 
         n_words_latest = len(_TOKEN_RE.findall(latest.lower()))
@@ -1039,6 +1106,7 @@ class ColonyRouter:
                         probs=dec_latest.probs,
                         decision_reason="short_followup_context_carry",
                         context_shift=False,
+                        serving_mode=self._resolve_colony_mode(prior_cid, eff_mode, registry=registry),
                         latency_ms=(time.perf_counter() - t0) * 1000.0,
                     )
 

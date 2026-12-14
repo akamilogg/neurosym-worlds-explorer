@@ -270,6 +270,7 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
                     col_meta = {
                         "colony_id": route.colony_id,
                         "mode": route.mode,
+                        "serving_mode": route.serving_mode,
                         "confidence": route.confidence,
                         "certainty": route.certainty,
                         "decision_reason": route.decision_reason,
@@ -411,6 +412,7 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
                         f_scale=body.get("f_scale"),
                         req_id=body.get("req_id"),
                         prev_colony_id=body.get("prev_colony_id"),
+                        serving_mode=body.get("serving_mode"),
                         registry=srv.registry,
                     )
                 else:
@@ -421,12 +423,14 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
                         colony_id=body.get("colony_id"),
                         f_scale=body.get("f_scale"),
                         req_id=body.get("req_id"),
+                        serving_mode=body.get("serving_mode"),
                         registry=srv.registry,
                     )
                 return self._send_json(200, {
                     "colony_id": dec.colony_id,
                     "f_scale": dec.f_scale,
                     "mode": dec.mode,
+                    "serving_mode": dec.serving_mode,
                     "confidence": dec.confidence,
                     "certainty": dec.certainty,
                     "prob_top1": dec.prob_top1,
@@ -473,6 +477,7 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
                 "f_scale": body.get("f_scale"),
                 "req_id": body.get("req_id"),
                 "prev_colony_id": body.get("prev_colony_id"),
+                "serving_mode": body.get("serving_mode"),
             }
             if body.get("stream"):
                 return self._handle_sse_stream(srv, req_dict, body)
@@ -502,6 +507,7 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
                     "colony": {
                         "colony_id": res.route.colony_id,
                         "mode": res.route.mode,
+                        "serving_mode": res.route.serving_mode,
                         "confidence": res.route.confidence,
                         "certainty": res.route.certainty,
                         "decision_reason": res.route.decision_reason,

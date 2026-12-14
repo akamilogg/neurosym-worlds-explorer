@@ -17,6 +17,33 @@ from safetensors.torch import save_file as st_save_file
 BUNDLE_SCHEMA_VERSION = 1
 ARCH_V2_SPARSE_MLP_BUS = "v2_sparse_mlp_bus"
 ARCH_V2_SPARSE_VECTOR = "v2_sparse_vector"
+ARCH_V3_SSM_GRAPH = "v3_ssm_graph"
+
+SERVING_MODE_EFFICIENCY = "efficiency"
+SERVING_MODE_CAPABILITY = "capability"
+VALID_SERVING_MODES = (SERVING_MODE_EFFICIENCY, SERVING_MODE_CAPABILITY)
+
+
+def normalize_serving_mode(mode: Optional[str]) -> Optional[str]:
+    """Validate and normalize an optional serving mode ('efficiency' | 'capability')."""
+    if mode is None:
+        return None
+    m = str(mode).strip().lower()
+    if not m or m == "auto":
+        return None
+    if m not in VALID_SERVING_MODES:
+        raise ValueError(f"Unsupported serving_mode={mode!r}; expected one of {VALID_SERVING_MODES}.")
+    return m
+
+
+def infer_serving_mode(manifest: Dict[str, Any]) -> str:
+    """Resolve explicit `serving_mode` from manifest, or infer safely for legacy bundles."""
+    explicit = manifest.get("serving_mode")
+    if explicit is not None:
+        norm = normalize_serving_mode(explicit)
+        if norm is not None:
+            return norm
+    return SERVING_MODE_EFFICIENCY if manifest.get("arch") == ARCH_V2_SPARSE_VECTOR else SERVING_MODE_CAPABILITY
 
 
 def strip_format_instructions(text: str) -> str:
@@ -52,6 +79,7 @@ def export_colony_bundle(
     domain_tags: Optional[List[str]] = None,
     metrics: Optional[Dict[str, Any]] = None,
     routing_signature: Optional[Dict[str, Any]] = None,
+    serving_mode: str = SERVING_MODE_CAPABILITY,
     dtype: torch.dtype = torch.float16,
 ) -> Path:
     """Export a champion world from either a `round*_champion.pt` checkpoint or live `ColonyNet` into `.colony`.
@@ -174,6 +202,7 @@ def export_colony_bundle(
     manifest = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "arch": ARCH_V2_SPARSE_MLP_BUS,
+        "serving_mode": normalize_serving_mode(serving_mode) or SERVING_MODE_CAPABILITY,
         "colony_id": str(colony_id),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "base_model_id": str(base_model_id),
@@ -219,6 +248,7 @@ def export_vector_bundle(
     domain_tags: Optional[List[str]] = None,
     metrics: Optional[Dict[str, Any]] = None,
     routing_signature: Optional[Dict[str, Any]] = None,
+    serving_mode: str = SERVING_MODE_EFFICIENCY,
     dtype: torch.dtype = torch.float16,
 ) -> Path:
     """Export a sparse constant direction vector (or multi-seed vector soup) into a <40 KB `.colony` bundle.
@@ -286,6 +316,7 @@ def export_vector_bundle(
     manifest = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "arch": ARCH_V2_SPARSE_VECTOR,
+        "serving_mode": normalize_serving_mode(serving_mode) or SERVING_MODE_EFFICIENCY,
         "colony_id": str(colony_id),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "base_model_id": str(base_model_id),
@@ -311,6 +342,138 @@ def export_vector_bundle(
     return out_path
 
 
+def export_v3_bundle(
+    out_dir: Path,
+    colony_id: str,
+    *,
+    L: int,
+    H: int,
+    d_model: int,
+    layer: torch.Tensor,
+    res_patch: torch.Tensor,
+    mlp_patch: torch.Tensor,
+    w_ssm: torch.Tensor,
+    w_sense: torch.Tensor,
+    b_sense: torch.Tensor,
+    w_comm: torch.Tensor,
+    b_comm: torch.Tensor,
+    w_act: torch.Tensor,
+    b_act: torch.Tensor,
+    write_dict: torch.Tensor,
+    res_patch_size: int = 32,
+    mlp_patch_size: int = 32,
+    ssm_rhos: Sequence[float] = (0.0, 0.5, 0.85, 0.96),
+    key_dim: int = 8,
+    msg_dim: int = 16,
+    write_rank: int = 4,
+    comm_decay: float = 0.70,
+    comm_mode: str = "live",
+    use_ssm: bool = True,
+    gate_bias: float = -1.5,
+    beta: float = 0.04,
+    layer_cap: float = 1.0,
+    f_scale: float = 1.0,
+    base_model_id: str = "qwen15",
+    domain_tags: Optional[List[str]] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+    routing_signature: Optional[Dict[str, Any]] = None,
+    serving_mode: str = SERVING_MODE_CAPABILITY,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Export a Mode 2 `v3_ssm_graph` living colony into a compact `.colony` bundle for native vLLM serving.
+
+    Individuals read the host residual stream via a multi-scale causal SSM state bank (`on_layer_pre`)
+    plus their local MLP neighborhood, communicate through a bi-directional Key-Query associative field
+    (early->late intra-token AND late->early inter-token via `comm_decay`), and actuate sparsely on
+    `mlp.down_proj` (`on_mlp_down_proj_pre`).
+    """
+    L_i, H_i, D_i = int(L), int(H), int(d_model)
+    lay = layer.detach().to(torch.int64).cpu().reshape(-1)
+    rpat = res_patch.detach().to(torch.int64).cpu().reshape(-1)
+    mpat = mlp_patch.detach().to(torch.int64).cpu().reshape(-1)
+    n_alive = int(lay.numel())
+    if n_alive == 0:
+        raise ValueError("Cannot export empty v3_ssm_graph bundle (0 living individuals).")
+
+    # Sort strictly by (layer, mlp_patch, res_patch) into CSR layout per layer
+    order = torch.argsort(lay * (H_i + 1) + mpat)
+    lay_s = lay[order]
+    rpat_s = rpat[order]
+    mpat_s = mpat[order]
+
+    layer_ptr = torch.zeros(L_i + 1, dtype=torch.int32)
+    counts = torch.bincount(lay_s, minlength=L_i)
+    layer_ptr[1:] = counts.cumsum(0).to(torch.int32)
+
+    tensors: Dict[str, torch.Tensor] = {
+        "layer_ptr": layer_ptr.contiguous(),
+        "res_patch": rpat_s.to(torch.int32).contiguous(),
+        "mlp_patch": mpat_s.to(torch.int32).contiguous(),
+        "w_ssm": w_ssm.detach().cpu()[order].to(dtype).contiguous(),
+        "w_sense": w_sense.detach().cpu()[order].to(dtype).contiguous(),
+        "b_sense": b_sense.detach().cpu()[order].to(dtype).contiguous(),
+        "w_comm": w_comm.detach().cpu()[order].to(dtype).contiguous(),
+        "b_comm": b_comm.detach().cpu()[order].to(dtype).contiguous(),
+        "w_act": w_act.detach().cpu()[order].to(dtype).contiguous(),
+        "b_act": b_act.detach().cpu()[order].to(dtype).contiguous(),
+        "write_dict": write_dict.detach().cpu()[order].to(dtype).contiguous(),
+    }
+
+    routing_meta: Optional[Dict[str, Any]] = None
+    if routing_signature is not None and "proto" in routing_signature:
+        tensors["routing_proto"] = routing_signature["proto"].detach().float().to(dtype).cpu().contiguous()
+        routing_meta = dict(
+            encoder=str(routing_signature.get("encoder", "host_mid_layer")),
+            layer=int(routing_signature.get("layer", L_i // 2)),
+            sim_mean=float(routing_signature.get("sim_mean", 0.70)),
+            sim_p10=float(routing_signature.get("sim_p10", 0.45)),
+            neu_p95=float(routing_signature.get("neu_p95", 0.30)),
+            ood_floor=float(routing_signature.get("ood_floor", 0.36)),
+        )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    weights_file = out_path / "weights.safetensors"
+    st_save_file(tensors, str(weights_file))
+    size_bytes = weights_file.stat().st_size
+
+    manifest = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "arch": ARCH_V3_SSM_GRAPH,
+        "serving_mode": normalize_serving_mode(serving_mode) or SERVING_MODE_CAPABILITY,
+        "colony_id": str(colony_id),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "base_model_id": str(base_model_id),
+        "host_signature": _compute_host_signature(L_i, H_i, D_i, base_model_id),
+        "L": L_i,
+        "H": H_i,
+        "d_model": D_i,
+        "n_alive": n_alive,
+        "res_patch_size": int(res_patch_size),
+        "mlp_patch_size": int(mlp_patch_size),
+        "ssm_rhos": [float(r) for r in ssm_rhos],
+        "key_dim": int(key_dim),
+        "msg_dim": int(msg_dim),
+        "write_rank": int(write_rank),
+        "comm_decay": float(comm_decay),
+        "comm_mode": str(comm_mode),
+        "use_ssm": bool(use_ssm),
+        "gate_bias": float(gate_bias),
+        "beta": float(beta),
+        "layer_cap": float(layer_cap),
+        "default_f_scale": float(f_scale),
+        "top_down": bool(float(comm_decay) > 0.0),
+        "weights_dtype": str(dtype).split(".")[-1],
+        "weights_bytes": int(size_bytes),
+        "domain_tags": list(domain_tags or []),
+        "metrics": dict(metrics or {}),
+        "routing": routing_meta,
+    }
+    with open(out_path / "manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    return out_path
+
+
 def load_colony_manifest(bundle_dir: Path) -> Dict[str, Any]:
     p = Path(bundle_dir) / "manifest.json"
     if not p.exists():
@@ -321,6 +484,7 @@ def load_colony_manifest(bundle_dir: Path) -> Dict[str, Any]:
         raise ValueError(
             f"Unsupported bundle schema_version={m.get('schema_version')} (max supported={BUNDLE_SCHEMA_VERSION})"
         )
+    m["serving_mode"] = infer_serving_mode(m)
     return m
 
 

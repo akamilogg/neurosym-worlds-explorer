@@ -24,18 +24,52 @@ from pathlib import Path
 import torch
 
 
-def _rpc_register(worker, bundles, stacks):
+def _rpc_register(worker, bundles, stacks, overwrite=False):
     """Runs inside the vLLM worker: register bundles and named stacks in the plugin's registry."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
     reg = GLOBAL_VLLM_BRIDGE.registry
     if reg is None:
         raise RuntimeError("colony_serving registry not initialised in the vLLM worker")
     for cid, path in bundles:
-        if not reg.has(cid):
+        if overwrite or not reg.has(cid):
             reg.register(Path(path), colony_id=cid)
     for sid, members, budget, cap in stacks:
         reg.register_stack(sid, [tuple(m) for m in members], stack_budget=budget, stack_cap_max=cap)
     return len(reg.list_colonies())
+
+
+def _rpc_unregister(worker, cids):
+    """Runs inside the vLLM worker: hot-unload obsolete colony bundles (e.g. between RL generations)."""
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
+    reg = GLOBAL_VLLM_BRIDGE.registry
+    if reg is None:
+        return 0
+    removed = 0
+    for cid in cids:
+        if reg.unregister(cid):
+            removed += 1
+    return removed
+
+
+def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12):
+    """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture."""
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptTap
+    if layer_idx is None:
+        if GLOBAL_VLLM_BRIDGE.concept_tap is not None:
+            GLOBAL_VLLM_BRIDGE.concept_tap.clear()
+        GLOBAL_VLLM_BRIDGE.concept_tap = None
+        return False
+    GLOBAL_VLLM_BRIDGE.concept_tap = ConceptTap(layer_idx, chunk_size=int(chunk_size))
+    return True
+
+
+def _rpc_pop_concepts(worker, rids):
+    """Pop captured FP16 concept chunks `(K_chunks, D)` for `rids` from the resident vLLM worker."""
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
+    tap = GLOBAL_VLLM_BRIDGE.concept_tap
+    if tap is None:
+        return {}
+    return tap.pop(rids)
 
 
 class ColonyVLLMEngine:
@@ -141,34 +175,72 @@ class ColonyVLLMEngine:
             self._registered.add(sid)
         return sid
 
-    def register_bundle(self, bundle_path, colony_id=None):
-        """Register an existing `.colony` bundle directory (e.g. a `v2_sparse_vector` soup) in the vLLM worker."""
+    def register_bundle(self, bundle_path, colony_id=None, overwrite=False):
+        """Register (or hot-swap) a `.colony` bundle directory (`v2_sparse_vector`, `v3_ssm_graph`, etc.) in vLLM."""
         from colony_serving.bundle import load_colony_manifest
         bpath = Path(bundle_path)
         cid = str(colony_id or load_colony_manifest(bpath)["colony_id"])
         self.acquire()
-        if cid not in self._registered:
-            self.llm.collective_rpc(_rpc_register, args=([(cid, str(bpath))], []))
+        if overwrite or cid not in self._registered:
+            self.llm.collective_rpc(_rpc_register, args=([(cid, str(bpath))], [], bool(overwrite)))
             self._registered.add(cid)
         return cid
 
-    def generate_routed(self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0, eos_id=None):
+    def unregister_bundles(self, colony_ids):
+        """Hot-unload obsolete colony bundles from the resident vLLM worker."""
+        if self.llm is None or not colony_ids:
+            return 0
+        cids = [str(c) for c in colony_ids]
+        n = self.llm.collective_rpc(_rpc_unregister, args=(cids,))
+        for c in cids:
+            self._registered.discard(c)
+        return n
+
+    def enable_concept_tap(self, layer_idx, chunk_size: int = 12):
+        """Enable zero-extra-pass chunked residual capture at `layer_idx` (`int` or `list[int]`) in vLLM worker."""
+        self.acquire()
+        arg = [int(x) for x in layer_idx] if isinstance(layer_idx, (list, tuple, set)) else int(layer_idx)
+        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size)))
+
+    def disable_concept_tap(self):
+        """Disable concept tap and release any buffered concept tensors."""
+        if self.llm is None:
+            return False
+        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(None, 12))
+
+    def generate_routed(
+        self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0, eos_id=None,
+        return_concepts: bool = False,
+        return_proprio: bool = False,
+        logprobs_k: int = 5,
+    ):
         """Heterogeneous batched generation where each prompt carries its own `(colony_id_or_None, dose)` route!
 
         Allows mixing routed math prompts (`('math_soup', 2.0)`) and clean-host non-math prompts (`(None, 0.0)`)
         in the exact same vLLM continuous-batching pass!
+        - When `return_concepts=True` (requires `enable_concept_tap` and `n == 1`), also returns `concepts_list`
+          where `concepts_list[i]` is `(K_chunks, D)` FP16 or None.
+        - When `return_proprio=True`, also returns `proprio_list` where `proprio_list[i]` is a list (len `n`)
+          of `(T_gen, 3)` FP16 tensors `[entropy_t, gap_t, surprisal_t]` from top-`logprobs_k` host logits.
         """
+        import math as _math
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind
         from colony_serving.vllm_plugin import encode_colony_request_id
         if not prompts:
+            if return_concepts and return_proprio:
+                return [], [], []
+            if return_concepts or return_proprio:
+                return [], []
             return []
         assert len(prompts) == len(routes), (len(prompts), len(routes))
         self.acquire()
         greedy = float(temperature) == 0.0
         mts = max_tokens if isinstance(max_tokens, (list, tuple)) else [int(max_tokens)] * len(prompts)
+        lp_arg = int(logprobs_k) if return_proprio else None
         eng = self.llm.llm_engine
         rid2i = {}
+        ordered_rids = []
         self._n += 1
         tag = f"rt{self._n}"
         for i, ((ids, st), (cid, dose), mt) in enumerate(zip(prompts, routes, mts)):
@@ -176,10 +248,12 @@ class ColonyVLLMEngine:
                 n=int(n), temperature=float(temperature), top_p=1.0 if greedy else float(top_p),
                 top_k=-1 if greedy else self.top_k, repetition_penalty=1.0, max_tokens=int(mt),
                 stop_token_ids=[int(eos_id)] if eos_id is not None else None,
+                logprobs=lp_arg,
                 seed=None if greedy else int(seed) * 1000003 + i, output_kind=RequestOutputKind.FINAL_ONLY,
             )
             rid = encode_colony_request_id(cid, float(dose), int(st), f"{tag}_{i}")
             rid2i[rid] = i
+            ordered_rids.append(rid)
             eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp)
         outs = [None] * len(prompts)
         t0 = time.time()
@@ -189,10 +263,13 @@ class ColonyVLLMEngine:
                     outs[rid2i[o.request_id]] = o.outputs
         self.stats["gen_s"] += time.time() - t0
         res = []
+        proprio_all = [] if return_proprio else None
         for comp_list in outs:
             row = []
+            prow = [] if return_proprio else None
             for c in comp_list:
-                tids = list(c.token_ids)
+                raw_tids = list(c.token_ids)
+                tids = list(raw_tids)
                 hit = c.finish_reason == "stop"
                 if eos_id is not None:
                     if eos_id in tids:
@@ -201,7 +278,46 @@ class ColonyVLLMEngine:
                         tids = tids + [int(eos_id)]
                 self.stats["tokens"] += len(tids)
                 row.append((tids, bool(hit), self.tok.decode(tids, skip_special_tokens=True)))
+                if return_proprio:
+                    lps = getattr(c, "logprobs", None) or []
+                    n_steps = min(len(lps), len(raw_tids))
+                    if n_steps > 0:
+                        arr = torch.zeros(n_steps, 3, dtype=torch.float32)
+                        for ti in range(n_steps):
+                            d_lp = lps[ti]
+                            if not d_lp:
+                                continue
+                            vals = sorted((float(v.logprob) for v in d_lp.values()), reverse=True)
+                            l1 = vals[0]
+                            l2 = vals[1] if len(vals) >= 2 else (l1 - 10.0)
+                            gap = max(0.0, l1 - l2)
+                            ct = raw_tids[ti]
+                            c_obj = d_lp.get(ct)
+                            surp = max(0.0, -(float(c_obj.logprob) if c_obj is not None else l1))
+                            ps = [_math.exp(min(0.0, v)) for v in vals]
+                            s_p = sum(ps)
+                            ent = -sum(p * _math.log(max(p, 1e-12)) for p in ps if p > 1e-12)
+                            p_tail = max(0.0, 1.0 - s_p)
+                            if p_tail > 1e-9:
+                                ent -= p_tail * _math.log(p_tail)
+                            arr[ti, 0] = ent
+                            arr[ti, 1] = gap
+                            arr[ti, 2] = surp
+                        prow.append(arr.to(torch.float16))
+                    else:
+                        prow.append(torch.zeros(1, 3, dtype=torch.float16))
             res.append(row)
+            if return_proprio:
+                proprio_all.append(prow)
+        if return_concepts:
+            raw_rpc = self.llm.collective_rpc(_rpc_pop_concepts, args=(ordered_rids,))
+            cmap = raw_rpc[0] if isinstance(raw_rpc, list) and raw_rpc else (raw_rpc or {})
+            concepts = [cmap.get(rid, None) for rid in ordered_rids]
+            if return_proprio:
+                return res, concepts, proprio_all
+            return res, concepts
+        if return_proprio:
+            return res, proprio_all
         return res
 
     def greedy_bench_bundle(self, tasks, plain, colony_id, im_end, dose=1.0):

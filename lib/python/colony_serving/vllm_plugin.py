@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -380,6 +380,9 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
                 return None
             if layer_i == 0:
                 ctx.begin_forward_if_layer0(0, h_in)
+            tap = GLOBAL_VLLM_BRIDGE.concept_tap
+            if tap is not None and layer_i in tap.layer_set and ctx.meta is not None:
+                tap.record(ctx.meta, h_in.reshape(-1, h_in.shape[-1]), layer_i=layer_i)
             if not ctx.colony_groups:
                 return None
             h_flat = h_in.reshape(-1, h_in.shape[-1])
@@ -561,6 +564,7 @@ class ColonyHFEngine:
                     f_scale=req.get("f_scale"),
                     req_id=rid,
                     prev_colony_id=req.get("prev_colony_id"),
+                    serving_mode=req.get("serving_mode"),
                     registry=self.registry,
                 )
             else:
@@ -570,6 +574,7 @@ class ColonyHFEngine:
                     colony_id=cid_req,
                     f_scale=req.get("f_scale"),
                     req_id=rid,
+                    serving_mode=req.get("serving_mode"),
                     registry=self.registry,
                 )
             encoded.append(ids)
@@ -682,6 +687,7 @@ class ColonyHFEngine:
                 f_scale=request.get("f_scale"),
                 req_id=rid,
                 prev_colony_id=request.get("prev_colony_id"),
+                serving_mode=request.get("serving_mode"),
                 registry=self.registry,
             )
         else:
@@ -691,6 +697,7 @@ class ColonyHFEngine:
                 colony_id=cid_req,
                 f_scale=request.get("f_scale"),
                 req_id=rid,
+                serving_mode=request.get("serving_mode"),
                 registry=self.registry,
             )
         self.registry.alloc_request(rid, dec.colony_id)
@@ -842,6 +849,7 @@ class VLLMHTTPProxyEngine:
                 f_scale=req.get("f_scale"),
                 req_id=req.get("req_id"),
                 prev_colony_id=req.get("prev_colony_id"),
+                serving_mode=req.get("serving_mode"),
                 registry=self.registry,
             )
         else:
@@ -851,6 +859,7 @@ class VLLMHTTPProxyEngine:
                 colony_id=cid_req,
                 f_scale=req.get("f_scale"),
                 req_id=req.get("req_id"),
+                serving_mode=req.get("serving_mode"),
                 registry=self.registry,
             )
         st_pos = self._compute_start_pos(req)
@@ -973,6 +982,103 @@ class VLLMHTTPProxyEngine:
 # Native vLLM General Plugin Entrypoint (`[project.entry-points."vllm.general_plugins"]`)
 # ---------------------------------------------------------------------------
 
+class ConceptTap:
+    """Optional zero-extra-pass read-only telemetry tap capturing chunk-pooled residual concepts per request.
+
+    Disabled (`None`) by default in production and Mode 1 serving (zero overhead). Supports both single-layer
+    (`layer_idx=26` -> `{rid: Tensor(K, D)}`) and multi-layer (`layer_idx=[20, 26]` -> `{rid: {20: Tensor, 26: Tensor}}`)
+    capture during the exact same vLLM forward pass!
+    """
+
+    def __init__(self, layer_idx: Union[int, Sequence[int]], chunk_size: int = 12):
+        if isinstance(layer_idx, (list, tuple, set)):
+            self.layer_indices = tuple(int(x) for x in layer_idx)
+            self._multi = True
+        else:
+            self.layer_indices = (int(layer_idx),)
+            self._multi = False
+        self.layer_idx = self.layer_indices[0]
+        self.layer_set = set(self.layer_indices)
+        self.chunk_size = max(1, int(chunk_size))
+        # layer_i -> (rid -> [sum_vec_f32_cpu, count, list_of_fp16_chunks])
+        self._by_layer: Dict[int, Dict[str, List[Any]]] = {li: {} for li in self.layer_indices}
+        self._acc = self._by_layer[self.layer_idx]  # Backward-compatible alias for single-layer inspection
+
+    def record(self, meta: ColonyBatchMetadata, h_flat: torch.Tensor, *, layer_i: Optional[int] = None) -> None:
+        li = self.layer_idx if layer_i is None else int(layer_i)
+        acc = self._by_layer.get(li)
+        if acc is None:
+            return
+        rids = meta.token_req_ids
+        is_dec = meta.req_is_decode
+        idx_list: List[int] = []
+        rid_list: List[str] = []
+        n_rows = min(len(rids), int(h_flat.shape[0]))
+        for i in range(n_rows):
+            rid = rids[i]
+            if rid != "__pad__" and is_dec.get(rid, False):
+                idx_list.append(i)
+                rid_list.append(rid)
+        if not idx_list:
+            return
+        idx_t = torch.tensor(idx_list, device=h_flat.device, dtype=torch.long)
+        rows_cpu = h_flat.index_select(0, idx_t).detach().float().cpu()
+        cs = self.chunk_size
+        for k, rid in enumerate(rid_list):
+            v = rows_cpu[k]
+            st = acc.get(rid)
+            if st is None:
+                st = [v.clone(), 1, []]
+                acc[rid] = st
+            else:
+                st[0].add_(v)
+                st[1] += 1
+            if st[1] >= cs:
+                st[2].append((st[0] / float(st[1])).to(torch.float16))
+                st[0].zero_()
+                st[1] = 0
+
+    def _pop_layer(self, acc: Dict[str, List[Any]], rids: Sequence[str]) -> Dict[str, Optional[torch.Tensor]]:
+        out: Dict[str, Optional[torch.Tensor]] = {}
+        min_tail = max(2, self.chunk_size // 3)
+        by_base: Dict[str, str] = {}
+        for k in list(acc.keys()):
+            by_base[k] = k
+            if "-" in k:
+                by_base[k.rsplit("-", 1)[0]] = k
+        for rid in rids:
+            r_str = str(rid)
+            full_k = by_base.get(r_str)
+            st = acc.pop(full_k, None) if full_k is not None else None
+            if st is None:
+                out[r_str] = None
+                continue
+            s_vec, cnt, chunks = st
+            if cnt > 0:
+                if cnt < min_tail and chunks:
+                    w_prev = float(self.chunk_size)
+                    merged = (chunks[-1].float() * w_prev + s_vec) / (w_prev + float(cnt))
+                    chunks[-1] = merged.to(torch.float16)
+                else:
+                    chunks.append((s_vec / float(cnt)).to(torch.float16))
+            out[r_str] = torch.stack(chunks, dim=0) if chunks else None
+        return out
+
+    def pop(self, rids: Sequence[str]) -> Dict[str, Any]:
+        if not self._multi:
+            return self._pop_layer(self._by_layer[self.layer_idx], rids)
+        per_layer = {li: self._pop_layer(self._by_layer[li], rids) for li in self.layer_indices}
+        out: Dict[str, Dict[int, Optional[torch.Tensor]]] = {}
+        for rid in rids:
+            r_str = str(rid)
+            out[r_str] = {li: per_layer[li][r_str] for li in self.layer_indices}
+        return out
+
+    def clear(self) -> None:
+        for acc in self._by_layer.values():
+            acc.clear()
+
+
 class ColonyVLLMBridge:
     """Process-global bridge holding the worker's `ColonyRegistry` and per-request colony routing map.
 
@@ -1006,6 +1112,7 @@ class ColonyVLLMBridge:
         self._logged_active_cids: set = set()
         self._warned_recompute: set = set()
         self.hooked_runners: List[str] = []
+        self.concept_tap: Optional[ConceptTap] = None
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
         """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
@@ -1364,9 +1471,10 @@ def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
             if not spans:
                 return input_batch
             meta = bridge.build_step_metadata(spans, device=reg.device, pad_to=n_rows)
-            if any(c is not None for c in meta.token_colony_ids):
+            if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None:
                 ctx.meta = meta
-                bridge.log_active_step(meta, len(spans))
+                if any(c is not None for c in meta.token_colony_ids):
+                    bridge.log_active_step(meta, len(spans))
         except Exception as e:
             log.warning("colony_serving: could not build colony metadata for this step: %s", e)
         return input_batch
@@ -1426,9 +1534,10 @@ def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
                 spans = bridge.extract_v1_step_spans(self, scheduler_output)
                 if spans:
                     meta = bridge.build_step_metadata(spans, device=reg.device)
-                    if any(c is not None for c in meta.token_colony_ids):
+                    if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None:
                         ctx.meta = meta
-                        bridge.log_active_step(meta, len(spans))
+                        if any(c is not None for c in meta.token_colony_ids):
+                            bridge.log_active_step(meta, len(spans))
             except Exception as e:
                 log.warning("colony_serving: could not build colony metadata for this V1 step: %s", e)
         return orig_prep(self, scheduler_output, *args, **kwargs)

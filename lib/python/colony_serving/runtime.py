@@ -12,8 +12,9 @@ import math
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import torch
+import torch.nn.functional as F
 
-from .bundle import ARCH_V2_SPARSE_MLP_BUS, ARCH_V2_SPARSE_VECTOR
+from .bundle import ARCH_V2_SPARSE_MLP_BUS, ARCH_V2_SPARSE_VECTOR, ARCH_V3_SSM_GRAPH
 
 
 @dataclass
@@ -957,3 +958,418 @@ class V2SparseVectorOp(ColonyRuntimeOp):
             scale_vec = f_sc * (self.beta * act_m)
         delta_u = (h_nrm.mul_(scale_vec) * v_l.unsqueeze(0)).to(x_sub.dtype)
         return (u_l, delta_u)
+
+
+@register_arch(ARCH_V3_SSM_GRAPH)
+class V3SSMGraphOp(ColonyRuntimeOp):
+    """Mode 2 Living SSM-Graph Symbiont operator running natively inside vLLM & HF continuous batches.
+
+    Physics (100% frozen host):
+      - `on_layer_pre`: Reads host residual stream `h_l` `(M_toks, d_model)` and updates each request's
+        multi-scale causal SSM state bank `(M_scales, d_model)` (handles both ragged prefill & T==1 decode).
+      - `on_mlp_down_proj_pre`: Living individuals at `layer_i` perceive their selective SSM residual patch
+        (`P_r` dims) + local MLP neighborhood (`P_m` neurons), exchange addressable `Key-Query` messages
+        (early->late intra-token AND late->early inter-token via `comm_decay`, self-excluded!), and actuate
+        sparsely on `mlp.down_proj` with silence-by-default bipolar multi-direction writes!
+    """
+
+    def __init__(
+        self,
+        manifest: Dict[str, Any],
+        tensors: Dict[str, torch.Tensor],
+        device: torch.device,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+    ):
+        super().__init__(manifest, tensors, device=device, tp_rank=tp_rank, tp_size=tp_size)
+        self.P_r = int(manifest.get("res_patch_size", 32))
+        self.P_m = int(manifest.get("mlp_patch_size", 32))
+        self.rhos: Tuple[float, ...] = tuple(float(r) for r in manifest.get("ssm_rhos", (0.0, 0.5, 0.85, 0.96)))
+        self.M_scales = len(self.rhos)
+        self.Dk = int(manifest.get("key_dim", 8))
+        self.Dm = int(manifest.get("msg_dim", 16))
+        self.R = int(manifest.get("write_rank", 4))
+        self.comm_decay = float(manifest.get("comm_decay", 0.70))
+        self.comm_mode = str(manifest.get("comm_mode", "live"))
+        self.use_ssm = bool(manifest.get("use_ssm", True))
+        self.gate_bias = float(manifest.get("gate_bias", -1.5))
+        self.beta = float(manifest.get("beta", 0.04))
+        self.layer_cap = float(manifest.get("layer_cap", 1.0))
+
+        self.H_local = self.H // self.tp_size
+        self.h_start = self.tp_rank * self.H_local
+        self.h_end = self.h_start + self.H_local
+        self.n_res_patches = self.d_model // self.P_r
+        self.n_mlp_patches = self.H // self.P_m
+
+        self._use_bf16 = (self.device.type == "cuda" and torch.cuda.is_bf16_supported())
+        self._dt = torch.bfloat16 if self._use_bf16 else torch.float32
+        self._rho_t = torch.tensor(self.rhos, device=self.device, dtype=self._dt).view(1, self.M_scales, 1)
+        self._one_m_rho_t = (1.0 - self._rho_t).contiguous()
+
+        # Pre-allocated contiguous GPU slot pool for per-request SSM & inter-token Key-Query field
+        # Eliminates Python per-request loops & torch.stack allocations on every layer of vLLM decode!
+        self._pool_cap = 256
+        self._free_slots: List[int] = list(range(self._pool_cap - 1, -1, -1))
+        self._ssm_pool = torch.zeros(self._pool_cap, self.L, self.M_scales, self.d_model, device=self.device, dtype=self._dt)
+        self._ssm_inited = torch.zeros(self._pool_cap, self.L, device=self.device, dtype=torch.bool)
+        self._F_pool = torch.zeros(self._pool_cap, self.Dk, self.Dm, device=self.device, dtype=self._dt)
+        self._Z_pool = torch.zeros(self._pool_cap, self.Dk, device=self.device, dtype=self._dt)
+
+        layer_ptr = tensors["layer_ptr"].cpu().tolist()
+        rpat_all = tensors["res_patch"].to(self.device, dtype=torch.long)
+        mpat_all = tensors["mlp_patch"].to(self.device, dtype=torch.long)
+        w_ssm_all = tensors["w_ssm"].to(self.device, dtype=torch.float32)
+        w_sense_all = tensors["w_sense"].to(self.device, dtype=self._dt)
+        b_sense_all = tensors["b_sense"].to(self.device, dtype=self._dt)
+        w_comm_all = tensors["w_comm"].to(self.device, dtype=self._dt)
+        b_comm_all = tensors["b_comm"].to(self.device, dtype=self._dt)
+        w_act_all = tensors["w_act"].to(self.device, dtype=self._dt)
+        b_act_all = tensors["b_act"].to(self.device, dtype=self._dt)
+        wd_all = F.normalize(tensors["write_dict"].to(self.device, dtype=torch.float32), dim=-1).to(self._dt)
+
+        # Pre-slice per layer & pre-index unique MLP neurons for zero-overhead scatter at inference!
+        self.by_layer: List[Optional[Dict[str, Any]]] = []
+        for li in range(self.L):
+            a, b = int(layer_ptr[li]), int(layer_ptr[li + 1])
+            if b <= a:
+                self.by_layer.append(None)
+                continue
+            rp = rpat_all[a:b]                                                # (n_l,)
+            mp = mpat_all[a:b]                                                # (n_l,)
+            n_l = int(b - a)
+            # Precompute local MLP neuron indices (n_l, P_m) -> unique sorted u_neu_l & scatter inverse
+            offs_m = torch.arange(self.P_m, device=self.device, dtype=torch.long)
+            neu_mat = (mp[:, None] * self.P_m + offs_m[None, :]).clamp(0, self.H - 1)  # (n_l, P_m)
+            if self.tp_size > 1:
+                valid_ind = (neu_mat[:, 0] >= self.h_start) & (neu_mat[:, -1] < self.h_end)
+                if not bool(valid_ind.any().item()):
+                    self.by_layer.append(None)
+                    continue
+                sel = valid_ind.nonzero().squeeze(1)
+                rp, mp, neu_mat = rp[sel], mp[sel], neu_mat[sel] - self.h_start
+                a_idx = torch.arange(a, b, device=self.device)[sel]
+                n_l = int(sel.numel())
+            else:
+                a_idx = slice(a, b)
+
+            neu_flat = neu_mat.reshape(-1).contiguous()
+            u_neu, inv_flat = torch.unique(neu_flat, sorted=True, return_inverse=True)
+            unique_ident = (
+                int(u_neu.numel()) == int(neu_flat.numel())
+                and bool(torch.equal(inv_flat, torch.arange(u_neu.numel(), device=self.device)))
+            )
+            layer_frac = torch.full((n_l, 1), float(li) / max(float(self.L - 1), 1.0), device=self.device, dtype=self._dt)
+            ssm_w_l = torch.softmax(w_ssm_all[a_idx], dim=-1).to(self._dt).contiguous()  # (n_l, M_scales) precomputed!
+            self.by_layer.append(dict(
+                n_l=n_l,
+                res_patch=rp.contiguous(),
+                neu_mat=neu_mat.contiguous(),                                 # (n_l, P_m)
+                neu_flat=neu_flat,                                            # (n_l * P_m,)
+                u_neu=u_neu.contiguous(),                                     # (n_u,)
+                inv_flat=inv_flat.contiguous(),                               # (n_l * P_m,)
+                unique_ident=unique_ident,
+                layer_frac=layer_frac,
+                ssm_w=ssm_w_l,
+                w_sense_T=w_sense_all[a_idx].transpose(1, 2).contiguous(),    # (n_l, in_dim, Dh)
+                b_sense=b_sense_all[a_idx].contiguous(),                      # (n_l, Dh)
+                w_comm_T=w_comm_all[a_idx].transpose(1, 2).contiguous(),      # (n_l, Dh, comm_out)
+                b_comm=b_comm_all[a_idx].contiguous(),                        # (n_l, comm_out)
+                w_act_T=w_act_all[a_idx].transpose(1, 2).contiguous(),        # (n_l, act_in, R+1)
+                b_act=b_act_all[a_idx].contiguous(),                          # (n_l, R+1)
+                D_hat=wd_all[a_idx].contiguous(),                             # (n_l, R, P_m)
+            ))
+
+    def _grow_pool(self) -> None:
+        old_cap = self._pool_cap
+        new_cap = old_cap * 2
+        new_ssm = torch.zeros(new_cap, self.L, self.M_scales, self.d_model, device=self.device, dtype=self._dt)
+        new_ssm[:old_cap].copy_(self._ssm_pool)
+        self._ssm_pool = new_ssm
+        new_in = torch.zeros(new_cap, self.L, device=self.device, dtype=torch.bool)
+        new_in[:old_cap].copy_(self._ssm_inited)
+        self._ssm_inited = new_in
+        new_F = torch.zeros(new_cap, self.Dk, self.Dm, device=self.device, dtype=self._dt)
+        new_F[:old_cap].copy_(self._F_pool)
+        self._F_pool = new_F
+        new_Z = torch.zeros(new_cap, self.Dk, device=self.device, dtype=self._dt)
+        new_Z[:old_cap].copy_(self._Z_pool)
+        self._Z_pool = new_Z
+        self._free_slots.extend(range(new_cap - 1, old_cap - 1, -1))
+        self._pool_cap = new_cap
+
+    def init_request_state(self) -> Dict[str, Any]:
+        if not self._free_slots:
+            self._grow_pool()
+        slot = self._free_slots.pop()
+        self._ssm_inited[slot].zero_()
+        self._F_pool[slot].zero_()
+        self._Z_pool[slot].zero_()
+        return dict(slot=slot)
+
+    def free_request_state(self, st: Dict[str, Any]) -> None:
+        slot = st.pop("slot", None)
+        if slot is not None:
+            self._free_slots.append(int(slot))
+
+    def begin_step(
+        self,
+        n_tokens: int,
+        *,
+        group: Optional[ColonyTokenGroup] = None,
+        meta: Optional[ColonyBatchMetadata] = None,
+        req_states: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Build per-request spans + vectorized GPU slot indices ONCE at layer 0 (zero CUDA syncs!)."""
+        F_run = torch.zeros(n_tokens, self.Dk, self.Dm, device=self.device, dtype=self._dt)
+        Z_run = torch.zeros(n_tokens, self.Dk, device=self.device, dtype=self._dt)
+
+        spans: List[Tuple[int, int, int]] = []   # (slot, local_start, local_end_excl)
+        all_single_tok = True
+        scale_vec: Optional[torch.Tensor] = None
+        slot_ids_t: Optional[torch.Tensor] = None
+        last_tok_idx_t: Optional[torch.Tensor] = None
+        last_slot_ids_t: Optional[torch.Tensor] = None
+
+        if meta is not None:
+            idx_cpu = group.tok_indices_cpu if group is not None else list(range(n_tokens))
+            if idx_cpu and req_states is not None:
+                raw_spans: List[Tuple[str, int, int]] = []
+                cur_rid = meta.token_req_ids[idx_cpu[0]]
+                sp_start = 0
+                for loc_i in range(1, len(idx_cpu)):
+                    rid = meta.token_req_ids[idx_cpu[loc_i]]
+                    if rid != cur_rid:
+                        raw_spans.append((cur_rid, sp_start, loc_i))
+                        if (loc_i - sp_start) > 1:
+                            all_single_tok = False
+                        cur_rid = rid
+                        sp_start = loc_i
+                raw_spans.append((cur_rid, sp_start, len(idx_cpu)))
+                if (len(idx_cpu) - sp_start) > 1:
+                    all_single_tok = False
+
+                first_toks: List[int] = []
+                first_slots: List[int] = []
+                last_toks: List[int] = []
+                last_slots: List[int] = []
+                for rid, a_l, b_l in raw_spans:
+                    st = req_states.get(rid)
+                    if st is None:
+                        continue
+                    sl = st.get("slot")
+                    if sl is None:
+                        st.update(self.init_request_state())
+                        sl = st["slot"]
+                    spans.append((int(sl), a_l, b_l))
+                    first_toks.append(a_l)
+                    first_slots.append(int(sl))
+                    last_toks.append(b_l - 1)
+                    last_slots.append(int(sl))
+
+                if first_slots:
+                    first_slots_t = torch.tensor(first_slots, device=self.device, dtype=torch.long)
+                    last_tok_idx_t = torch.tensor(last_toks, device=self.device, dtype=torch.long)
+                    last_slot_ids_t = first_slots_t
+                    if all_single_tok and len(spans) == n_tokens:
+                        slot_ids_t = first_slots_t
+                    if self.comm_decay > 0.0 and self.comm_mode != "cut":
+                        if all_single_tok and len(spans) == n_tokens:
+                            F_run.copy_(self._F_pool.index_select(0, first_slots_t))
+                            Z_run.copy_(self._Z_pool.index_select(0, first_slots_t))
+                        else:
+                            ft_t = torch.tensor(first_toks, device=self.device, dtype=torch.long)
+                            F_run.index_copy_(0, ft_t, self._F_pool.index_select(0, first_slots_t))
+                            Z_run.index_copy_(0, ft_t, self._Z_pool.index_select(0, first_slots_t))
+
+            if group is not None and not group.is_full_batch and group.tok_indices is not None:
+                f_sc = meta.token_f_scales.index_select(0, group.tok_indices)
+                act_m = 1.0 if meta.all_active else meta.token_active.index_select(0, group.tok_indices).float()
+            else:
+                f_sc = meta.token_f_scales
+                act_m = 1.0 if meta.all_active else meta.token_active.float()
+            scale_vec = (f_sc * (self.beta * act_m)).unsqueeze(1)
+
+        return dict(
+            F_run=F_run,
+            Z_run=Z_run,
+            spans=spans,
+            all_single_tok=all_single_tok,
+            slot_ids_t=slot_ids_t,
+            last_tok_idx_t=last_tok_idx_t,
+            last_slot_ids_t=last_slot_ids_t,
+            scale_vec=scale_vec,
+            h_ssm_cur=None,
+        )
+
+    def on_layer_pre(self, layer_i: int, h_in_sub: torch.Tensor, step_scratch: Dict[str, Any]) -> None:
+        """Vectorized GPU slot-pool SSM update directly from host residual `h_in_sub` (ZERO Python decode loops!)."""
+        M_toks, D = h_in_sub.shape
+        if M_toks == 0:
+            step_scratch["h_ssm_cur"] = None
+            return
+
+        h_f = h_in_sub.float()
+        rms = (torch.linalg.vector_norm(h_f, dim=-1, keepdim=True) / (D ** 0.5)).clamp_min(1e-6)
+        h_n = (h_f / rms).to(self._dt)                                        # (M_toks, D)
+
+        if not self.use_ssm or self.M_scales == 1:
+            step_scratch["h_ssm_cur"] = h_n.unsqueeze(1).expand(M_toks, self.M_scales, D)
+            return
+
+        # Fast-path for pure T==1 decode batches (99% of vLLM generation!): 1 gather + 1 lerp + 1 scatter!
+        slot_ids_t = step_scratch.get("slot_ids_t")
+        if slot_ids_t is not None:
+            prev_b = self._ssm_pool[slot_ids_t, layer_i]                      # (M_toks, M_scales, D)
+            inited_b = self._ssm_inited[slot_ids_t, layer_i]                  # (M_toks,)
+            h_exp = h_n.unsqueeze(1)                                          # (M_toks, 1, D)
+            upd_b = self._rho_t * prev_b + self._one_m_rho_t * h_exp
+            new_b = torch.where(inited_b[:, None, None], upd_b, h_exp.expand_as(upd_b))
+            self._ssm_pool[slot_ids_t, layer_i] = new_b
+            self._ssm_inited[slot_ids_t, layer_i] = True
+            step_scratch["h_ssm_cur"] = new_b
+            return
+
+        spans = step_scratch.get("spans") or []
+        if not spans:
+            step_scratch["h_ssm_cur"] = h_n.unsqueeze(1).expand(M_toks, self.M_scales, D)
+            return
+
+        # General ragged prefill / mixed prefill+decode path
+        out = torch.empty(M_toks, self.M_scales, D, device=self.device, dtype=self._dt)
+        rho0 = self._rho_t[0]                                                 # (M_scales, 1)
+        one_m_rho0 = self._one_m_rho_t[0]
+        for slot, a_l, b_l in spans:
+            cur = self._ssm_pool[slot, layer_i] if bool(self._ssm_inited[slot, layer_i].item()) else None
+            for t in range(a_l, b_l):
+                xt = h_n[t].unsqueeze(0)
+                if cur is None:
+                    cur = xt.expand(self.M_scales, D).clone()
+                else:
+                    cur = rho0 * cur + one_m_rho0 * xt
+                out[t] = cur
+            if cur is not None:
+                self._ssm_pool[slot, layer_i] = cur
+                self._ssm_inited[slot, layer_i] = True
+        step_scratch["h_ssm_cur"] = out
+
+    def on_mlp_down_proj_pre(
+        self,
+        layer_i: int,
+        x_sub: torch.Tensor,
+        tok_indices: Optional[torch.Tensor],
+        meta: ColonyBatchMetadata,
+        step_scratch: Dict[str, Any],
+        req_states: Dict[str, Dict[str, Any]],
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        M_toks = x_sub.shape[0]
+        spec = self.by_layer[layer_i]
+        if spec is None or M_toks == 0:
+            if layer_i == self.L - 1:
+                self._commit_inter_token_field(step_scratch)
+            return None
+
+        n_l = spec["n_l"]
+        dt = self._dt
+        h_ssm = step_scratch.get("h_ssm_cur")                                 # (M_toks, M_scales, D) in dt
+        if h_ssm is None:
+            h_res_filt = torch.zeros(n_l, M_toks, self.P_r, device=self.device, dtype=dt)
+        else:
+            H_pat = h_ssm.view(M_toks, self.M_scales, self.n_res_patches, self.P_r)
+            h_loc = H_pat.index_select(2, spec["res_patch"]).permute(2, 0, 1, 3)  # (n_l, M_toks, M_scales, P_r)
+            if self.use_ssm and self.M_scales > 1:
+                # Fused bmm timescale mix: (n_l, 1, M_scales) @ (n_l, M_scales, M_toks*P_r) -> (n_l, M_toks, P_r)
+                h_res_filt = torch.bmm(
+                    spec["ssm_w"].unsqueeze(1),
+                    h_loc.permute(0, 2, 1, 3).reshape(n_l, self.M_scales, M_toks * self.P_r),
+                ).view(n_l, M_toks, self.P_r)
+            else:
+                h_res_filt = h_loc[:, :, 0, :]
+
+        # Local MLP neighborhood perception (RMS-normalized per token; fast index_select instead of 2D fancy index!)
+        h_nrm = torch.linalg.vector_norm(x_sub, dim=1, keepdim=True, dtype=torch.float32)  # (M_toks, 1)
+        x_rms = (h_nrm / (self.H_local ** 0.5)).clamp_min(1e-6).to(dt)
+        x_loc = (x_sub.index_select(1, spec["neu_flat"]).view(M_toks, n_l, self.P_m).to(dt) / x_rms.unsqueeze(-1)).permute(1, 0, 2)  # (n_l, M_toks, P_m)
+
+        lf = spec["layer_frac"].unsqueeze(1).expand(n_l, M_toks, 1)
+        x_in = torch.cat([h_res_filt, x_loc, lf], dim=-1)                     # (n_l, M_toks, P_r + P_m + 1)
+
+        # Sensory cortex latent (n_l, M_toks, Dh) on BF16 Tensor Cores
+        s_i = torch.tanh(torch.bmm(x_in, spec["w_sense_T"]) + spec["b_sense"].unsqueeze(1))
+
+        # Open-ended Key-Query Associative Communication Field (causal + self-excluded!)
+        comm_raw = torch.bmm(s_i, spec["w_comm_T"]) + spec["b_comm"].unsqueeze(1)
+        k_i = F.normalize(F.elu(comm_raw[:, :, :self.Dk].float()) + 1.0 + 1e-4, dim=-1).to(dt)
+        q_i = F.normalize(F.elu(comm_raw[:, :, self.Dk:2 * self.Dk].float()) + 1.0 + 1e-4, dim=-1).to(dt)
+        m_i = torch.tanh(comm_raw[:, :, 2 * self.Dk:2 * self.Dk + self.Dm])
+        e_i = torch.sigmoid(comm_raw[:, :, -1].float()).to(dt)
+
+        if self.comm_mode == "cut":
+            r_i = torch.zeros(n_l, M_toks, self.Dm, device=self.device, dtype=dt)
+        else:
+            ek = e_i.unsqueeze(-1) * k_i                                      # (n_l, M_toks, Dk)
+            kv = ek.unsqueeze(-1) * m_i.unsqueeze(-2)                         # (n_l, M_toks, Dk, Dm)
+            F_run = step_scratch["F_run"]
+            Z_run = step_scratch["Z_run"]
+            F_run.add_(kv.sum(dim=0))
+            Z_run.add_(ek.sum(dim=0))
+
+            # Exact self-exclusion: each individual hears ONLY other individuals!
+            F_i = F_run.unsqueeze(0) - kv
+            Z_i = Z_run.unsqueeze(0) - ek
+            num = torch.bmm(q_i.reshape(n_l * M_toks, 1, self.Dk), F_i.reshape(n_l * M_toks, self.Dk, self.Dm)).view(n_l, M_toks, self.Dm)
+            den = (q_i.float() * Z_i.float()).sum(dim=-1).clamp_min(0.0) + 1.0
+            r_i = (num.float() / den.unsqueeze(-1)).to(dt)
+
+        # Bipolar multi-direction conditional actuation on `mlp.down_proj` (silence by default!)
+        act_in = torch.cat([s_i, r_i], dim=-1)
+        act_raw = torch.bmm(act_in, spec["w_act_T"]) + spec["b_act"].unsqueeze(1)
+        coefs = torch.tanh(act_raw[:, :, :self.R])
+        gate = torch.sigmoid(act_raw[:, :, self.R].float() + self.gate_bias).to(dt)
+        du_i = gate.unsqueeze(-1) * torch.bmm(coefs, spec["D_hat"])           # (n_l, M_toks, P_m)
+
+        # Scatter into layer's unique MLP neurons `u_neu` -> (M_toks, n_u)
+        u_neu = spec["u_neu"]
+        du_flat = du_i.permute(1, 0, 2).reshape(M_toks, n_l * self.P_m)
+        if spec["unique_ident"]:
+            d_tot = du_flat
+        else:
+            d_tot = torch.zeros(M_toks, int(u_neu.numel()), device=self.device, dtype=dt)
+            d_tot.index_add_(1, spec["inv_flat"], du_flat)
+
+        # Density-preserving smooth layer norm cap + host activation scaling (ZERO GPU->CPU sync!)
+        lnorm = torch.linalg.vector_norm(d_tot, dim=1, keepdim=True, dtype=torch.float32)
+        cap_scale = (self.layer_cap / lnorm.clamp_min(1e-8)).clamp_max(1.0)
+        if self.tp_size > 1 and torch.distributed.is_initialized():
+            sq = h_nrm.pow(2)
+            torch.distributed.all_reduce(sq, op=torch.distributed.ReduceOp.SUM)
+            h_nrm = sq.sqrt()
+
+        scale_vec = step_scratch.get("scale_vec")
+        if scale_vec is None:
+            if isinstance(tok_indices, torch.Tensor):
+                act_m = meta.token_active.index_select(0, tok_indices).float().unsqueeze(1)
+                f_sc = meta.token_f_scales.index_select(0, tok_indices).unsqueeze(1)
+            else:
+                act_m = meta.token_active.float().unsqueeze(1)
+                f_sc = meta.token_f_scales.unsqueeze(1)
+            scale_vec = f_sc * (self.beta * act_m)
+
+        delta_u = (d_tot.float() * (cap_scale * h_nrm * scale_vec)).to(x_sub.dtype)
+
+        if layer_i == self.L - 1:
+            self._commit_inter_token_field(step_scratch)
+
+        return (u_neu, delta_u)
+
+    def _commit_inter_token_field(self, step_scratch: Dict[str, Any]) -> None:
+        """Vectorized single-scatter persistence of late-layer Key-Query field into GPU slot pool!"""
+        if self.comm_decay <= 0.0 or self.comm_mode == "cut":
+            return
+        last_slots = step_scratch.get("last_slot_ids_t")
+        last_idx = step_scratch.get("last_tok_idx_t")
+        if last_slots is None or last_idx is None:
+            return
+        rho = self.comm_decay
+        self._F_pool.index_copy_(0, last_slots, (step_scratch["F_run"].index_select(0, last_idx) * rho).detach())
+        self._Z_pool.index_copy_(0, last_slots, (step_scratch["Z_run"].index_select(0, last_idx) * rho).detach())
