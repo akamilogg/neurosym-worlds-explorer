@@ -1065,6 +1065,29 @@ class TestColonyV3(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_14_hard_ood_verifiers(self):
+        """Verify symbolic `math_boxed`, 10-way `mcq10`, and sandboxed `python_exec` verifiers."""
+        import json as _json
+        from colony_world.benchmarks import verify_answer, verify_answers_batch
+
+        # 1. math_boxed (MATH-500 symbolic + numeric LaTeX equivalence)
+        self.assertTrue(verify_answer(r"Therefore $\boxed{\left( 3, \frac{\pi}{2} \right)}$.", r"\left( 3, \frac{\pi}{2} \right)", "math_boxed"))
+        self.assertTrue(verify_answer(r"So \boxed{(3, \dfrac{\pi}{2})}", r"\left( 3, \frac{\pi}{2} \right)", "math_boxed"))
+        self.assertTrue(verify_answer(r"Result: \boxed{0.5}", r"\frac{1}{2}", "math_boxed"))
+        self.assertFalse(verify_answer(r"Result: \boxed{0.6}", r"\frac{1}{2}", "math_boxed"))
+
+        # 2. mcq10 (MMLU-Pro A-J)
+        self.assertTrue(verify_answer("Short reasoning.\nAnswer: I", "I", "mcq10"))
+        self.assertTrue(verify_answer("Therefore \\boxed{J}", "J", "mcq10"))
+        self.assertFalse(verify_answer("Answer: B", "I", "mcq10"))
+
+        # 3. python_exec (MBPP sandboxed unit tests + parallel batch)
+        spec = _json.dumps({"setup": "", "tests": ["assert add2(2, 3) == 5", "assert add2(-1, 1) == 0"]})
+        good = "Here is the code:\n```python\ndef add2(a, b):\n    return a + b\n```"
+        bad = "```python\ndef add2(a, b):\n    return a - b\n```"
+        res = verify_answers_batch([good, bad], [spec, spec], "python_exec")
+        self.assertEqual(res, [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

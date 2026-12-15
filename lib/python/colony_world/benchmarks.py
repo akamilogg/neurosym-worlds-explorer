@@ -12,13 +12,20 @@ synthetic families from `parasite_world.tasks`, and arbitrary custom `jsonl:<pat
   - `arc_challenge` : AI2 ARC-Challenge science MCQ (official train/validation/test; verifier='mcq')
   - `openbookqa`    : AI2 OpenBookQA science MCQ (official train/validation/test; verifier='mcq')
   - `commonsense_qa`: CommonsenseQA 5-way MCQ (train->life/holdout, validation->reserved; verifier='mcq')
+  - `math500`       : Hard competition MATH (HuggingFaceH4/MATH-500 test + deduped competition_math train; verifier='math_boxed')
+  - `mmlu_pro`      : TIGER-Lab/MMLU-Pro 10-way hard STEM/reasoning MCQ (strided across all 14 categories; verifier='mcq10')
+  - `mbpp`          : google-research-datasets/mbpp Python code generation (real sandboxed unit-test execution; verifier='python_exec')
   - `linear_cot`    : Multi-step linear evaluation with concise reasoning (verifier='number')
   - `C`             : 5-family direct-answer general safeguard (verifier='exact')
   - `jsonl:<path>`  : User-supplied JSONL with {prompt, answer, verifier?, max_new_tokens?}
 """
+import concurrent.futures
 import json
 import os
+import random
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -142,15 +149,99 @@ def _extract_number_from_tail(tail: str) -> str:
     return _normalize_number(nums[-1].rstrip(",")) if nums else ""
 
 
+def _normalize_latex_expr(expr: str) -> str:
+    """Canonicalize a MATH LaTeX answer string for symbolic/numeric equivalence."""
+    s = str(expr).strip()
+    if s.startswith("$") and s.endswith("$") and len(s) >= 2:
+        s = s[1:-1].strip()
+    s = s.replace("\\$", "").replace("\\%", "").replace("\\!", "")
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\displaystyle", "").replace("\\,", "").replace("\\;", "").replace("\\:", "").replace("\\ ", "")
+    s = s.replace("\\cdot", "*").replace("\\times", "*")
+    s = s.replace("^{\\circ}", "").replace("^\\circ", "").replace("\\circ", "")
+    # Unwrap simple \text{...} / \mathrm{...} / \mathbf{...}
+    s = re.sub(r"\\(?:text|mathrm|mathbf|textbf)\{([^}]*)\}", r"\1", s)
+    # Remove trailing sentence period or comma
+    s = s.rstrip(".,; ")
+    # Normalize \frac a b or \frac12 -> \frac{1}{2}
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*([0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    # Remove all remaining whitespace
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def _extract_python_code(text: str) -> str:
+    """Extract Python code from fenced code blocks or raw function definitions."""
+    s = text.strip()
+    m_py = re.findall(r"```(?:python|py)\s*\n(.*?)```", s, flags=re.DOTALL | re.IGNORECASE)
+    if m_py:
+        return m_py[-1].strip()
+    m_any = re.findall(r"```\s*\n(.*?)```", s, flags=re.DOTALL)
+    if m_any:
+        return m_any[-1].strip()
+    idx = s.find("def ")
+    if idx >= 0:
+        # Include any preceding `import ` / `from ` lines immediately before `def `
+        prefix_lines = []
+        for ln in s[:idx].splitlines():
+            ls = ln.strip()
+            if ls.startswith(("import ", "from ")):
+                prefix_lines.append(ln)
+        return ("\n".join(prefix_lines) + "\n" if prefix_lines else "") + s[idx:].strip()
+    return s
+
+
+def _run_python_tests(code: str, spec_json: str, timeout_s: float = 2.0) -> bool:
+    """Execute generated Python code against MBPP unit tests in an isolated subprocess."""
+    if not code or len(code) > 20000:
+        return False
+    try:
+        spec = json.loads(spec_json)
+    except Exception:
+        return False
+    setup = str(spec.get("setup", "") or "")
+    tests = [str(t) for t in spec.get("tests", []) if str(t).strip()]
+    if not tests:
+        return False
+    script = f"{setup}\n{code}\n" + "\n".join(tests) + "\n"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def extract_answer(text: str, verifier: str = "number") -> str:
-    """Task-agnostic answer extractor supporting 'exact', 'number', 'boxed' and 'mcq'.
+    """Task-agnostic answer extractor supporting 'exact', 'number', 'boxed', 'math_boxed', 'mcq', 'mcq10', 'python_exec'.
 
     'boxed' (standard math protocol): the evaluated fraction or last number inside the last \\boxed{...};
     without a \\boxed{}, falls back to the 'number' rule.
+    'math_boxed': full symbolic/numeric LaTeX extraction from \\boxed{...} for competition MATH.
+    'mcq10': 10-way multiple choice (A-J) for MMLU-Pro.
+    'python_exec': extracts Python code block for MBPP unit-test execution.
     """
     s = text.strip()
     if verifier == "exact":
         return s
+    if verifier == "python_exec":
+        return _extract_python_code(s)
+    if verifier == "math_boxed":
+        b = boxed(s)
+        if b is None:
+            m_lines = re.findall(r"Answer\s*:\s*([^\n]+)", s, flags=re.IGNORECASE)
+            if m_lines:
+                b = m_lines[-1].strip()
+            else:
+                return extract_answer(s, "number")
+        if "=" in b and "," not in b and "(" not in b:
+            b = b.rsplit("=", 1)[1].strip()
+        return _normalize_latex_expr(b)
     if verifier == "boxed":
         b = boxed(s)
         if b is None:
@@ -166,6 +257,26 @@ def extract_answer(text: str, verifier: str = "number") -> str:
             return fv
         nums = re.findall(_NUM_PAT, b)
         return _normalize_number(nums[-1].rstrip(",")) if nums else ""
+    if verifier == "mcq10":
+        b = boxed(s)
+        if b is not None:
+            mb = re.match(r"^\s*\(?([A-Ja-j])\)?\s*$", b.strip())
+            if mb:
+                return mb.group(1).upper()
+        m_lines = re.findall(r"Answer\s*:\s*([^\n]+)", s, flags=re.IGNORECASE)
+        if m_lines:
+            tail = m_lines[-1].strip()
+            m_lead = re.match(r"^\(?([A-Ja-j])\)?(?=\s|$|[.,:;!?)\]])", tail)
+            if m_lead:
+                return m_lead.group(1).upper()
+            m_paren = re.findall(r"(?<![A-Za-z0-9])\(([A-Ja-j])\)(?![A-Za-z0-9])", tail)
+            if m_paren:
+                return m_paren[-1].upper()
+            m_line_uc = re.findall(r"\b([A-J])\b", tail)
+            if m_line_uc:
+                return m_line_uc[-1].upper()
+        m2 = re.findall(r"\b([A-J])\b", s)
+        return m2[-1].upper() if m2 else ""
     if verifier == "mcq":
         # Check `Answer: ...` lines first, requiring a non-word boundary after the choice letter/digit
         # so `Answer: Because A` never grabs `B` from `Because`!
@@ -199,13 +310,47 @@ def extract_answer(text: str, verifier: str = "number") -> str:
 
 
 def verify_answer(text: str, gold: str, verifier: str = "number") -> bool:
+    if verifier == "python_exec":
+        code = extract_answer(text, verifier="python_exec")
+        return _run_python_tests(code, str(gold))
     pred = extract_answer(text, verifier=verifier)
+    if verifier == "math_boxed":
+        if not pred:
+            return False
+        gn = _normalize_latex_expr(str(gold))
+        if pred == gn:
+            return True
+        # Try numeric / rational equivalence
+        pf = _eval_fraction_str(pred)
+        gf = _eval_fraction_str(gn)
+        if pf is not None and gf is not None and pf == gf:
+            return True
+        try:
+            pv = float(pf if pf is not None else pred.replace(",", ""))
+            gv = float(gf if gf is not None else gn.replace(",", ""))
+            if abs(pv - gv) <= 1e-5 * max(1.0, abs(gv)):
+                return True
+        except ValueError:
+            pass
+        return False
     if verifier in ("number", "boxed"):
         return pred != "" and pred == _normalize_number(str(gold))
+    if verifier == "mcq10":
+        g = str(gold).strip().upper()
+        return pred != "" and pred == g
     if verifier == "mcq":
         g = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(str(gold).strip().upper(), str(gold).strip().upper())
         return pred != "" and pred == g
     return pred == str(gold).strip()
+
+
+def verify_answers_batch(texts: list, golds: list, verifier: str = "number", max_workers: int = 12) -> list:
+    """Fast batch verifier — parallelizes `python_exec` subprocess checks across threads."""
+    if verifier != "python_exec" or len(texts) <= 4:
+        return [bool(verify_answer(t, g, verifier)) for t, g in zip(texts, golds)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(verify_answer, t, g, verifier) for t, g in zip(texts, golds)]
+        return [bool(f.result()) for f in futs]
 
 
 def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
@@ -268,6 +413,104 @@ def _fetch_hf_rows(dataset: str, config: str, split: str, n_rows: int) -> list:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     return rows[:n_rows]
+
+
+def _fetch_hf_rows_strided(dataset: str, config: str, split: str, offsets: list, per_offset: int) -> list:
+    """Fetch `per_offset` rows at each offset in `offsets` (for category-sorted datasets like MMLU-Pro)."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tag = f"{len(offsets)}x{per_offset}_{offsets[0]}_{offsets[-1]}"
+    cache_path = CACHE_DIR / f"{dataset.replace('/', '_')}__{config}__{split}__strided_{tag}.jsonl"
+    if cache_path.exists():
+        rows = [json.loads(line) for line in open(cache_path, encoding="utf-8") if line.strip()]
+        if rows:
+            return rows
+    rows = []
+    for off in offsets:
+        got = 0
+        cur_off = int(off)
+        while got < per_offset:
+            length = min(100, per_offset - got)
+            resp = None
+            for attempt in range(8):
+                resp = requests.get(
+                    "https://datasets-server.huggingface.co/rows",
+                    params=dict(dataset=dataset, config=config, split=split, offset=cur_off, length=length),
+                    timeout=30,
+                )
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    break
+                retry_after = resp.headers.get("Retry-After")
+                wait_s = float(retry_after) if (retry_after and retry_after.replace(".", "", 1).isdigit()) else min(60.0, 2.0 * (2 ** attempt))
+                time.sleep(max(1.0, wait_s))
+            resp.raise_for_status()
+            batch = resp.json().get("rows", [])
+            if not batch:
+                break
+            rows.extend(item["row"] for item in batch)
+            got += len(batch)
+            cur_off += len(batch)
+            if len(batch) < length:
+                break
+            time.sleep(0.25)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return rows
+
+
+def _format_math500_row(row: dict, idx: int, bench: str = "math500") -> dict:
+    ans = row.get("answer")
+    if ans is None:
+        ans = boxed(str(row.get("solution", ""))) or ""
+    prompt = f"{row['problem'].strip()}\n{STANDARD_MATH_SUFFIX}"
+    return dict(
+        id=f"{bench}/{row.get('unique_id', idx)}",
+        benchmark=bench,
+        prompt=prompt,
+        answer=str(ans).strip(),
+        verifier="math_boxed",
+        max_new_tokens=STANDARD_MATH_MAX_NEW,
+        meta=dict(level=row.get("level", ""), subject=row.get("subject", row.get("type", ""))),
+    )
+
+
+def _format_mmlu_pro_row(row: dict, idx: int) -> dict:
+    letters = "ABCDEFGHIJ"
+    opts = list(row.get("options", []))[:10]
+    choices_str = "\n".join(f"{letters[i]}) {tx}" for i, tx in enumerate(opts))
+    ans = str(row.get("answer", "")).strip().upper()
+    if not ans and row.get("answer_index") is not None:
+        ans = letters[int(row["answer_index"])]
+    prompt = f"Question: {row['question'].strip()}\n{choices_str}\n{CONCISE_MCQ_SUFFIX}"
+    return dict(
+        id=f"mmlu_pro/{row.get('question_id', idx)}",
+        benchmark="mmlu_pro",
+        prompt=prompt,
+        answer=ans,
+        verifier="mcq10",
+        max_new_tokens=192,
+        meta=dict(category=row.get("category", "")),
+    )
+
+
+def _format_mbpp_row(row: dict, idx: int) -> dict:
+    tests = list(row.get("test_list", []))
+    ex_test = tests[0] if tests else ""
+    prompt = (
+        f"Write a self-contained Python function to solve the following task.\n"
+        f"Task: {row['text'].strip()}\n"
+        f"Example test:\n{ex_test}\n"
+        f"Provide only valid Python code inside a ```python ... ``` block."
+    )
+    spec = json.dumps(dict(setup=row.get("test_setup_code", ""), tests=tests), ensure_ascii=False)
+    return dict(
+        id=f"mbpp/{row.get('task_id', idx)}",
+        benchmark="mbpp",
+        prompt=prompt,
+        answer=spec,
+        verifier="python_exec",
+        max_new_tokens=384,
+    )
 
 
 def _format_arc_row(row: dict, idx: int, bench: str) -> dict:
@@ -545,6 +788,54 @@ def load_benchmark(name: str, n_life: int = 200, n_holdout: int = 48, n_reserved
         holdout = [_format_commonsense_qa_row(r, h0 + i) for i, r in enumerate(hold_rows)]
         reserved = [_format_commonsense_qa_row(r, i) for i, r in enumerate(val_rows[:n_reserved])]
         return dict(name=name, verifier="mcq", max_new_tokens=128, life=life, holdout=holdout, reserved=reserved)
+
+    if name == "math500":
+        # Official HuggingFaceH4/MATH-500 (500 test) + strictly deduplicated competition_math train!
+        test_rows = _fetch_hf_rows("HuggingFaceH4/MATH-500", "default", "test", max(500, n_reserved))
+        reserved = [_format_math500_row(r, i, "math500") for i, r in enumerate(test_rows[:n_reserved])]
+        test_norm = {re.sub(r"\s+", " ", r["problem"].strip()) for r in test_rows}
+        need_train = max(n_life, (holdout_offset if holdout_offset >= 0 else n_life) + n_holdout)
+        # Fetch strided across competition_math train (which is sorted by subject!) so all 7 math subjects are covered
+        n_fetch = max(need_train + 200, 1200)
+        offsets = [i * 1000 for i in range(12)]
+        raw_train = _fetch_hf_rows_strided("qwedsacf/competition_math", "default", "train", offsets, max(100, (n_fetch + 11) // 12))
+        rng = random.Random(42)
+        rng.shuffle(raw_train)
+        clean_train = []
+        for idx, r in enumerate(raw_train):
+            pn = re.sub(r"\s+", " ", r["problem"].strip())
+            if pn in test_norm:
+                continue
+            item = _format_math500_row(r, idx, "math500")
+            if item["answer"]:
+                clean_train.append(item)
+        life, holdout, _ = _split_train_holdout(clean_train, n_life, n_holdout, holdout_offset)
+        return dict(name=name, verifier="math_boxed", max_new_tokens=STANDARD_MATH_MAX_NEW,
+                    life=life, holdout=holdout, reserved=reserved)
+
+    if name == "mmlu_pro":
+        # Strided across all 12,032 rows of TIGER-Lab/MMLU-Pro so all 14 STEM/reasoning categories are represented!
+        offsets = [i * 1000 for i in range(12)]
+        all_rows = _fetch_hf_rows_strided("TIGER-Lab/MMLU-Pro", "default", "test", offsets, 100)
+        rng = random.Random(42)
+        rng.shuffle(all_rows)
+        items = [_format_mmlu_pro_row(r, i) for i, r in enumerate(all_rows)]
+        res_block = max(500, n_reserved)
+        reserved = items[:n_reserved]
+        train_pool = items[res_block:]
+        life, holdout, _ = _split_train_holdout(train_pool, n_life, n_holdout, holdout_offset)
+        return dict(name=name, verifier="mcq10", max_new_tokens=192, life=life, holdout=holdout, reserved=reserved)
+
+    if name == "mbpp":
+        # Official google-research-datasets/mbpp (full): 374 train + 500 test, verified by real Python execution!
+        need_train = max(n_life, (holdout_offset if holdout_offset >= 0 else n_life) + n_holdout)
+        train_rows = _fetch_hf_rows("google-research-datasets/mbpp", "full", "train", min(374, need_train))
+        test_rows = _fetch_hf_rows("google-research-datasets/mbpp", "full", "test", min(500, n_reserved))
+        life_rows, hold_rows, h0 = _split_train_holdout(train_rows, min(n_life, len(train_rows)), n_holdout, holdout_offset)
+        life = [_format_mbpp_row(r, i) for i, r in enumerate(life_rows)]
+        holdout = [_format_mbpp_row(r, h0 + i) for i, r in enumerate(hold_rows)]
+        reserved = [_format_mbpp_row(r, i) for i, r in enumerate(test_rows[:n_reserved])]
+        return dict(name=name, verifier="python_exec", max_new_tokens=384, life=life, holdout=holdout, reserved=reserved)
 
     if name == "linear_cot":
         def wrap(ts):
