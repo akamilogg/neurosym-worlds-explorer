@@ -51,7 +51,7 @@ def _rpc_unregister(worker, cids):
     return removed
 
 
-def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12):
+def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False):
     """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptTap
     if layer_idx is None:
@@ -59,7 +59,9 @@ def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12):
             GLOBAL_VLLM_BRIDGE.concept_tap.clear()
         GLOBAL_VLLM_BRIDGE.concept_tap = None
         return False
-    GLOBAL_VLLM_BRIDGE.concept_tap = ConceptTap(layer_idx, chunk_size=int(chunk_size))
+    GLOBAL_VLLM_BRIDGE.concept_tap = ConceptTap(
+        layer_idx, chunk_size=int(chunk_size), capture_prompt_end=bool(capture_prompt_end)
+    )
     return True
 
 
@@ -196,17 +198,17 @@ class ColonyVLLMEngine:
             self._registered.discard(c)
         return n
 
-    def enable_concept_tap(self, layer_idx, chunk_size: int = 12):
+    def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False):
         """Enable zero-extra-pass chunked residual capture at `layer_idx` (`int` or `list[int]`) in vLLM worker."""
         self.acquire()
         arg = [int(x) for x in layer_idx] if isinstance(layer_idx, (list, tuple, set)) else int(layer_idx)
-        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size)))
+        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size), bool(capture_prompt_end)))
 
     def disable_concept_tap(self):
         """Disable concept tap and release any buffered concept tensors."""
         if self.llm is None:
             return False
-        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(None, 12))
+        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(None, 12, False))
 
     def generate_routed(
         self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0, eos_id=None,

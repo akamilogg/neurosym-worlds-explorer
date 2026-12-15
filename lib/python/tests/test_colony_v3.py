@@ -662,6 +662,129 @@ class TestColonyV3(unittest.TestCase):
             self.assertEqual(len(loaded.organ2_paths), 1)
             self.assertTrue((loaded.organ2_paths[0][1] / "weights.safetensors").exists())
 
+    def test_10_triton_sram_kernels_and_beat0_concept_tap(self):
+        """Verify Beat-0 GPU slot-pool ConceptTap, Philox SRAM linear ES, and SRAM multi-agent Key-Query parity."""
+        from colony_serving.vllm_plugin import ConceptTap
+        from colony_world.v3.critic_organ import (
+            CriticOrganConfig,
+            DIM_COMMIT,
+            DIM_SINGLE,
+            LivingCriticColony,
+            LivingSubOrganNet,
+            fit_passing_manifold,
+        )
+        from colony_world.v3.triton_ops import (
+            triton_sram_multiagent_eval,
+            triton_sram_seed_grad_reduce,
+            triton_sram_seed_linear_eval,
+            triton_sram_seed_materialize_one,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # 1. Beat 0 + GPU Triton slot-pool ConceptTap on 5-token MCQ, 1-token MCQ, and 13-token CoT
+        tap = ConceptTap([14, 27], chunk_size=6, capture_prompt_end=True)
+        # Prefill step with 2 requests (r_mcq5 len 4, r_mcq1 len 3)
+        meta_pre = ColonyBatchMetadata(
+            token_colony_ids=[None] * 7,
+            token_req_ids=["r_mcq5"] * 4 + ["r_mcq1"] * 3,
+            token_active=torch.ones(7, dtype=torch.bool, device=dev),
+            token_f_scales=torch.zeros(7, device=dev),
+            req_is_decode={"r_mcq5": False, "r_mcq1": False},
+            req_last_tok_idx={"r_mcq5": 3, "r_mcq1": 6},
+            all_active=True,
+        )
+        h_pre = torch.arange(7, device=dev, dtype=torch.float16)[:, None].expand(7, 16).contiguous()
+        tap.record(meta_pre, h_pre, layer_i=14)
+        tap.record(meta_pre, h_pre * 10.0, layer_i=27)
+
+        # Decode 5 tokens for r_mcq5 (values 10, 20, 30, 40, 50 -> mean 30) and 1 token for r_mcq1 (value 77)
+        for step in range(5):
+            rids = ["r_mcq5", "r_mcq1"] if step == 0 else ["r_mcq5"]
+            meta_dec = ColonyBatchMetadata(
+                token_colony_ids=[None] * len(rids),
+                token_req_ids=rids,
+                token_active=torch.ones(len(rids), dtype=torch.bool, device=dev),
+                token_f_scales=torch.zeros(len(rids), device=dev),
+                req_is_decode={r: True for r in rids},
+                req_last_tok_idx={r: i for i, r in enumerate(rids)},
+                all_active=True,
+            )
+            vals = [float(10 * (step + 1)), 77.0] if step == 0 else [float(10 * (step + 1))]
+            h_dec = torch.tensor(vals, device=dev, dtype=torch.float16)[:, None].expand(len(rids), 16).contiguous()
+            tap.record(meta_dec, h_dec, layer_i=14)
+            tap.record(meta_dec, h_dec * 2.0, layer_i=27)
+
+        popped = tap.pop(["r_mcq5", "r_mcq1"])
+        # r_mcq5: Beat 0 = 3.0, Beat 1 = mean(10..50) = 30.0 -> K = 2 beats!
+        self.assertEqual(tuple(popped["r_mcq5"][14].shape), (2, 16))
+        self.assertAlmostEqual(float(popped["r_mcq5"][14][0, 0].item()), 3.0, places=2)
+        self.assertAlmostEqual(float(popped["r_mcq5"][14][1, 0].item()), 30.0, places=2)
+        self.assertAlmostEqual(float(popped["r_mcq5"][27][0, 0].item()), 30.0, places=2)
+        self.assertAlmostEqual(float(popped["r_mcq5"][27][1, 0].item()), 60.0, places=2)
+        # r_mcq1: Beat 0 = 6.0, Beat 1 = 77.0 -> NEVER merged into Beat 0!
+        self.assertEqual(tuple(popped["r_mcq1"][14].shape), (2, 16))
+        self.assertAlmostEqual(float(popped["r_mcq1"][14][0, 0].item()), 6.0, places=2)
+        self.assertAlmostEqual(float(popped["r_mcq1"][14][1, 0].item()), 77.0, places=2)
+
+        # 2. Philox SRAM linear eval + materialize_one + grad_reduce exact parity
+        torch.manual_seed(123)
+        B, D, W_half = 96, 82, 16
+        X = torch.randn(B, D, device=dev)
+        th = torch.randn(D + 2, device=dev) * 0.5
+        sig, seed = 0.14, 777123
+        sc, mar, l2m = triton_sram_seed_linear_eval(X, th, sig, seed, W_half)
+        pop_rec = torch.stack(
+            [triton_sram_seed_materialize_one(th, sig, seed, wi, W_half) for wi in range(2 * W_half)],
+            dim=0,
+        )
+        sc_ref = pop_rec[:, :D] @ X.T + pop_rec[:, D:D + 1]
+        mar_ref = torch.nn.functional.softplus(pop_rec[:, D + 1])
+        l2_ref = pop_rec.pow(2).mean(dim=1)
+        self.assertLess(float((sc - sc_ref).abs().max().item()), 1e-4)
+        self.assertLess(float((mar - mar_ref).abs().max().item()), 1e-4)
+        self.assertLess(float((l2m - l2_ref).abs().max().item()), 1e-4)
+
+        # Verify grad_reduce matches exact Philox eps reconstructed from (pop_pos - pop_neg) / (2 * sig) (when unclamped)
+        th_small = torch.zeros(D + 2, device=dev)
+        eps_rec = torch.stack(
+            [triton_sram_seed_materialize_one(th_small, 0.05, seed, wi, W_half) / 0.05 for wi in range(W_half)],
+            dim=0,
+        )
+        diffs = torch.randn(W_half, device=dev)
+        g_tri = triton_sram_seed_grad_reduce(diffs, seed, D + 2, 1.0 / float(W_half))
+        g_ref = (diffs[:, None] * eps_rec).mean(dim=0)
+        self.assertLess(float((g_tri - g_ref).abs().max().item()), 1e-4)
+
+        # 3. SRAM-resident Multi-Agent Key-Query kernel vs eager PyTorch exact parity
+        net = LivingSubOrganNet(in_dim=82, n_agents=16, h_dim=8, k_dim=4, m_dim=6)
+        pop_ma = net.init_dna(W=16, seed=99, device=str(dev))
+        sc_tri, m_tri = net.forward_worlds(pop_ma, X, use_triton=True)
+        sc_eag, m_eag = net.forward_worlds(pop_ma, X, use_triton=False)
+        self.assertLess(float((sc_tri - sc_eag).abs().max().item()), 1e-3)
+        self.assertLess(float((m_tri - m_eag).abs().max().item()), 1e-5)
+
+        # 4. End-to-end evolve() with commit_valid_mask + warm_start for BOTH lean and multi_agent
+        pass_c = [torch.randn(4, 16) for _ in range(8)]
+        man = fit_passing_manifold(pass_c, concept_dim=8)
+        Xs = torch.randn(40, DIM_SINGLE)
+        yf = torch.zeros(40, dtype=torch.bool)
+        yf[:12] = True
+        Xs[:12, 2] += 2.5
+        Xcm = torch.randn(40, 4, DIM_COMMIT)
+        yok = torch.zeros(40, 4, dtype=torch.bool)
+        yok[12:, 0] = True
+        yok[:12, 1] = True
+        Xcm[:12, 1, 60] += 2.5
+        cm_mask = torch.zeros(40, dtype=torch.bool)
+        cm_mask[:22] = True
+        for mode in ("lean", "multi_agent"):
+            col = LivingCriticColony(man, cfg=CriticOrganConfig(arch_mode=mode, n_agents=16, w_evo=16, gens=12))
+            st1 = col.evolve(Xs, yf, Xcm, yok, commit_valid_mask=cm_mask, device=str(dev))
+            self.assertGreater(st1["train_trigger_auroc"], 0.75)
+            st2 = col.evolve(Xs, yf, Xcm, yok, commit_valid_mask=cm_mask, warm_start=True, keep_norm_stats=True, device=str(dev))
+            self.assertGreater(st2["train_trigger_auroc"], 0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

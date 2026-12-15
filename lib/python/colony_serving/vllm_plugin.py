@@ -985,12 +985,23 @@ class VLLMHTTPProxyEngine:
 class ConceptTap:
     """Optional zero-extra-pass read-only telemetry tap capturing chunk-pooled residual concepts per request.
 
-    Disabled (`None`) by default in production and Mode 1 serving (zero overhead). Supports both single-layer
-    (`layer_idx=26` -> `{rid: Tensor(K, D)}`) and multi-layer (`layer_idx=[20, 26]` -> `{rid: {20: Tensor, 26: Tensor}}`)
-    capture during the exact same vLLM forward pass!
+    Disabled (`None`) by default in production and Mode 1 serving (zero overhead). Supports:
+      - Single-layer (`layer_idx=26` -> `{rid: Tensor(K, D)}`) and multi-layer
+        (`layer_idx=[14, 27]` -> `{rid: {14: Tensor, 27: Tensor}}`) capture in the exact same vLLM pass.
+      - Single-launch GPU Triton slot-pool accumulation (`triton_concept_tap_accum`) with ZERO GPU->CPU
+        syncs on non-flushing decode steps (eliminates per-request Python `.add_()` loops!).
+      - Optional `capture_prompt_end=True` (Beat 0): captures the final prefill token (`req_last_tok_idx`)
+        as chunk 0 so even short 5-token MCQ responses yield `K >= 2` beats for Dream transitions & ColBERT!
     """
 
-    def __init__(self, layer_idx: Union[int, Sequence[int]], chunk_size: int = 12):
+    def __init__(
+        self,
+        layer_idx: Union[int, Sequence[int]],
+        chunk_size: int = 12,
+        *,
+        capture_prompt_end: bool = False,
+        initial_pool_cap: int = 256,
+    ):
         if isinstance(layer_idx, (list, tuple, set)):
             self.layer_indices = tuple(int(x) for x in layer_idx)
             self._multi = True
@@ -1000,74 +1011,198 @@ class ConceptTap:
         self.layer_idx = self.layer_indices[0]
         self.layer_set = set(self.layer_indices)
         self.chunk_size = max(1, int(chunk_size))
-        # layer_i -> (rid -> [sum_vec_f32_cpu, count, list_of_fp16_chunks])
-        self._by_layer: Dict[int, Dict[str, List[Any]]] = {li: {} for li in self.layer_indices}
-        self._acc = self._by_layer[self.layer_idx]  # Backward-compatible alias for single-layer inspection
+        self.capture_prompt_end = bool(capture_prompt_end)
+        self._init_cap = max(32, int(initial_pool_cap))
+        self._pools: Dict[int, Dict[str, Any]] = {li: self._new_layer_state() for li in self.layer_indices}
+        self._acc = self._pools[self.layer_idx]["chunks"]  # Backward-compatible alias
+
+    def _new_layer_state(self) -> Dict[str, Any]:
+        return dict(
+            sum_pool=None,          # GPU Tensor (cap, D) float32
+            cnt_pool=None,          # GPU Tensor (cap,) int32
+            rid_to_slot={},         # rid -> slot_idx
+            free_slots=[],          # LIFO reusable slot pool
+            py_cnt={},              # CPU shadow count (avoids GPU->CPU sync on non-flush steps!)
+            chunks={},              # rid -> List[Tensor(D,) fp16 cpu]
+            beat0={},               # rid -> Tensor(D,) fp16 cpu (optional final prompt token)
+        )
+
+    def _ensure_pool(self, st: Dict[str, Any], need_slots: int, D: int, device: torch.device) -> None:
+        # Allocate pools outside InferenceMode so `pop()` via collective_rpc can zero freed slots safely!
+        with torch.inference_mode(False), torch.no_grad():
+            if st["sum_pool"] is None:
+                cap = max(self._init_cap, 1 << (max(need_slots, 1) - 1).bit_length())
+                st["sum_pool"] = torch.zeros((cap, D), device=device, dtype=torch.float32)
+                st["cnt_pool"] = torch.zeros((cap,), device=device, dtype=torch.int32)
+                st["free_slots"] = list(range(cap - 1, -1, -1))
+                return
+            cur_cap = int(st["sum_pool"].shape[0])
+            if len(st["free_slots"]) >= need_slots:
+                return
+            new_cap = cur_cap
+            while (new_cap - cur_cap) + len(st["free_slots"]) < need_slots:
+                new_cap *= 2
+            new_sum = torch.zeros((new_cap, D), device=st["sum_pool"].device, dtype=torch.float32)
+            new_cnt = torch.zeros((new_cap,), device=st["cnt_pool"].device, dtype=torch.int32)
+            new_sum[:cur_cap].copy_(st["sum_pool"])
+            new_cnt[:cur_cap].copy_(st["cnt_pool"])
+            st["sum_pool"] = new_sum
+            st["cnt_pool"] = new_cnt
+            st["free_slots"].extend(range(new_cap - 1, cur_cap - 1, -1))
 
     def record(self, meta: ColonyBatchMetadata, h_flat: torch.Tensor, *, layer_i: Optional[int] = None) -> None:
         li = self.layer_idx if layer_i is None else int(layer_i)
-        acc = self._by_layer.get(li)
-        if acc is None:
+        st = self._pools.get(li)
+        if st is None:
             return
-        rids = meta.token_req_ids
+        n_rows = min(len(meta.token_req_ids), int(h_flat.shape[0]))
+        if n_rows <= 0:
+            return
         is_dec = meta.req_is_decode
-        idx_list: List[int] = []
+
+        # 1. Optional Beat 0: capture final prompt token once when prefill finishes (`req_last_tok_idx` & not decode)
+        if self.capture_prompt_end and meta.req_last_tok_idx:
+            b0_rows: List[int] = []
+            b0_rids: List[str] = []
+            beat0_map = st["beat0"]
+            for rid, idx in meta.req_last_tok_idx.items():
+                if rid != "__pad__" and (not is_dec.get(rid, False)) and rid not in beat0_map and 0 <= idx < n_rows:
+                    b0_rows.append(int(idx))
+                    b0_rids.append(rid)
+            if b0_rows:
+                idx_t = torch.tensor(b0_rows, device=h_flat.device, dtype=torch.long)
+                vecs_cpu = h_flat.index_select(0, idx_t).detach().to(torch.float16).cpu()
+                for j, rid in enumerate(b0_rids):
+                    beat0_map[rid] = vecs_cpu[j]
+
+        # 2. Gather active decode tokens (single pass in Python, zero GPU kernel launches inside loop!)
+        rids = meta.token_req_ids
+        row_list: List[int] = []
         rid_list: List[str] = []
-        n_rows = min(len(rids), int(h_flat.shape[0]))
+        new_count = 0
+        rid_to_slot = st["rid_to_slot"]
         for i in range(n_rows):
             rid = rids[i]
             if rid != "__pad__" and is_dec.get(rid, False):
-                idx_list.append(i)
+                row_list.append(i)
                 rid_list.append(rid)
-        if not idx_list:
+                if rid not in rid_to_slot:
+                    new_count += 1
+        if not row_list:
             return
-        idx_t = torch.tensor(idx_list, device=h_flat.device, dtype=torch.long)
-        rows_cpu = h_flat.index_select(0, idx_t).detach().float().cpu()
-        cs = self.chunk_size
-        for k, rid in enumerate(rid_list):
-            v = rows_cpu[k]
-            st = acc.get(rid)
-            if st is None:
-                st = [v.clone(), 1, []]
-                acc[rid] = st
-            else:
-                st[0].add_(v)
-                st[1] += 1
-            if st[1] >= cs:
-                st[2].append((st[0] / float(st[1])).to(torch.float16))
-                st[0].zero_()
-                st[1] = 0
 
-    def _pop_layer(self, acc: Dict[str, List[Any]], rids: Sequence[str]) -> Dict[str, Optional[torch.Tensor]]:
+        D = int(h_flat.shape[1])
+        self._ensure_pool(st, new_count, D, h_flat.device)
+        free_slots = st["free_slots"]
+        py_cnt = st["py_cnt"]
+        chunks_map = st["chunks"]
+        cs = self.chunk_size
+
+        slot_list: List[int] = []
+        ready_pos: List[int] = []
+        ready_rids: List[str] = []
+        for k, rid in enumerate(rid_list):
+            sl = rid_to_slot.get(rid)
+            if sl is None:
+                sl = free_slots.pop()
+                rid_to_slot[rid] = sl
+                py_cnt[rid] = 0
+                chunks_map[rid] = []
+            slot_list.append(sl)
+            c_new = py_cnt[rid] + 1
+            if c_new >= cs:
+                py_cnt[rid] = 0
+                ready_pos.append(k)
+                ready_rids.append(rid)
+            else:
+                py_cnt[rid] = c_new
+
+        from colony_world.v3.triton_ops import triton_concept_tap_accum
+
+        row_t = torch.tensor(row_list, device=h_flat.device, dtype=torch.long)
+        slot_t = torch.tensor(slot_list, device=h_flat.device, dtype=torch.long)
+        ready_vecs, _ = triton_concept_tap_accum(
+            h_flat.detach(), row_t, slot_t, st["sum_pool"], st["cnt_pool"], cs
+        )
+        # ZERO GPU->CPU sync on the `(chunk_size - 1) / chunk_size` steps where no chunk completes!
+        if ready_pos:
+            if len(ready_pos) == len(row_list):
+                flushed_cpu = ready_vecs.cpu()
+            else:
+                rp_t = torch.tensor(ready_pos, device=h_flat.device, dtype=torch.long)
+                flushed_cpu = ready_vecs.index_select(0, rp_t).cpu()
+            for j, rid in enumerate(ready_rids):
+                chunks_map[rid].append(flushed_cpu[j])
+
+    def _pop_layer(self, st: Dict[str, Any], rids: Sequence[str]) -> Dict[str, Optional[torch.Tensor]]:
         out: Dict[str, Optional[torch.Tensor]] = {}
         min_tail = max(2, self.chunk_size // 3)
+        rid_to_slot = st["rid_to_slot"]
+        py_cnt = st["py_cnt"]
+        chunks_map = st["chunks"]
+        beat0_map = st["beat0"]
+        free_slots = st["free_slots"]
+
+        all_keys = set(chunks_map.keys()) | set(beat0_map.keys())
         by_base: Dict[str, str] = {}
-        for k in list(acc.keys()):
+        for k in all_keys:
             by_base[k] = k
             if "-" in k:
                 by_base[k.rsplit("-", 1)[0]] = k
+
+        # Batch-copy any remaining partial tail sums in ONE GPU->CPU transfer!
+        tail_rids: List[Tuple[str, str, int, int]] = []  # (r_str, full_k, slot, cnt)
+        resolved: List[Tuple[str, Optional[str]]] = []
         for rid in rids:
             r_str = str(rid)
             full_k = by_base.get(r_str)
-            st = acc.pop(full_k, None) if full_k is not None else None
-            if st is None:
+            resolved.append((r_str, full_k))
+            if full_k is not None and full_k in rid_to_slot:
+                sl = rid_to_slot[full_k]
+                c = py_cnt.get(full_k, 0)
+                if c > 0:
+                    tail_rids.append((r_str, full_k, sl, c))
+
+        tail_cpu_map: Dict[str, torch.Tensor] = {}
+        if tail_rids and st["sum_pool"] is not None:
+            sl_list = [x[2] for x in tail_rids]
+            sl_t = torch.tensor(sl_list, device=st["sum_pool"].device, dtype=torch.long)
+            tails_cpu = st["sum_pool"].index_select(0, sl_t).cpu()
+            st["sum_pool"].index_fill_(0, sl_t, 0.0)
+            st["cnt_pool"].index_fill_(0, sl_t, 0)
+            for j, (_, full_k, _, _) in enumerate(tail_rids):
+                tail_cpu_map[full_k] = tails_cpu[j]
+
+        for r_str, full_k in resolved:
+            if full_k is None:
                 out[r_str] = None
                 continue
-            s_vec, cnt, chunks = st
-            if cnt > 0:
+            sl = rid_to_slot.pop(full_k, None)
+            cnt = py_cnt.pop(full_k, 0)
+            chunks = chunks_map.pop(full_k, [])
+            b0 = beat0_map.pop(full_k, None)
+            if sl is not None:
+                if cnt == 0 and st["sum_pool"] is not None:
+                    # Slot already zeroed on last flush
+                    pass
+                free_slots.append(sl)
+            if cnt > 0 and full_k in tail_cpu_map:
+                s_cpu = tail_cpu_map[full_k].float()
                 if cnt < min_tail and chunks:
                     w_prev = float(self.chunk_size)
-                    merged = (chunks[-1].float() * w_prev + s_vec) / (w_prev + float(cnt))
+                    merged = (chunks[-1].float() * w_prev + s_cpu) / (w_prev + float(cnt))
                     chunks[-1] = merged.to(torch.float16)
                 else:
-                    chunks.append((s_vec / float(cnt)).to(torch.float16))
+                    chunks.append((s_cpu / float(cnt)).to(torch.float16))
+            if b0 is not None:
+                chunks.insert(0, b0)
             out[r_str] = torch.stack(chunks, dim=0) if chunks else None
         return out
 
     def pop(self, rids: Sequence[str]) -> Dict[str, Any]:
         if not self._multi:
-            return self._pop_layer(self._by_layer[self.layer_idx], rids)
-        per_layer = {li: self._pop_layer(self._by_layer[li], rids) for li in self.layer_indices}
+            return self._pop_layer(self._pools[self.layer_idx], rids)
+        per_layer = {li: self._pop_layer(self._pools[li], rids) for li in self.layer_indices}
         out: Dict[str, Dict[int, Optional[torch.Tensor]]] = {}
         for rid in rids:
             r_str = str(rid)
@@ -1075,8 +1210,9 @@ class ConceptTap:
         return out
 
     def clear(self) -> None:
-        for acc in self._by_layer.values():
-            acc.clear()
+        for li in self.layer_indices:
+            self._pools[li] = self._new_layer_state()
+        self._acc = self._pools[self.layer_idx]["chunks"]
 
 
 class ColonyVLLMBridge:
