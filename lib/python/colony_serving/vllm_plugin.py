@@ -1000,6 +1000,7 @@ class ConceptTap:
         chunk_size: int = 12,
         *,
         capture_prompt_end: bool = False,
+        capture_prefill_chunks: bool = False,
         initial_pool_cap: int = 256,
     ):
         if isinstance(layer_idx, (list, tuple, set)):
@@ -1012,6 +1013,7 @@ class ConceptTap:
         self.layer_set = set(self.layer_indices)
         self.chunk_size = max(1, int(chunk_size))
         self.capture_prompt_end = bool(capture_prompt_end)
+        self.capture_prefill_chunks = bool(capture_prefill_chunks)
         self._init_cap = max(32, int(initial_pool_cap))
         self._pools: Dict[int, Dict[str, Any]] = {li: self._new_layer_state() for li in self.layer_indices}
         self._acc = self._pools[self.layer_idx]["chunks"]  # Backward-compatible alias
@@ -1025,6 +1027,8 @@ class ConceptTap:
             py_cnt={},              # CPU shadow count (avoids GPU->CPU sync on non-flush steps!)
             chunks={},              # rid -> List[Tensor(D,) fp16 cpu]
             beat0={},               # rid -> Tensor(D,) fp16 cpu (optional final prompt token)
+            prefill_pos={},         # rid -> int (cursor across chunked prefill when capture_prefill_chunks=True)
+            prefill_rem={},         # rid -> (sum_fp32_cpu (D,), cnt_int)
         )
 
     def _ensure_pool(self, st: Dict[str, Any], need_slots: int, D: int, device: torch.device) -> None:
@@ -1059,6 +1063,68 @@ class ConceptTap:
         if n_rows <= 0:
             return
         is_dec = meta.req_is_decode
+
+        # 1b. Optional Prefill Concept-Beat Capture (`capture_prefill_chunks=True`):
+        #     Reads `start_pos = prompt_len - 1` from `parse_colony_request_id(rid)`, captures Beat 0 at `start_pos`,
+        #     and pools tokens at `pos > start_pos` into exact `chunk_size` concept beats (1-to-1 aligned with student!).
+        if self.capture_prefill_chunks:
+            rids_pf = meta.token_req_ids
+            pf_pos = st["prefill_pos"]
+            pf_rem = st["prefill_rem"]
+            chunks_map = st["chunks"]
+            beat0_map = st["beat0"]
+            cs = self.chunk_size
+            # Group contiguous prefill spans per request
+            i_cur = 0
+            while i_cur < n_rows:
+                rid = rids_pf[i_cur]
+                j_cur = i_cur + 1
+                while j_cur < n_rows and rids_pf[j_cur] == rid:
+                    j_cur += 1
+                if rid != "__pad__" and (not is_dec.get(rid, False)):
+                    parsed = parse_colony_request_id(rid)
+                    st_pos = int(parsed[2]) if parsed is not None else 0
+                    p0 = pf_pos.get(rid, 0)
+                    span_len = j_cur - i_cur
+                    p1 = p0 + span_len
+                    pf_pos[rid] = p1
+                    if self.capture_prompt_end and rid not in beat0_map and p0 <= st_pos < p1:
+                        beat0_map[rid] = h_flat[i_cur + (st_pos - p0)].detach().to(torch.float16).cpu()
+                    gen_start_local = max(0, (st_pos + 1) - p0)
+                    if gen_start_local < span_len:
+                        h_gen = h_flat[i_cur + gen_start_local:j_cur].detach()
+                        rem_sum, rem_cnt = pf_rem.pop(rid, (None, 0))
+                        ch_list = chunks_map.setdefault(rid, [])
+                        off = 0
+                        n_g = int(h_gen.shape[0])
+                        if rem_cnt > 0 and rem_sum is not None:
+                            need = cs - rem_cnt
+                            take = min(need, n_g)
+                            rem_sum = rem_sum + h_gen[:take].float().sum(dim=0).cpu()
+                            rem_cnt += take
+                            off += take
+                            if rem_cnt == cs:
+                                ch_list.append((rem_sum / float(cs)).to(torch.float16))
+                                rem_sum, rem_cnt = None, 0
+                        rem_g = n_g - off
+                        n_full = rem_g // cs
+                        if n_full > 0:
+                            pooled = h_gen[off:off + n_full * cs].float().view(n_full, cs, -1).mean(dim=1).to(torch.float16).cpu()
+                            for c_i in range(n_full):
+                                ch_list.append(pooled[c_i])
+                            off += n_full * cs
+                        if off < n_g:
+                            tail_sum = h_gen[off:].float().sum(dim=0).cpu()
+                            tail_cnt = n_g - off
+                            if rem_sum is not None:
+                                rem_sum = rem_sum + tail_sum
+                                rem_cnt += tail_cnt
+                            else:
+                                rem_sum, rem_cnt = tail_sum, tail_cnt
+                        if rem_cnt > 0 and rem_sum is not None:
+                            pf_rem[rid] = (rem_sum, rem_cnt)
+                i_cur = j_cur
+            return
 
         # 1. Optional Beat 0: capture final prompt token once when prefill finishes (`req_last_tok_idx` & not decode)
         if self.capture_prompt_end and meta.req_last_tok_idx:
@@ -1143,7 +1209,7 @@ class ConceptTap:
         beat0_map = st["beat0"]
         free_slots = st["free_slots"]
 
-        all_keys = set(chunks_map.keys()) | set(beat0_map.keys())
+        all_keys = set(chunks_map.keys()) | set(beat0_map.keys()) | set(st["prefill_rem"].keys())
         by_base: Dict[str, str] = {}
         for k in all_keys:
             by_base[k] = k
@@ -1181,6 +1247,16 @@ class ConceptTap:
             cnt = py_cnt.pop(full_k, 0)
             chunks = chunks_map.pop(full_k, [])
             b0 = beat0_map.pop(full_k, None)
+            st["prefill_pos"].pop(full_k, None)
+            pf_tail = st["prefill_rem"].pop(full_k, None)
+            if pf_tail is not None:
+                p_sum, p_cnt = pf_tail
+                if p_cnt > 0:
+                    if p_cnt < min_tail and chunks:
+                        w_prev = float(self.chunk_size)
+                        chunks[-1] = ((chunks[-1].float() * w_prev + p_sum.float()) / (w_prev + float(p_cnt))).to(torch.float16)
+                    else:
+                        chunks.append((p_sum.float() / float(p_cnt)).to(torch.float16))
             if sl is not None:
                 if cnt == 0 and st["sum_pool"] is not None:
                     # Slot already zeroed on last flush

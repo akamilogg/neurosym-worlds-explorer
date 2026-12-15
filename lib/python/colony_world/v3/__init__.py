@@ -1,5 +1,6 @@
 """Colony Physics v3: Living SSM-Graph Symbiont on the Host Residual Stream (Mode 2)."""
 from .colony_v3 import ColonyNetV3, effective_rank, mean_pairwise_cosine
+from .concept_bridge_retina import ConceptBridgeRetina, D_SLOT_BRIDGE, cross_model_concept_metrics
 from .config import ColonyV3Config
 from .contrastive_retina import (
     D_SLOT_E1,
@@ -63,6 +64,7 @@ from .seed_code_colony import (
     SeedCodeColonyConfig,
     SeedCodeSymbiontColony,
 )
+from .teacher_beat_retina import D_SLOT_7B, TeacherBeatRetina
 from .tracer import trace_residual_steps
 
 __all__ = [
@@ -72,13 +74,17 @@ __all__ = [
     "CriticOrganConfig",
     "D_GLOB_COMMIT",
     "D_GLOB_SINGLE",
+    "ConceptBridgeRetina",
     "ContrastiveSensoryRetina",
     "D_SLOT",
+    "D_SLOT_7B",
+    "D_SLOT_BRIDGE",
     "D_SLOT_E1",
     "MultilayerContrastiveRetina",
     "PCAManifoldRetina",
     "RETINA_REGISTRY",
     "SensoryRetina",
+    "TeacherBeatRetina",
     "build_e1_domain_tensors_eval",
     "build_e1_domain_tensors_oof",
     "load_retina_state",

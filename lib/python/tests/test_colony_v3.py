@@ -1236,6 +1236,113 @@ class TestColonyV3(unittest.TestCase):
             finally:
                 RETINA_REGISTRY.pop("custom_test_v1", None)
 
+    def test_16_teacher_beat_retina_plugin(self):
+        """Verify `TeacherBeatRetina` (`teacher_beat_v1`) raw-d_model fit, localization t*, and registry roundtrip."""
+        from colony_world.v3 import D_SLOT_7B, RETINA_REGISTRY, TeacherBeatRetina, load_retina_state
+
+        self.assertIn("teacher_beat_v1", RETINA_REGISTRY)
+        torch.manual_seed(31)
+        layers = [14, 18, 22]
+        Q, D_raw, K = 16, 48, 8
+        raw_tr = {li: [torch.randn(K, D_raw) for _ in range(Q)] for li in layers}
+        # Plant a strong derailment spike at generated beat index 3 (tensor idx 4) on failing traces!
+        yf = torch.tensor([(i % 2 == 0) for i in range(Q)], dtype=torch.bool)
+        bn, bd, bp = [], [], []
+        for i in range(Q):
+            d_v = torch.zeros(K - 1)
+            if bool(yf[i].item()):
+                for li in layers:
+                    raw_tr[li][i][4, :8] += 4.0
+                d_v[3] = 5.0
+            bn.append(d_v + 0.5)
+            bd.append(d_v)
+            bp.append(d_v * 1.5)
+        ret = TeacherBeatRetina(layers, lam_beat=5.0, lam_seq=5.0).fit(
+            raw_tr, bn, bd, bp, yf, torch.zeros(Q, dtype=torch.long),
+        )
+        # Roundtrip via RETINA_REGISTRY
+        ret2 = load_retina_state(ret.state_dict(active_layers=[14, 18, 22]))
+        self.assertEqual(ret2.retina_type, "teacher_beat_v1")
+        self.assertEqual(ret2.d_slot, D_SLOT_7B)
+
+        # Must localize the planted derailment spike exactly at beat index 3!
+        sample = {li: raw_tr[li][0] for li in layers}
+        t_star, t_cut, pk, _ = ret2.localize_derailment_beat(sample, chunk_size=6, rollback_beats=1)
+        self.assertEqual(t_star, 3)
+        self.assertEqual(t_cut, 12)  # (3 - 1) * 6
+        self.assertGreater(pk, 1.0)
+        xs, xg = ret2.extract_single(torch.randn(10, 3), sample, max_tokens=128)
+        self.assertEqual(tuple(xs.shape), (len(layers) * 4, D_SLOT_7B))
+
+    def test_17_concept_bridge_retina_and_prefill_tap(self):
+        """Verify `ConceptBridgeRetina` (`concept_bridge_7b_v1`) cross-model alignment & `ConceptTap` prefill chunks."""
+        from colony_serving.vllm_plugin import ColonyBatchMetadata, ConceptTap, encode_colony_request_id
+        from colony_world.v3 import (
+            ConceptBridgeRetina,
+            D_SLOT_BRIDGE,
+            RETINA_REGISTRY,
+            cross_model_concept_metrics,
+            load_retina_state,
+        )
+
+        self.assertIn("concept_bridge_7b_v1", RETINA_REGISTRY)
+        torch.manual_seed(71)
+        layers = [14, 18, 22]
+        Q, D15, D7, K = 24, 32, 64, 8
+        # True shared latent conceptual dynamics linearly embedded into 1.5B (32-dim) and 7B (64-dim)!
+        A15 = torch.randn(12, D15)
+        A7 = torch.randn(12, D7)
+        raw15 = {li: [] for li in layers}
+        raw7 = {li: [] for li in layers}
+        yf = torch.tensor([(i % 2 == 1) for i in range(Q)], dtype=torch.bool)
+        for i in range(Q):
+            lat = torch.randn(K, 12)
+            for li in layers:
+                h15 = lat @ A15 + 0.05 * torch.randn(K, D15)
+                h7 = lat @ A7 + 0.05 * torch.randn(K, D7)
+                if bool(yf[i].item()):
+                    h7[4:] += 2.0 * torch.randn(K - 4, D7)  # conceptual divergence on failing traces!
+                raw15[li].append(h15)
+                raw7[li].append(h7)
+
+        br = ConceptBridgeRetina(layers, concept_dim=12, lam_bridge=1.0, lam_dream=1.0, lam_probe=5.0).fit(
+            raw15, raw7, yf, torch.zeros(Q, dtype=torch.long),
+        )
+        br2 = load_retina_state(br.state_dict(active_layers=layers))
+        self.assertEqual(br2.retina_type, "concept_bridge_7b_v1")
+        self.assertEqual(br2.d_slot, D_SLOT_BRIDGE)
+
+        # Passing trace must align tightly in 7B space (`cos > 0.85`), failing trace must drift higher!
+        cm_pass = cross_model_concept_metrics(br2.project_15b_to_7b(raw15[14][0], 14), br2.project_7b_native(raw7[14][0], 14))
+        cm_fail = cross_model_concept_metrics(br2.project_15b_to_7b(raw15[14][1], 14), br2.project_7b_native(raw7[14][1], 14))
+        self.assertGreater(cm_pass["mean_cos"], 0.85)
+        self.assertGreater(cm_fail["mean_drift"], cm_pass["mean_drift"])
+
+        xs, xg = br2.extract_single(torch.randn(10, 3), {li: raw15[li][0] for li in layers}, max_tokens=128)
+        self.assertEqual(tuple(xs.shape), (len(layers) * 4, D_SLOT_BRIDGE))
+
+        # Verify `ConceptTap(..., capture_prefill_chunks=True)` across a 2-step chunked prefill!
+        tap = ConceptTap([14, 18], chunk_size=4, capture_prompt_end=True, capture_prefill_chunks=True)
+        rid = encode_colony_request_id(None, 0.0, 4, "pf_test")  # prompt_len=5 -> Beat 0 at idx 4, gen starts at idx 5!
+        h_full = torch.arange(13 * 8, dtype=torch.float32).view(13, 8)  # 5 prompt + 8 gen tokens (2 chunks of 4!)
+        # Split prefill into chunk 1 (7 toks: 0..6) and chunk 2 (6 toks: 7..12)
+        m1 = ColonyBatchMetadata(
+            token_colony_ids=[None] * 7, token_active=[False] * 7, token_f_scales=[0.0] * 7,
+            token_req_ids=[rid] * 7, req_is_decode={rid: False},
+        )
+        m2 = ColonyBatchMetadata(
+            token_colony_ids=[None] * 6, token_active=[False] * 6, token_f_scales=[0.0] * 6,
+            token_req_ids=[rid] * 6, req_is_decode={rid: False},
+        )
+        for li in [14, 18]:
+            tap.record(m1, h_full[:7], layer_i=li)
+            tap.record(m2, h_full[7:], layer_i=li)
+        popped = tap.pop([rid])[rid][14].float()
+        self.assertEqual(tuple(popped.shape), (3, 8))  # Beat 0 + 2 chunks of 4!
+        self.assertLess(float((popped[0] - h_full[4]).abs().max().item()), 1e-3)
+        self.assertLess(float((popped[1] - h_full[5:9].mean(dim=0)).abs().max().item()), 1e-2)
+        self.assertLess(float((popped[2] - h_full[9:13].mean(dim=0)).abs().max().item()), 1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

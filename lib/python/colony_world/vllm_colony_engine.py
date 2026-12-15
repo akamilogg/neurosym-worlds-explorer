@@ -51,7 +51,7 @@ def _rpc_unregister(worker, cids):
     return removed
 
 
-def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False):
+def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False, capture_prefill_chunks=False):
     """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptTap
     if layer_idx is None:
@@ -60,7 +60,9 @@ def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=Fa
         GLOBAL_VLLM_BRIDGE.concept_tap = None
         return False
     GLOBAL_VLLM_BRIDGE.concept_tap = ConceptTap(
-        layer_idx, chunk_size=int(chunk_size), capture_prompt_end=bool(capture_prompt_end)
+        layer_idx, chunk_size=int(chunk_size),
+        capture_prompt_end=bool(capture_prompt_end),
+        capture_prefill_chunks=bool(capture_prefill_chunks),
     )
     return True
 
@@ -198,11 +200,11 @@ class ColonyVLLMEngine:
             self._registered.discard(c)
         return n
 
-    def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False):
+    def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False, capture_prefill_chunks: bool = False):
         """Enable zero-extra-pass chunked residual capture at `layer_idx` (`int` or `list[int]`) in vLLM worker."""
         self.acquire()
         arg = [int(x) for x in layer_idx] if isinstance(layer_idx, (list, tuple, set)) else int(layer_idx)
-        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size), bool(capture_prompt_end)))
+        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size), bool(capture_prompt_end), bool(capture_prefill_chunks)))
 
     def disable_concept_tap(self):
         """Disable concept tap and release any buffered concept tensors."""
