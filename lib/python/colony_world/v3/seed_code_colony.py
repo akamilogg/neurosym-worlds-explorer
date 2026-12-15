@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -40,6 +41,7 @@ from .mobile_colony import D_GLOB_COMMIT, D_GLOB_SINGLE, D_SLOT, T_BINS
 
 
 INHERITANCE_MODES = ("selection_c6", "darwinian_c5", "epigenetic_0.5", "lamarckian")
+ARCH_V3_SEED_CODE_COLONY = "v3_seed_code_epigenetic_colony"
 
 
 def _effective_species(species: torch.Tensor, alive: torch.Tensor) -> float:
@@ -454,6 +456,8 @@ class SeedCodeSymbiontColony:
         self.tau_trigger: float = 0.0
         self.delta_override: float = 0.0
         self.evo_trace: Dict[str, Any] = {}
+        self.compressor: Optional[Dict[int, Dict[str, Any]]] = None
+        self.manifold: Optional[Dict[int, Dict[str, Any]]] = None
 
     def _norm_t(self, xs: torch.Tensor, xg: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         d = xg.device
@@ -897,3 +901,140 @@ class SeedCodeSymbiontColony:
         sc_adj = sc.clone()
         sc_adj[:, 0] = sc_adj[:, 0] + float(dm.item())
         return sc_adj, sc_adj.argmax(dim=-1)
+
+    def trigger_active_layers(self) -> List[int]:
+        """Host layer IDs with >= 1 living individual in Organ 1A (Trigger)."""
+        c = self.trigger_net.layer_census(self.layers)
+        return sorted(li for li, cnt in c.items() if cnt > 0)
+
+    def commit_active_layers(self) -> List[int]:
+        """Host layer IDs with >= 1 living individual in Organ 1B (Commit)."""
+        c = self.commit_net.layer_census(self.layers)
+        return sorted(li for li, cnt in c.items() if cnt > 0)
+
+    def active_layers(self) -> List[int]:
+        """Exact union of host layer IDs needed by living individuals in Organ 1A or Organ 1B."""
+        return sorted(set(self.trigger_active_layers()) | set(self.commit_active_layers()))
+
+    def prune_top_k_layers(self, k_trigger: int = 3, k_commit: int = 3) -> Dict[str, Any]:
+        """Silence all agents outside the top-K most populated migrated layers of each organ."""
+        top_t = sorted(self.trigger_net.layer_census(self.layers).items(), key=lambda x: x[1], reverse=True)[:int(k_trigger)]
+        top_c = sorted(self.commit_net.layer_census(self.layers).items(), key=lambda x: x[1], reverse=True)[:int(k_commit)]
+        keep_t = [self.layers.index(li) for li, cnt in top_t if cnt > 0]
+        keep_c = [self.layers.index(li) for li, cnt in top_c if cnt > 0]
+        n_kt = self.trigger_net.prune_to_layers(keep_t)
+        n_kc = self.commit_net.prune_to_layers(keep_c)
+        return dict(
+            top_trigger_layers=[li for li, cnt in top_t if cnt > 0],
+            kept_trigger_agents=n_kt,
+            top_commit_layers=[li for li, cnt in top_c if cnt > 0],
+            kept_commit_agents=n_kc,
+            active_layers=self.active_layers(),
+        )
+
+    @staticmethod
+    def _export_organ_state(org: ProceduralSeedCodeOrgan) -> Dict[str, Any]:
+        return dict(
+            W0_sense=org.W0_sense.detach().cpu(),
+            U_sense=org.U_sense.detach().cpu(),
+            V_sense=org.V_sense.detach().cpu(),
+            W0_comm=org.W0_comm.detach().cpu(),
+            U_comm=org.U_comm.detach().cpu(),
+            V_comm=org.V_comm.detach().cpu(),
+            W0_out=org.W0_out.detach().cpu(),
+            U_out=org.U_out.detach().cpu(),
+            V_glob=org.V_glob.detach().cpu(),
+            w_lin=org.w_lin.detach().cpu(),
+            w_lin_birth=org.w_lin_birth.detach().cpu(),
+            b_out=org.b_out.detach().cpu(),
+            margin_raw=org.margin_raw.detach().cpu(),
+            species_pool=org.species_pool.detach().cpu(),
+            species=org.species.detach().cpu(),
+            code_birth=org.code_birth.detach().cpu(),
+            code=org.code.detach().cpu(),
+            layer_idx=org.layer_idx.detach().cpu(),
+            time_bin=org.time_bin.detach().cpu(),
+            alive_mask=org.alive_mask.detach().cpu(),
+            rho=org.rho,
+        )
+
+    @staticmethod
+    def _load_organ_state(org: ProceduralSeedCodeOrgan, st: Dict[str, Any]) -> None:
+        for attr in (
+            "W0_sense", "U_sense", "V_sense", "W0_comm", "U_comm", "V_comm",
+            "W0_out", "U_out", "V_glob", "w_lin", "w_lin_birth", "b_out", "margin_raw",
+            "species_pool", "species", "code_birth", "code", "layer_idx", "time_bin", "alive_mask",
+        ):
+            if attr in st:
+                setattr(org, attr, st[attr].clone())
+        org.rho = float(st.get("rho", org.rho))
+        org._refresh_species_frames()
+
+    def save(
+        self,
+        path: Path | str,
+        *,
+        compressor: Optional[Dict[int, Dict[str, Any]]] = None,
+        manifold: Optional[Dict[int, Dict[str, Any]]] = None,
+        metrics: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        """Persist self-contained epigenetic seed-code colony (pruned to `active_layers()` compressors/manifolds!)."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        comp = compressor if compressor is not None else self.compressor
+        man = manifold if manifold is not None else self.manifold
+        act = set(self.active_layers())
+        comp_slim = (
+            {int(li): {k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v) for k, v in d.items()} for li, d in comp.items() if int(li) in act}
+            if comp is not None else None
+        )
+        man_slim = (
+            {int(li): {k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v) for k, v in d.items()} for li, d in man.items() if int(li) in act}
+            if man is not None else None
+        )
+        payload = dict(
+            arch=ARCH_V3_SEED_CODE_COLONY,
+            serving_mode="capability",
+            layers=list(self.layers),
+            active_layers=sorted(act),
+            trigger_active_layers=self.trigger_active_layers(),
+            commit_active_layers=self.commit_active_layers(),
+            cfg=self.cfg.__dict__,
+            compressor=comp_slim,
+            manifold=man_slim,
+            mu_xs_t=self.mu_xs_t.cpu(), sd_xs_t=self.sd_xs_t.cpu(),
+            mu_xg_t=self.mu_xg_t.cpu(), sd_xg_t=self.sd_xg_t.cpu(),
+            mu_xs_c=self.mu_xs_c.cpu(), sd_xs_c=self.sd_xs_c.cpu(),
+            mu_xg_c=self.mu_xg_c.cpu(), sd_xg_c=self.sd_xg_c.cpu(),
+            trigger_state=self._export_organ_state(self.trigger_net),
+            commit_state=self._export_organ_state(self.commit_net),
+            tau_trigger=float(self.tau_trigger),
+            delta_override=float(self.delta_override),
+            evo_trace=self.evo_trace,
+            metrics=metrics or {},
+        )
+        torch.save(payload, p)
+        return p
+
+    @classmethod
+    def load(cls, path: Path | str) -> "SeedCodeSymbiontColony":
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        if ck.get("arch") != ARCH_V3_SEED_CODE_COLONY:
+            raise ValueError(f"Expected arch={ARCH_V3_SEED_CODE_COLONY!r}, got {ck.get('arch')!r}")
+        obj = cls(ck["layers"], cfg=SeedCodeColonyConfig(**ck["cfg"]))
+        obj.compressor = ck.get("compressor")
+        obj.manifold = ck.get("manifold")
+        obj.mu_xs_t = ck["mu_xs_t"]
+        obj.sd_xs_t = ck["sd_xs_t"]
+        obj.mu_xg_t = ck["mu_xg_t"]
+        obj.sd_xg_t = ck["sd_xg_t"]
+        obj.mu_xs_c = ck["mu_xs_c"]
+        obj.sd_xs_c = ck["sd_xs_c"]
+        obj.mu_xg_c = ck["mu_xg_c"]
+        obj.sd_xg_c = ck["sd_xg_c"]
+        cls._load_organ_state(obj.trigger_net, ck["trigger_state"])
+        cls._load_organ_state(obj.commit_net, ck["commit_state"])
+        obj.tau_trigger = float(ck["tau_trigger"])
+        obj.delta_override = float(ck["delta_override"])
+        obj.evo_trace = ck.get("evo_trace") or {}
+        return obj

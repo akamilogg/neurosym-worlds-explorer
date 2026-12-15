@@ -221,7 +221,12 @@ def extract_multilayer_single_features(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Extract `(X_slots (S*4, 16), X_glob (22,))` for Organ 1A."""
     x_glob = extract_proprio_features(proprio, max_tokens=max_tokens)
-    per_l = [_extract_one_layer_single_slots(comp_by_layer.get(int(li)), manifold[int(li)]) for li in layers]
+    per_l = [
+        _extract_one_layer_single_slots(comp_by_layer.get(int(li)), manifold[int(li)])
+        if (int(li) in manifold and comp_by_layer.get(int(li)) is not None)
+        else torch.zeros(T_BINS, D_SLOT, dtype=torch.float32)
+        for li in layers
+    ]
     x_slots = torch.cat(per_l, dim=0)  # (S * 4, 16)
     return x_slots, x_glob
 
@@ -265,6 +270,8 @@ def extract_multilayer_commit_features(
 
     # 2. Per-(layer, time_bin) local dynamics + inter-candidate ColBERT cluster consensus + neighbor confidence synergy
     for l_idx, li in enumerate(layers):
+        if int(li) not in manifold:
+            continue
         l_man = manifold[int(li)]
         seqs = comp_list_by_layer.get(int(li), [None] * M)
 

@@ -922,6 +922,149 @@ class TestColonyV3(unittest.TestCase):
             st = col.evolve_generations(Xs_t, Xg_t, yf, Xsc_t, Xgc_t, yok, device=str(dev))
             self.assertEqual(st["inheritance"], mode)
 
+    def test_13_epigenetic_pruned3_vllm_serving_bundle(self):
+        """Verify end-to-end export/load of pruned3 G(s,c) epigenetic bundle + TwoOrganAdaptiveEngine + HTTP Mode-2."""
+        import json as _json
+        import threading
+        import urllib.request
+        from colony_serving import TwoOrganAdaptiveEngine, TwoOrganSymbiontBundle
+        from colony_serving.registry import ColonyRegistry
+        from colony_serving.router import ColonyRouter
+        from colony_serving.server import ColonyHTTPServer
+        from colony_world.v3 import (
+            D_GLOB_COMMIT,
+            D_GLOB_SINGLE,
+            D_SLOT,
+            SeedCodeColonyConfig,
+            SeedCodeSymbiontColony,
+            T_BINS,
+            compress_concept_seq,
+            fit_multilayer_compressor,
+            fit_multilayer_passing_manifold,
+        )
+
+        torch.manual_seed(91)
+        layers = [4, 8, 12, 14, 18, 22, 27]
+        D_raw = 32
+        raw_by_l = {li: [torch.randn(4, D_raw) for _ in range(10)] for li in layers}
+        comp = fit_multilayer_compressor(raw_by_l, proj_dim=16)
+        pass_comp = {li: [compress_concept_seq(c, comp[li]) for c in raw_by_l[li]] for li in layers}
+        man = fit_multilayer_passing_manifold(pass_comp, concept_dim=8)
+
+        col = SeedCodeSymbiontColony(
+            layers, cfg=SeedCodeColonyConfig(inheritance="epigenetic_0.5", n_agents=32, code_dim=8, n_generations=2, life_steps=4, seed=9)
+        )
+        # Force deterministic pruning to top-3 layers (e.g. 1A=[14,12,4], 1B=[27,12,8]) -> active_layers=[4,8,12,14,27]
+        col.trigger_net.layer_idx = torch.tensor([0, 2, 3] * 10 + [2, 3], dtype=torch.long)
+        col.commit_net.layer_idx = torch.tensor([1, 2, 6] * 10 + [2, 6], dtype=torch.long)
+        pr_info = col.prune_top_k_layers(3, 3)
+        self.assertEqual(pr_info["active_layers"], [4, 8, 12, 14, 27])
+        col.tau_trigger = 0.0
+
+        # Export & reload via TwoOrganSymbiontBundle (must strip pruned layers 18, 22 from compressor & manifold!)
+        with tempfile.TemporaryDirectory() as td:
+            b_dir = TwoOrganSymbiontBundle.export(
+                Path(td) / "epig_pruned3.colony", "epig_pruned3", col,
+                L=28, H=128, d_model=D_raw, chunk_size=6,
+                compressor=comp, manifold=man, k_alt=3, temp=0.75,
+            )
+            loaded = TwoOrganSymbiontBundle.load(b_dir)
+            self.assertTrue(loaded.is_seed_code)
+            self.assertEqual(loaded.tap_layers, [4, 8, 12, 14, 27])
+            self.assertTrue(loaded.capture_prompt_end)
+            self.assertTrue(loaded.use_birth_seed)
+            self.assertEqual(loaded.delib_short_max_tokens, 24)
+            self.assertEqual(sorted(loaded.critic.compressor.keys()), [4, 8, 12, 14, 27])
+            self.assertEqual(sorted(loaded.critic.manifold.keys()), [4, 8, 12, 14, 27])
+
+            # Bit-for-bit parity after save/load roundtrip
+            Xs_t = torch.randn(4, len(layers) * T_BINS, D_SLOT)
+            Xg_t = torch.randn(4, D_GLOB_SINGLE)
+            r0, _ = col.score_trigger(Xs_t, Xg_t, use_birth_seed=True, device="cpu")
+            r1, _ = loaded.critic.score_trigger(Xs_t, Xg_t, use_birth_seed=True, device="cpu")
+            self.assertLess(float((r0 - r1).abs().max().item()), 1e-5)
+
+            # Mock vLLM engine verifying:
+            #   (a) enable_concept_tap gets ONLY pruned active_layers [4,8,12,14,27] + capture_prompt_end=True
+            #   (b) short flagged reflex (<=24 tok) automatically receives DELIB_SUFFIX + delib_max_tokens in Stage 2!
+            #   (c) long flagged CoT (>24 tok) keeps original prompt in Stage 2!
+            class _MockTok:
+                chat_template = None
+                def encode(self, txt, add_special_tokens=False):
+                    return [ord(c) % 250 for c in txt]
+                def decode(self, ids, skip_special_tokens=True):
+                    return "".join(chr(x) for x in ids)
+
+            class _MockVLLM:
+                def __init__(self):
+                    self.tok = _MockTok()
+                    self.tap_calls = []
+                    self.gen_calls = []
+                def acquire(self): pass
+                def enable_concept_tap(self, layers_arg, chunk_size=12, capture_prompt_end=False):
+                    self.tap_calls.append((list(layers_arg), chunk_size, capture_prompt_end))
+                def generate_routed(self, prompts, routes, n=1, temperature=0.0, max_tokens=128, **kw):
+                    self.gen_calls.append((prompts, temperature, max_tokens))
+                    outs, cs, prs = [], [], []
+                    for idx, (ids, _) in enumerate(prompts):
+                        # First call = Stage 1: prompt 0 is short reflex (5 tok), prompt 1 is long CoT (35 tok)
+                        if float(temperature) == 0.0:
+                            toks = [1] * (5 if idx == 0 else 35)
+                            txt = "Answer: B" if idx == 0 else "Step 1... \\boxed{42}"
+                        else:
+                            toks = [2] * 40
+                            txt = "Reasoning... Answer: C"
+                        outs.append([(toks, True, txt)])
+                        cs.append({li: torch.randn(3, D_raw, dtype=torch.float16) for li in [4, 8, 12, 14, 27]})
+                        prs.append([torch.rand(len(toks), 3, dtype=torch.float16)])
+                    return outs, cs, prs
+
+            mock_v = _MockVLLM()
+            adapt = TwoOrganAdaptiveEngine(mock_v, loaded, device="cpu")
+            # Force both prompts to trigger via low tau_override=-1e6 to test short-vs-long Stage 2 dispatch!
+            outs, tel = adapt.generate_chat_adaptive(
+                ["Short MCQ question?", "Long math problem?"],
+                max_tokens=[128, 512], tau_override=-1e6,
+            )
+            self.assertEqual(mock_v.tap_calls[0], ([4, 8, 12, 14, 27], 6, True))
+            self.assertEqual(tel["flagged"], 2)
+            self.assertEqual(tel["deliberative_triggered"], 1)  # ONLY prompt 0 (5 tok <= 24) got deliberation!
+            self.assertEqual(tel["per_prompt_mode"], ["system2_delib", "system2_cot"])
+            # Verify Stage 2 prompt 0 got DELIB_SUFFIX (longer token id list) and max_tokens=192!
+            s2_prompts, s2_temp, s2_mts = mock_v.gen_calls[1]
+            self.assertGreater(len(s2_prompts[0][0]), len(mock_v.gen_calls[0][0][0][0]))
+            self.assertEqual(len(s2_prompts[3][0]), len(mock_v.gen_calls[0][0][1][0]))
+            self.assertEqual(s2_mts[0], 192)
+            self.assertEqual(s2_mts[3], 512)
+
+            # Verify HTTP POST /v1/chat/completions Mode 2 dispatch via ColonyHTTPServer
+            reg = ColonyRegistry(device="cpu", host_L=28, host_H=128, host_d_model=D_raw, preload_cpu=False)
+            srv = ColonyHTTPServer(("127.0.0.1", 0), reg, ColonyRouter(), engine=None, adaptive_engine=adapt, model_id="host")
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=_json.dumps({
+                        "model": "host",
+                        "serving_mode": "capability",
+                        "messages": [{"role": "user", "content": "Short MCQ?"}],
+                        "tau_override": 1e6,  # force clean System-1 pass
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = _json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["colony"]["serving_mode"], "capability")
+                self.assertEqual(body["colony"]["mode"], "system1_pass")
+                self.assertFalse(body["colony"]["triggered"])
+                self.assertEqual(body["colony"]["active_tap_layers"], [4, 8, 12, 14, 27])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -163,6 +163,7 @@ class ColonyHTTPServer(ThreadingHTTPServer):
         engine: Optional[Any] = None,
         model_id: str = "host",
         *,
+        adaptive_engine: Optional[Any] = None,
         max_batch_size: int = 16,
         batch_wait_ms: float = 8.0,
     ):
@@ -171,6 +172,8 @@ class ColonyHTTPServer(ThreadingHTTPServer):
         self.router = router
         self.registry.bind_router(self.router)
         self.engine = engine
+        self.adaptive_engine = adaptive_engine
+        self._adaptive_lock = threading.Lock()
         self.model_id = str(model_id)
         self.batcher = (
             DynamicMicroBatcher(engine, max_batch_size=max_batch_size, max_wait_ms=batch_wait_ms)
@@ -463,11 +466,65 @@ class ColonyRequestHandler(BaseHTTPRequestHandler):
             })
 
         if path == "/v1/chat/completions":
-            if srv.engine is None:
-                return self._send_json(503, {"error": "No inference engine attached (admin-only mode)"})
             messages = body.get("messages")
             if not messages or not isinstance(messages, list):
                 return self._send_json(400, {"error": "Missing required list field 'messages'"})
+
+            # Mode 2 (`capability`) Epigenetic Mobile Symbiont dispatch when attached & requested!
+            req_mode = str(body.get("serving_mode") or "").strip().lower()
+            use_adaptive = (
+                srv.adaptive_engine is not None
+                and (
+                    req_mode == "capability"
+                    or (srv.engine is None and req_mode != "efficiency")
+                )
+            )
+            if use_adaptive:
+                try:
+                    t0 = time.perf_counter()
+                    max_tokens = int(body.get("max_tokens", 512))
+                    with srv._adaptive_lock:
+                        outs, tel = srv.adaptive_engine.generate_chat_adaptive(
+                            [messages],
+                            max_tokens=max_tokens,
+                            tau_override=body.get("tau_override"),
+                            use_deliberation=bool(body.get("use_deliberation", True)),
+                        )
+                    tok_ids, _, txt = outs[0]
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    return self._send_json(200, {
+                        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": body.get("model", srv.model_id),
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": txt},
+                            "finish_reason": "stop",
+                        }],
+                        "usage": {
+                            "prompt_tokens": 0,
+                            "completion_tokens": len(tok_ids),
+                            "total_tokens": len(tok_ids),
+                        },
+                        "colony": {
+                            "colony_id": srv.adaptive_engine.bundle.manifest.get("colony_id"),
+                            "serving_mode": "capability",
+                            "mode": tel["per_prompt_mode"][0],
+                            "triggered": bool(tel["triggered"][0].item()),
+                            "risk": round(float(tel["risk"][0].item()), 4),
+                            "override": bool(tel["overrides"] > 0),
+                            "deliberative": bool(tel["deliberative_triggered"] > 0),
+                            "active_tap_layers": tel["active_tap_layers"],
+                            "compute_mult": round(float(tel["compute_mult"]), 3),
+                            "elapsed_ms": round(dt_ms, 2),
+                        },
+                    })
+                except Exception as e:
+                    return self._send_json(500, {"error": str(e)})
+
+            if srv.engine is None:
+                return self._send_json(503, {"error": "No inference engine attached (admin-only mode)"})
 
             req_dict = {
                 "messages": messages,
@@ -531,6 +588,7 @@ def main():
     ap.add_argument("--vllm-url", default="", help="Optional upstream `vllm serve` base URL (e.g. http://127.0.0.1:8001)")
     ap.add_argument("--vllm-model", default="", help="Served model name expected by upstream vLLM (defaults to --model)")
     ap.add_argument("--colonies-dir", default="", help="Optional directory containing `.colony` bundle folders")
+    ap.add_argument("--symbiont-bundle", default="", help="Optional Mode 2 (`v3_two_organ_symbiont`) bundle dir for live vLLM adaptive serving")
     ap.add_argument("--router", default="", help="Optional saved router.json path")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
@@ -545,7 +603,39 @@ def main():
     router = ColonyRouter.load(Path(a.router)) if a.router else ColonyRouter()
     model_id = Path(a.model).name
 
-    if a.vllm_url:
+    if a.symbiont_bundle:
+        # Live vLLM Mode 2 (`capability`) Epigenetic Mobile Symbiont server!
+        from .two_organ import TwoOrganAdaptiveEngine, TwoOrganSymbiontBundle
+        from colony_world.vllm_colony_engine import ColonyVLLMEngine
+
+        class _DummyHost:
+            def to(self, *args, **kwargs):
+                return self
+
+        bundle = TwoOrganSymbiontBundle.load(Path(a.symbiont_bundle))
+        tok = AutoTokenizer.from_pretrained(a.model)
+        vllm_eng = ColonyVLLMEngine(
+            _DummyHost(), "cuda", tok, a.model, beta=0.05,
+            max_model_len=2048, max_num_seqs=64, top_k=20,
+        )
+        adapt_eng = TwoOrganAdaptiveEngine(vllm_eng, bundle)
+        adapt_eng.prepare()
+        registry = ColonyRegistry(
+            device="cpu", host_L=int(bundle.manifest["L"]),
+            host_H=int(bundle.manifest["H"]), host_d_model=int(bundle.manifest["d_model"]),
+            preload_cpu=False,
+        )
+        srv = ColonyHTTPServer(
+            (a.host, a.port), registry, router, engine=None, adaptive_engine=adapt_eng,
+            model_id=model_id, max_batch_size=1, batch_wait_ms=0.0,
+        )
+        print(
+            f"[colony_serving] Live vLLM Mode-2 Epigenetic Symbiont `{bundle.manifest['colony_id']}` "
+            f"(tap_layers={bundle.tap_layers}, Beat0={bundle.capture_prompt_end}, delib<={bundle.delib_short_max_tokens}tok) "
+            f"listening on http://{a.host}:{a.port}",
+            flush=True,
+        )
+    elif a.vllm_url:
         # Multiprocess vLLM proxy mode: vLLM owns GPU inference; gateway owns System 1 Router & X-Request-Id dispatch!
         cfg = AutoConfig.from_pretrained(a.model)
         L = int(getattr(cfg, "num_hidden_layers"))
