@@ -124,6 +124,7 @@ class TwoOrganSymbiontBundle:
         temp: float = 0.75,
         compressor: Optional[Dict[int, Dict[str, Any]]] = None,
         manifold: Optional[Dict[int, Dict[str, Any]]] = None,
+        retina: Optional[Any] = None,
         organ2_bundles: Optional[Sequence[Tuple[str, Path | str]]] = None,
         organ2_dose: float = 1.0,
         organ2_pulses: int = 0,
@@ -138,17 +139,20 @@ class TwoOrganSymbiontBundle:
         is_sc = isinstance(critic, SeedCodeSymbiontColony)
 
         if is_sc:
-            critic.save(critic_path, compressor=compressor, manifold=manifold, metrics=metrics)
+            critic.save(critic_path, compressor=compressor, manifold=manifold, retina=retina, metrics=metrics)
             resolved_tap = list(critic.active_layers()) if tap_layers is None else [int(x) for x in tap_layers]
             cap_end = True if capture_prompt_end is None else bool(capture_prompt_end)
             birth_sd = (critic.cfg.inheritance == "epigenetic_0.5") if use_birth_seed is None else bool(use_birth_seed)
             delib_short = 24 if delib_short_max_tokens is None else int(delib_short_max_tokens)
             critic_arch = ARCH_V3_SEED_CODE_COLONY
+            ret_eff = retina if retina is not None else critic.retina
             extra_meta = dict(
                 inheritance=str(critic.cfg.inheritance),
                 code_params_per_organ=int(critic.trigger_net.total_individual_code_params),
                 trigger_active_layers=critic.trigger_active_layers(),
                 commit_active_layers=critic.commit_active_layers(),
+                retina_type=str(getattr(ret_eff, "retina_type", "pca_manifold_v1")),
+                d_slot=int(critic.d_slot),
             )
         else:
             critic.save(critic_path, metrics=metrics)
@@ -389,22 +393,16 @@ class TwoOrganAdaptiveEngine:
         )
 
         if is_sc:
-            from colony_world.v3.mobile_colony import (
-                extract_multilayer_commit_features,
-                extract_multilayer_single_features,
-            )
             comp = critic.compressor
-            man = critic.manifold
-            if comp is None or man is None:
-                raise RuntimeError("SeedCodeSymbiontColony bundle requires embedded `compressor` and `manifold`!")
+            if comp is None:
+                raise RuntimeError("SeedCodeSymbiontColony bundle requires embedded `compressor`!")
+            retina = critic.get_retina()
             comp_0: List[Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]]] = []
             xs_l, xg_l = [], []
             for i in range(Q):
                 cd = self._compress_raw_dict(g_concepts[i], tap_layers, comp)
                 comp_0.append(cd)
-                xsi, xgi = extract_multilayer_single_features(
-                    g_proprio[i][0], cd, critic.layers, man, max_tokens=mts[i]
-                )
+                xsi, xgi = retina.extract_single(g_proprio[i][0], cd, max_tokens=mts[i])
                 xs_l.append(xsi)
                 xg_l.append(xgi)
             Xs_1a = torch.stack(xs_l, dim=0)
@@ -492,9 +490,7 @@ class TwoOrganAdaptiveEngine:
                         int(li): [comp_0[qi].get(int(li))] + [x[1].get(int(li)) for x in alts_sc[qi]]
                         for li in critic.layers
                     }
-                    xsci, xgci = extract_multilayer_commit_features(
-                        prs, clist, critic.layers, man, max_tokens=flagged_mt_eff[qi]
-                    )
+                    xsci, xgci = retina.extract_commit(prs, clist, max_tokens=flagged_mt_eff[qi])
                     xsc_l.append(xsci)
                     xgc_l.append(xgci)
                 Xsc_1b = torch.stack(xsc_l, dim=0)
@@ -542,6 +538,7 @@ class TwoOrganAdaptiveEngine:
             deliberative_triggered=n_delib,
             overrides=n_overrides,
             active_tap_layers=list(tap_layers),
+            retina_type=str(getattr(critic.get_retina(), "retina_type", "legacy")) if is_sc else "legacy",
             compute_mult=1.0 + (s2_toks / max(s1_toks, 1)),
             prompt_compute_mult=1.0 + (len(flagged) / Q) * k_alt,
             per_prompt_mode=per_prompt_mode,

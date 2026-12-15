@@ -1088,6 +1088,154 @@ class TestColonyV3(unittest.TestCase):
         res = verify_answers_batch([good, bad], [spec, spec], "python_exec")
         self.assertEqual(res, [True, False])
 
+    def test_15_pluggable_sensory_retina_and_e1_vllm_serving(self):
+        """Verify architecture-agnostic SensoryRetina registry (`contrastive_v1` & custom plugin) in vLLM serving."""
+        import tempfile
+        from colony_serving import TwoOrganAdaptiveEngine, TwoOrganSymbiontBundle
+        from colony_world.v3 import (
+            ContrastiveSensoryRetina,
+            D_GLOB_COMMIT,
+            D_GLOB_SINGLE,
+            D_SLOT_E1,
+            MultilayerContrastiveRetina,
+            RETINA_REGISTRY,
+            SeedCodeColonyConfig,
+            SeedCodeSymbiontColony,
+            SensoryRetina,
+            T_BINS,
+            compress_concept_seq,
+            fit_multilayer_compressor,
+            fit_multilayer_passing_manifold,
+            register_retina,
+        )
+
+        torch.manual_seed(123)
+        layers = [4, 8, 12, 18, 22]
+        D_raw, D_comp, Q, M = 32, 16, 10, 4
+        raw_by_l = {li: [torch.randn(5, D_raw) for _ in range(Q)] for li in layers}
+        comp = fit_multilayer_compressor(raw_by_l, proj_dim=D_comp)
+        comp_seqs = {li: [compress_concept_seq(x, comp[li]) for x in raw_by_l[li]] for li in layers}
+        man = fit_multilayer_passing_manifold(comp_seqs, concept_dim=8)
+
+        # Build synthetic s1/s2 harvest and fit MultilayerContrastiveRetina (`contrastive_v1`, d_slot=24)
+        s1_d = dict(
+            max_tok=128,
+            ok=[(i % 2 == 0) for i in range(Q)],
+            proprio=[torch.randn(5, 5) for _ in range(Q)],
+            comp_by_l=comp_seqs,
+        )
+        s2_d = {
+            i: dict(
+                ok=[((i + m) % 2 == 0) for m in range(M - 1)],
+                proprio=[torch.randn(5, 5) for _ in range(M - 1)],
+                comp_by_l={li: [compress_concept_seq(torch.randn(5, D_raw), comp[li]) for _ in range(M - 1)] for li in layers},
+            )
+            for i in range(Q)
+        }
+        core = MultilayerContrastiveRetina(layers, lam_trig=10.0, lam_rank=10.0, subspace_dim=4).fit(
+            {"domA": s1_d}, {"domA": s2_d}, ["domA"], k_alt=M - 1,
+        )
+        retina_e1 = ContrastiveSensoryRetina(layers, man, core)
+        self.assertEqual(retina_e1.retina_type, "contrastive_v1")
+        self.assertEqual(retina_e1.d_slot, D_SLOT_E1)
+
+        # Attach retina to brain (`d_slot=24`), prune to top-3 layers, export & reload via TwoOrganSymbiontBundle!
+        col = SeedCodeSymbiontColony(
+            layers,
+            cfg=SeedCodeColonyConfig(inheritance="epigenetic_0.5", n_agents=12, code_dim=8, d_slot=retina_e1.d_slot, seed=7),
+        )
+        col.trigger_net.layer_idx[:] = torch.tensor([0, 0, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4])
+        col.commit_net.layer_idx[:] = torch.tensor([1, 1, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4])
+        col.prune_top_k_layers(2, 2)  # trigger: {18, 22}, commit: {12, 22} -> active={12, 18, 22}
+        act = set(col.active_layers())
+        self.assertEqual(act, {12, 18, 22})
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = TwoOrganSymbiontBundle.export(
+                Path(td) / "e1_univ.colony", "e1_test", col,
+                L=28, H=128, d_model=D_raw, chunk_size=6,
+                compressor=comp, retina=retina_e1, k_alt=M - 1,
+            )
+            loaded = TwoOrganSymbiontBundle.load(bdir)
+            self.assertEqual(loaded.manifest["retina_type"], "contrastive_v1")
+            self.assertEqual(loaded.manifest["d_slot"], D_SLOT_E1)
+            self.assertEqual(loaded.tap_layers, [12, 18, 22])
+            self.assertEqual(set(loaded.critic.get_retina().core.params.keys()), {12, 18, 22})
+
+            # Bit-exact parity before vs after reload on active-layer features
+            cd = {li: comp_seqs[li][0] for li in act}
+            xs_before, xg_before = retina_e1.extract_single(s1_d["proprio"][0], cd, max_tokens=128)
+            xs_after, xg_after = loaded.critic.get_retina().extract_single(s1_d["proprio"][0], cd, max_tokens=128)
+            # Active layer slots must match bit-for-bit; pruned layers (4, 8) are cleanly zero-skipped!
+            for idx_l, li in enumerate(layers):
+                sl = slice(idx_l * T_BINS, (idx_l + 1) * T_BINS)
+                if li in act:
+                    self.assertLess(float((xs_before[sl] - xs_after[sl]).abs().max().item()), 1e-6)
+            self.assertLess(float((xg_before - xg_after).abs().max().item()), 1e-6)
+
+            # Verify TwoOrganAdaptiveEngine serves ContrastiveSensoryRetina with ZERO changes!
+            class _MockTok:
+                def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+                    return msgs[-1]["content"]
+                def encode(self, txt, add_special_tokens=False):
+                    return [10] * max(2, len(txt.split()))
+
+            class _MockVLLM:
+                def __init__(self):
+                    self.tok = _MockTok()
+                    self.tap_calls = []
+                def acquire(self): pass
+                def register_colonies(self, specs): pass
+                def enable_concept_tap(self, ls, chunk_size=12, capture_prompt_end=False):
+                    self.tap_calls.append((list(ls), chunk_size, capture_prompt_end))
+                def generate_routed(self, prompts, routes, n=1, temperature=0.0, max_tokens=128, **kw):
+                    outs, cs, prs = [], [], []
+                    for _ in prompts:
+                        outs.append([([1, 2, 3, 4], True, "Answer: A")])
+                        cs.append({li: torch.randn(4, D_raw) for li in [12, 18, 22]})
+                        prs.append([torch.randn(4, 5)])
+                    return outs, cs, prs
+
+            adapt = TwoOrganAdaptiveEngine(_MockVLLM(), loaded, device="cpu")
+            outs, tel = adapt.generate_chat_adaptive(["Test question?"], max_tokens=128, tau_override=-1e6)
+            self.assertEqual(len(outs), 1)
+            self.assertEqual(tel["retina_type"], "contrastive_v1")
+            self.assertEqual(tel["flagged"], 1)
+
+            # Verify extensibility: a brand-new custom retina (`d_slot=20`) registers & roundtrips cleanly!
+            @register_retina("custom_test_v1")
+            class _CustomRetina(SensoryRetina):
+                def __init__(self, ls, scale=2.0):
+                    super().__init__(ls, d_slot=20)
+                    self.scale = float(scale)
+                def extract_single(self, proprio, comp_by_layer, *, max_tokens=640):
+                    return torch.full((len(self.layers) * T_BINS, 20), self.scale), torch.zeros(D_GLOB_SINGLE)
+                def extract_commit(self, proprios, comp_list_by_layer, *, max_tokens=640):
+                    return torch.full((len(proprios), len(self.layers) * T_BINS, 20), self.scale), torch.zeros(len(proprios), D_GLOB_COMMIT)
+                def state_dict(self, active_layers=None):
+                    return dict(retina_type=self.retina_type, layers=list(self.layers), scale=self.scale)
+                @classmethod
+                def from_state_dict(cls, st):
+                    return cls(st["layers"], scale=st["scale"])
+
+            try:
+                col2 = SeedCodeSymbiontColony(
+                    layers, cfg=SeedCodeColonyConfig(n_agents=8, code_dim=8, d_slot=20, seed=9),
+                )
+                bdir2 = TwoOrganSymbiontBundle.export(
+                    Path(td) / "custom_ret.colony", "custom_test", col2,
+                    L=28, H=128, d_model=D_raw, chunk_size=6,
+                    compressor=comp, retina=_CustomRetina(layers, scale=3.5), k_alt=2,
+                )
+                loaded2 = TwoOrganSymbiontBundle.load(bdir2)
+                self.assertEqual(loaded2.manifest["retina_type"], "custom_test_v1")
+                self.assertEqual(loaded2.manifest["d_slot"], 20)
+                xs2, _ = loaded2.critic.get_retina().extract_single(None, {})
+                self.assertEqual(tuple(xs2.shape), (len(layers) * T_BINS, 20))
+                self.assertAlmostEqual(float(xs2[0, 0].item()), 3.5, places=5)
+            finally:
+                RETINA_REGISTRY.pop("custom_test_v1", None)
+
 
 if __name__ == "__main__":
     unittest.main()

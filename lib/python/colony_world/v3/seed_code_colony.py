@@ -420,6 +420,7 @@ class SeedCodeColonyConfig:
     mut_std: float = 0.06
     migrate_frac: float = 0.25
     seed: int = 42
+    d_slot: int = D_SLOT
 
 
 class SeedCodeSymbiontColony:
@@ -435,21 +436,22 @@ class SeedCodeSymbiontColony:
         self.cfg = cfg or SeedCodeColonyConfig()
         assert self.cfg.inheritance in INHERITANCE_MODES, self.cfg.inheritance
         S = len(self.layers)
+        self.d_slot = int(self.cfg.d_slot)
         self.trigger_net = ProceduralSeedCodeOrgan(
             S, D_GLOB_SINGLE, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
-            n_init_species=self.cfg.n_init_species, seed=self.cfg.seed,
+            n_init_species=self.cfg.n_init_species, d_slot=self.d_slot, seed=self.cfg.seed,
         )
         self.commit_net = ProceduralSeedCodeOrgan(
             S, D_GLOB_COMMIT, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
-            n_init_species=self.cfg.n_init_species, seed=self.cfg.seed + 100,
+            n_init_species=self.cfg.n_init_species, d_slot=self.d_slot, seed=self.cfg.seed + 100,
         )
-        self.mu_xs_t = torch.zeros(S * T_BINS, D_SLOT)
-        self.sd_xs_t = torch.ones(S * T_BINS, D_SLOT)
+        self.mu_xs_t = torch.zeros(S * T_BINS, self.d_slot)
+        self.sd_xs_t = torch.ones(S * T_BINS, self.d_slot)
         self.mu_xg_t = torch.zeros(D_GLOB_SINGLE)
         self.sd_xg_t = torch.ones(D_GLOB_SINGLE)
 
-        self.mu_xs_c = torch.zeros(S * T_BINS, D_SLOT)
-        self.sd_xs_c = torch.ones(S * T_BINS, D_SLOT)
+        self.mu_xs_c = torch.zeros(S * T_BINS, self.d_slot)
+        self.sd_xs_c = torch.ones(S * T_BINS, self.d_slot)
         self.mu_xg_c = torch.zeros(D_GLOB_COMMIT)
         self.sd_xg_c = torch.ones(D_GLOB_COMMIT)
 
@@ -458,6 +460,17 @@ class SeedCodeSymbiontColony:
         self.evo_trace: Dict[str, Any] = {}
         self.compressor: Optional[Dict[int, Dict[str, Any]]] = None
         self.manifold: Optional[Dict[int, Dict[str, Any]]] = None
+        self.retina: Optional[Any] = None
+
+    def get_retina(self) -> Any:
+        """Return attached pluggable `SensoryRetina` (or auto-wrap legacy `manifold` in `PCAManifoldRetina`)."""
+        if self.retina is not None:
+            return self.retina
+        if self.manifold is None:
+            raise RuntimeError("SeedCodeSymbiontColony requires an attached `retina` or legacy `manifold`!")
+        from .retina import PCAManifoldRetina
+        self.retina = PCAManifoldRetina(self.layers, self.manifold)
+        return self.retina
 
     def _norm_t(self, xs: torch.Tensor, xg: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         d = xg.device
@@ -594,7 +607,7 @@ class SeedCodeSymbiontColony:
             self.sd_xs_t = Xs_tr[tr_idx].float().std(dim=0, unbiased=False).clamp_min(1e-3).cpu()
             self.mu_xg_t = Xg_tr[tr_idx].float().mean(dim=0).cpu()
             self.sd_xg_t = Xg_tr[tr_idx].float().std(dim=0, unbiased=False).clamp_min(1e-3).cpu()
-            flat_xsc = Xsc_tr[tr_cm_mask].reshape(-1, len(self.layers) * T_BINS, D_SLOT).float()
+            flat_xsc = Xsc_tr[tr_cm_mask].reshape(-1, len(self.layers) * T_BINS, self.d_slot).float()
             flat_xgc = Xgc_tr[tr_cm_mask].reshape(-1, D_GLOB_COMMIT).float()
             self.mu_xs_c = flat_xsc.mean(dim=0).cpu()
             self.sd_xs_c = flat_xsc.std(dim=0, unbiased=False).clamp_min(1e-3).cpu()
@@ -752,14 +765,14 @@ class SeedCodeSymbiontColony:
         yok_in = y_cand_ok_tr[cm_tr_idx].bool().to(dev)
         dok_in = yok_in[:, 0]
         Qs_in = int(xsc_in.shape[0])
-        xsc_in_f = xsc_in.reshape(Qs_in * M, len(self.layers) * T_BINS, D_SLOT)
+        xsc_in_f = xsc_in.reshape(Qs_in * M, len(self.layers) * T_BINS, self.d_slot)
         xgc_in_f = xgc_in.reshape(Qs_in * M, D_GLOB_COMMIT)
 
         xsc_va, xgc_va = self._norm_c(Xsc_tr[cm_va_idx].to(dev), Xgc_tr[cm_va_idx].to(dev))
         yok_va = y_cand_ok_tr[cm_va_idx].bool().to(dev)
         dok_va = yok_va[:, 0]
         Qs_va = int(xsc_va.shape[0])
-        xsc_va_f = xsc_va.reshape(Qs_va * M, len(self.layers) * T_BINS, D_SLOT)
+        xsc_va_f = xsc_va.reshape(Qs_va * M, len(self.layers) * T_BINS, self.d_slot)
         xgc_va_f = xgc_va.reshape(Qs_va * M, D_GLOB_COMMIT)
 
         if not warm_start:
@@ -892,7 +905,7 @@ class SeedCodeSymbiontColony:
         xsc_n, xgc_n = self._norm_c(Xsc.to(dev), Xgc.to(dev))
         c_ov = self.commit_net.code_birth if use_birth_seed else None
         sc_f, dm, _ = self.commit_net.forward(
-            xsc_n.reshape(Q * M, len(self.layers) * T_BINS, D_SLOT),
+            xsc_n.reshape(Q * M, len(self.layers) * T_BINS, self.d_slot),
             xgc_n.reshape(Q * M, D_GLOB_COMMIT),
             code_override=c_ov,
             M_set=M,
@@ -976,13 +989,15 @@ class SeedCodeSymbiontColony:
         *,
         compressor: Optional[Dict[int, Dict[str, Any]]] = None,
         manifold: Optional[Dict[int, Dict[str, Any]]] = None,
+        retina: Optional[Any] = None,
         metrics: Optional[Dict[str, Any]] = None,
     ) -> Path:
-        """Persist self-contained epigenetic seed-code colony (pruned to `active_layers()` compressors/manifolds!)."""
+        """Persist self-contained epigenetic seed-code colony (pruned to `active_layers()` compressors/retinas!)."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         comp = compressor if compressor is not None else self.compressor
-        man = manifold if manifold is not None else self.manifold
+        ret = retina if retina is not None else self.retina
+        man = manifold if manifold is not None else (getattr(ret, "manifold", None) if ret is not None else self.manifold)
         act = set(self.active_layers())
         comp_slim = (
             {int(li): {k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v) for k, v in d.items()} for li, d in comp.items() if int(li) in act}
@@ -992,6 +1007,10 @@ class SeedCodeSymbiontColony:
             {int(li): {k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v) for k, v in d.items()} for li, d in man.items() if int(li) in act}
             if man is not None else None
         )
+        if ret is None and man_slim is not None:
+            from .retina import PCAManifoldRetina
+            ret = PCAManifoldRetina(self.layers, man_slim)
+        retina_state = ret.state_dict(active_layers=sorted(act)) if ret is not None else None
         payload = dict(
             arch=ARCH_V3_SEED_CODE_COLONY,
             serving_mode="capability",
@@ -1002,6 +1021,7 @@ class SeedCodeSymbiontColony:
             cfg=self.cfg.__dict__,
             compressor=comp_slim,
             manifold=man_slim,
+            retina_state=retina_state,
             mu_xs_t=self.mu_xs_t.cpu(), sd_xs_t=self.sd_xs_t.cpu(),
             mu_xg_t=self.mu_xg_t.cpu(), sd_xg_t=self.sd_xg_t.cpu(),
             mu_xs_c=self.mu_xs_c.cpu(), sd_xs_c=self.sd_xs_c.cpu(),
@@ -1024,6 +1044,14 @@ class SeedCodeSymbiontColony:
         obj = cls(ck["layers"], cfg=SeedCodeColonyConfig(**ck["cfg"]))
         obj.compressor = ck.get("compressor")
         obj.manifold = ck.get("manifold")
+        if ck.get("retina_state") is not None:
+            from .retina import load_retina_state
+            obj.retina = load_retina_state(ck["retina_state"])
+            if obj.manifold is None and hasattr(obj.retina, "manifold"):
+                obj.manifold = obj.retina.manifold
+        elif obj.manifold is not None:
+            from .retina import PCAManifoldRetina
+            obj.retina = PCAManifoldRetina(obj.layers, obj.manifold)
         obj.mu_xs_t = ck["mu_xs_t"]
         obj.sd_xs_t = ck["sd_xs_t"]
         obj.mu_xg_t = ck["mu_xg_t"]

@@ -1,6 +1,20 @@
 """Colony Physics v3: Living SSM-Graph Symbiont on the Host Residual Stream (Mode 2)."""
 from .colony_v3 import ColonyNetV3, effective_rank, mean_pairwise_cosine
 from .config import ColonyV3Config
+from .contrastive_retina import (
+    D_SLOT_E1,
+    MultilayerContrastiveRetina,
+    build_e1_domain_tensors_eval,
+    build_e1_domain_tensors_oof,
+)
+from .retina import (
+    ContrastiveSensoryRetina,
+    PCAManifoldRetina,
+    RETINA_REGISTRY,
+    SensoryRetina,
+    load_retina_state,
+    register_retina,
+)
 from .critic_organ import (
     CriticOrganConfig,
     DIM_COMMIT,
@@ -58,7 +72,17 @@ __all__ = [
     "CriticOrganConfig",
     "D_GLOB_COMMIT",
     "D_GLOB_SINGLE",
+    "ContrastiveSensoryRetina",
     "D_SLOT",
+    "D_SLOT_E1",
+    "MultilayerContrastiveRetina",
+    "PCAManifoldRetina",
+    "RETINA_REGISTRY",
+    "SensoryRetina",
+    "build_e1_domain_tensors_eval",
+    "build_e1_domain_tensors_oof",
+    "load_retina_state",
+    "register_retina",
     "DIM_COMMIT",
     "DIM_CROSS",
     "DIM_DREAM",
