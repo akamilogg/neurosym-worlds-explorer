@@ -265,6 +265,196 @@ if HAS_TRITON:
 
                 tl.store(OUT_ptr + w * out_stride_w + b, pop_vote + lin_vote + bo_reg)
 
+    @triton.jit
+    def _sram_mobile_colony_eval_kernel(
+        XS_ptr, xs_stride_b, xs_stride_s,       # (B, S_TOT, D_SLOT) per-(layer, time_bin) sensory bank
+        ZG_ptr, zg_stride_w, zg_stride_b,       # (W, B, K_GLOB) pre-projected global proprioception
+        XG_ptr, xg_stride_b,                    # (B, D_GLOB) raw global features for linear skip
+        SLOT_ptr,                               # (N,) int32 anatomical coordinate slot_idx in [0, S_TOT)
+        ALIVE_ptr,                              # (N,) float32 living mask (1.0 or 0.0)
+        WL_ptr, wl_stride_w,                    # (W, N, DH, D_SLOT) per-agent local sensory weights
+        WG_ptr, wg_stride_w,                    # (W, N, DH, K_GLOB) per-agent global proprio weights
+        BS_ptr, bs_stride_w,                    # (W, N, DH)
+        WC_ptr, wc_stride_w,                    # (W, N, 2*DK+DM+1, DH) Key-Query comm weights
+        WO_ptr, wo_stride_w,                    # (W, N, DH+DM) output vote weights
+        WCOMP_ptr, wcomp_stride_w,              # (W, N) set-level lateral-inhibition competition weights
+        WLIN_ptr, wlin_stride_w,                # (W, D_GLOB) global linear skip
+        BO_ptr,                                 # (W,)
+        OUT_ptr, out_stride_w,                  # (W, B)
+        Q_TOT, D_GLOB, INV_ALIVE,
+        N: tl.constexpr, DH: tl.constexpr, DK: tl.constexpr, DM: tl.constexpr,
+        D_SLOT: tl.constexpr, K_GLOB: tl.constexpr, BLOCK_G: tl.constexpr,
+        M_SET: tl.constexpr, BLOCK_Q: tl.constexpr,
+    ):
+        """Fused SRAM-resident Mobile Multi-Layer Colony + Set-Level Lateral Inhibition kernel!
+
+        - Each of `N` mobile agents (`N = 32` or `64`) reads ONLY its own `(layer_i, time_bin_i)` slot from
+          the multi-layer sensory bank (`SLOT_ptr[n]`), communicates across layers via an exact self-excluded
+          Key-Query associative field, and (when `M_SET > 1`) competes across all `M_SET` sibling candidates
+          via exact rival-margin lateral inhibition (`u_m - max_{m'!=m} u_{m'}`) strictly inside SRAM registers!
+        - ZERO intermediate `(W, Q, M, N, ...)` HBM tensors are ever allocated!
+        """
+        w = tl.program_id(0).to(tl.int64)
+        pid_q = tl.program_id(1).to(tl.int64)
+        q_start = pid_q * BLOCK_Q
+
+        offs_n = tl.arange(0, N)
+        offs_h = tl.arange(0, DH)
+        offs_k = tl.arange(0, DK)
+        offs_m = tl.arange(0, DM)
+        offs_g = tl.arange(0, BLOCK_G)
+        m_g = offs_g < D_GLOB
+
+        # Load world-invariant anatomical coordinates & compact weights ONCE into registers!
+        slot_n = tl.load(SLOT_ptr + offs_n).to(tl.int64)                      # (N,)
+        alive_n = tl.load(ALIVE_ptr + offs_n).to(tl.float32)                  # (N,)
+        bs_reg = tl.load(BS_ptr + w * bs_stride_w + offs_n[:, None] * DH + offs_h[None, :]).to(tl.float32)
+        wo_base = WO_ptr + w * wo_stride_w
+        wo_s = tl.load(wo_base + offs_n[:, None] * (DH + DM) + offs_h[None, :]).to(tl.float32)
+        wo_r = tl.load(wo_base + offs_n[:, None] * (DH + DM) + (DH + offs_m[None, :])).to(tl.float32)
+        wcomp_reg = tl.load(WCOMP_ptr + w * wcomp_stride_w + offs_n).to(tl.float32)
+        wlin_reg = tl.load(WLIN_ptr + w * wlin_stride_w + offs_g, mask=m_g, other=0.0).to(tl.float32)
+        bo_reg = tl.load(BO_ptr + w).to(tl.float32)
+
+        wl_base = WL_ptr + w * wl_stride_w
+        wg_base = WG_ptr + w * wg_stride_w
+        wc_base = WC_ptr + w * wc_stride_w
+        comm_out = 2 * DK + DM + 1
+
+        offs_ms = tl.arange(0, M_SET)
+
+        for qi in range(0, BLOCK_Q):
+            q = q_start + qi
+            if q < Q_TOT:
+                if M_SET == 1:
+                    b = q
+                    # 1. Local anatomical sensory cortex (each agent reads its OWN layer/time slot!)
+                    s_acc = bs_reg
+                    xs_b = XS_ptr + b * xs_stride_b
+                    for di in tl.static_range(0, D_SLOT):
+                        x_di = tl.load(xs_b + slot_n * xs_stride_s + di).to(tl.float32)  # (N,)
+                        w_di = tl.load(wl_base + (offs_n[:, None] * DH + offs_h[None, :]) * D_SLOT + di).to(tl.float32)
+                        s_acc += x_di[:, None] * w_di
+                    zg_b = ZG_ptr + w * zg_stride_w + b * zg_stride_b
+                    for ki in tl.static_range(0, K_GLOB):
+                        z_k = tl.load(zg_b + ki).to(tl.float32)
+                        wg_k = tl.load(wg_base + (offs_n[:, None] * DH + offs_h[None, :]) * K_GLOB + ki).to(tl.float32)
+                        s_acc += z_k * wg_k
+                    s = (2.0 * tl.sigmoid(2.0 * s_acc) - 1.0) * alive_n[:, None]
+
+                    # 2. Cross-layer Key-Query associative field (exact self-exclusion in registers!)
+                    k_acc = tl.zeros((N, DK), dtype=tl.float32)
+                    q_acc = tl.zeros((N, DK), dtype=tl.float32)
+                    m_acc = tl.zeros((N, DM), dtype=tl.float32)
+                    e_acc = tl.zeros((N,), dtype=tl.float32)
+                    for hi in tl.static_range(0, DH):
+                        s_hi = tl.sum(tl.where(offs_h[None, :] == hi, s, 0.0), axis=1)
+                        wk = tl.load(wc_base + (offs_n[:, None] * comm_out + offs_k[None, :]) * DH + hi).to(tl.float32)
+                        wq = tl.load(wc_base + (offs_n[:, None] * comm_out + (DK + offs_k[None, :])) * DH + hi).to(tl.float32)
+                        wm = tl.load(wc_base + (offs_n[:, None] * comm_out + (2 * DK + offs_m[None, :])) * DH + hi).to(tl.float32)
+                        we = tl.load(wc_base + (offs_n * comm_out + (2 * DK + DM)) * DH + hi).to(tl.float32)
+                        k_acc += s_hi[:, None] * wk
+                        q_acc += s_hi[:, None] * wq
+                        m_acc += s_hi[:, None] * wm
+                        e_acc += s_hi * we
+
+                    k_pos = tl.where(k_acc > 0.0, k_acc + 1.0, tl.exp(k_acc)) + 1e-4
+                    q_pos = tl.where(q_acc > 0.0, q_acc + 1.0, tl.exp(q_acc)) + 1e-4
+                    k_hat = k_pos / tl.sqrt(tl.sum(k_pos * k_pos, axis=1))[:, None]
+                    q_hat = q_pos / tl.sqrt(tl.sum(q_pos * q_pos, axis=1))[:, None]
+                    m_vec = 2.0 * tl.sigmoid(2.0 * m_acc) - 1.0
+                    e_vec = tl.sigmoid(e_acc) * alive_n
+                    ek = e_vec[:, None] * k_hat
+
+                    Z_sum = tl.sum(ek, axis=0)
+                    q_dot_ek = tl.sum(q_hat * ek, axis=1)
+                    den = tl.maximum(tl.sum(q_hat * (Z_sum[None, :] - ek), axis=1), 0.0) + 1.0
+                    num = -q_dot_ek[:, None] * m_vec
+                    for ki in tl.static_range(0, DK):
+                        ek_ki = tl.sum(tl.where(offs_k[None, :] == ki, ek, 0.0), axis=1)
+                        q_ki = tl.sum(tl.where(offs_k[None, :] == ki, q_hat, 0.0), axis=1)
+                        F_row = tl.sum(ek_ki[:, None] * m_vec, axis=0)
+                        num += q_ki[:, None] * F_row[None, :]
+                    r = (num / den[:, None]) * alive_n[:, None]
+
+                    u_n = (tl.sum(s * wo_s, axis=1) + tl.sum(r * wo_r, axis=1)) * alive_n
+                    pop_vote = tl.sum(u_n, axis=0) * INV_ALIVE
+                    xg_v = tl.load(XG_ptr + b * xg_stride_b + offs_g, mask=m_g, other=0.0).to(tl.float32)
+                    lin_vote = tl.sum(xg_v * wlin_reg, axis=0)
+                    tl.store(OUT_ptr + w * out_stride_w + b, pop_vote + lin_vote + bo_reg)
+                else:
+                    # Set-level evaluation over all M_SET candidates of prompt `q` strictly in SRAM registers!
+                    u_mat = tl.zeros((M_SET, N), dtype=tl.float32)
+                    lin_vec = tl.zeros((M_SET,), dtype=tl.float32)
+                    for mi in tl.static_range(0, M_SET):
+                        b = q * M_SET + mi
+                        s_acc = bs_reg
+                        xs_b = XS_ptr + b * xs_stride_b
+                        for di in tl.static_range(0, D_SLOT):
+                            x_di = tl.load(xs_b + slot_n * xs_stride_s + di).to(tl.float32)
+                            w_di = tl.load(wl_base + (offs_n[:, None] * DH + offs_h[None, :]) * D_SLOT + di).to(tl.float32)
+                            s_acc += x_di[:, None] * w_di
+                        zg_b = ZG_ptr + w * zg_stride_w + b * zg_stride_b
+                        for ki in tl.static_range(0, K_GLOB):
+                            z_k = tl.load(zg_b + ki).to(tl.float32)
+                            wg_k = tl.load(wg_base + (offs_n[:, None] * DH + offs_h[None, :]) * K_GLOB + ki).to(tl.float32)
+                            s_acc += z_k * wg_k
+                        s = (2.0 * tl.sigmoid(2.0 * s_acc) - 1.0) * alive_n[:, None]
+
+                        k_acc = tl.zeros((N, DK), dtype=tl.float32)
+                        q_acc = tl.zeros((N, DK), dtype=tl.float32)
+                        m_acc = tl.zeros((N, DM), dtype=tl.float32)
+                        e_acc = tl.zeros((N,), dtype=tl.float32)
+                        for hi in tl.static_range(0, DH):
+                            s_hi = tl.sum(tl.where(offs_h[None, :] == hi, s, 0.0), axis=1)
+                            wk = tl.load(wc_base + (offs_n[:, None] * comm_out + offs_k[None, :]) * DH + hi).to(tl.float32)
+                            wq = tl.load(wc_base + (offs_n[:, None] * comm_out + (DK + offs_k[None, :])) * DH + hi).to(tl.float32)
+                            wm = tl.load(wc_base + (offs_n[:, None] * comm_out + (2 * DK + offs_m[None, :])) * DH + hi).to(tl.float32)
+                            we = tl.load(wc_base + (offs_n * comm_out + (2 * DK + DM)) * DH + hi).to(tl.float32)
+                            k_acc += s_hi[:, None] * wk
+                            q_acc += s_hi[:, None] * wq
+                            m_acc += s_hi[:, None] * wm
+                            e_acc += s_hi * we
+
+                        k_pos = tl.where(k_acc > 0.0, k_acc + 1.0, tl.exp(k_acc)) + 1e-4
+                        q_pos = tl.where(q_acc > 0.0, q_acc + 1.0, tl.exp(q_acc)) + 1e-4
+                        k_hat = k_pos / tl.sqrt(tl.sum(k_pos * k_pos, axis=1))[:, None]
+                        q_hat = q_pos / tl.sqrt(tl.sum(q_pos * q_pos, axis=1))[:, None]
+                        m_vec = 2.0 * tl.sigmoid(2.0 * m_acc) - 1.0
+                        e_vec = tl.sigmoid(e_acc) * alive_n
+                        ek = e_vec[:, None] * k_hat
+
+                        Z_sum = tl.sum(ek, axis=0)
+                        q_dot_ek = tl.sum(q_hat * ek, axis=1)
+                        den = tl.maximum(tl.sum(q_hat * (Z_sum[None, :] - ek), axis=1), 0.0) + 1.0
+                        num = -q_dot_ek[:, None] * m_vec
+                        for ki in tl.static_range(0, DK):
+                            ek_ki = tl.sum(tl.where(offs_k[None, :] == ki, ek, 0.0), axis=1)
+                            q_ki = tl.sum(tl.where(offs_k[None, :] == ki, q_hat, 0.0), axis=1)
+                            F_row = tl.sum(ek_ki[:, None] * m_vec, axis=0)
+                            num += q_ki[:, None] * F_row[None, :]
+                        r = (num / den[:, None]) * alive_n[:, None]
+
+                        u_n = (tl.sum(s * wo_s, axis=1) + tl.sum(r * wo_r, axis=1)) * alive_n
+                        u_mat = tl.where(offs_ms[:, None] == mi, u_n[None, :], u_mat)
+
+                        xg_v = tl.load(XG_ptr + b * xg_stride_b + offs_g, mask=m_g, other=0.0).to(tl.float32)
+                        lv = tl.sum(xg_v * wlin_reg, axis=0)
+                        lin_vec = tl.where(offs_ms == mi, lv, lin_vec)
+
+                    # Exact Basal-Ganglia lateral inhibition across M_SET sibling candidates in SRAM!
+                    top1_val = tl.max(u_mat, axis=0)                                        # (N,)
+                    top1_idx = tl.argmax(u_mat, axis=0)                                     # (N,)
+                    is_first_top1 = (offs_ms[:, None] == top1_idx[None, :])
+                    top2_val = tl.max(tl.where(is_first_top1, -1e9, u_mat), axis=0)         # (N,)
+                    rival_max = tl.where(is_first_top1, top2_val[None, :], top1_val[None, :])
+                    gap = u_mat - rival_max                                                 # (M_SET, N)
+                    comp_term = wcomp_reg[None, :] * (2.0 * tl.sigmoid(2.0 * gap) - 1.0)
+                    votes_mat = (u_mat + comp_term) * alive_n[None, :]                      # (M_SET, N)
+                    pop_scores = tl.sum(votes_mat, axis=1) * INV_ALIVE                      # (M_SET,)
+                    final_scores = pop_scores + lin_vec + bo_reg
+                    tl.store(OUT_ptr + w * out_stride_w + q * M_SET + offs_ms, final_scores)
+
 
 def triton_concept_tap_accum(
     h_flat: torch.Tensor,
@@ -492,3 +682,141 @@ def triton_sram_multiagent_eval(
     scores = pop_vote + lin_vote + b["b_out"].float()
     margin = F.softplus(b["margin"].float().squeeze(-1))
     return scores, margin
+
+
+def triton_sram_mobile_colony_eval(
+    X_slots: torch.Tensor,
+    X_glob: torch.Tensor,
+    slot_idx: torch.Tensor,
+    alive_mask: torch.Tensor,
+    b: dict,
+    *,
+    N: int,
+    Dh: int,
+    Dk: int,
+    Dm: int,
+    D_slot: int,
+    K_glob: int,
+    M_set: int = 1,
+    return_agent_votes: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """SRAM-resident Mobile Multi-Layer Colony + Set-Level Lateral Inhibition evaluator!
+
+    Args:
+      - `X_slots`: `(B, S_TOT, D_SLOT)` per-(layer, time_bin) sensory bank (where `B = Q * M_set`)
+      - `X_glob`:  `(B, D_GLOB)` global proprioception features
+      - `slot_idx`: `(N,)` int32/int64 anatomical coordinate per living agent
+      - `alive_mask`: `(N,)` float32/bool living indicator
+      - `M_set`: `1` for Organ 1A (single draft), `M` (power of 2, e.g. `8`) for Organ 1B set-level competition
+      - `return_agent_votes`: when True (champion causal credit only!), returns exact `agent_votes (W, B, N)`
+
+    Returns `(scores (W, B), margin (W,), agent_votes_or_None)`.
+    """
+    W = int(b["V_glob"].shape[0])
+    B, D_glob = int(X_glob.shape[0]), int(X_glob.shape[1])
+    assert B % int(M_set) == 0, f"B={B} must be divisible by M_set={M_set}"
+    Q_tot = B // int(M_set)
+    dev = X_glob.device
+    n_alive = float(alive_mask.float().sum().clamp_min(1.0).item())
+    inv_alive = 1.0 / n_alive
+    is_pow2 = lambda x: x > 0 and (x & (x - 1)) == 0
+
+    if (
+        (not return_agent_votes)
+        and HAS_TRITON
+        and dev.type == "cuda"
+        and is_pow2(N) and is_pow2(Dh) and is_pow2(Dk) and is_pow2(Dm)
+        and is_pow2(K_glob) and is_pow2(M_set)
+        and D_glob <= 128
+    ):
+        _sanitize_cc_once()
+        xsc = X_slots.float().contiguous()
+        xgc = X_glob.float().contiguous()
+        V = F.normalize(b["V_glob"].float(), dim=-1)
+        Z = torch.einsum("bi,wki->wbk", xgc, V).contiguous()
+        sl_c = slot_idx.to(device=dev, dtype=torch.int32).contiguous()
+        al_c = alive_mask.to(device=dev, dtype=torch.float32).contiguous()
+        wl_c = b["w_local"].float().contiguous()
+        wg_c = b["w_glob"].float().contiguous()
+        bs_c = b["b_sense"].float().contiguous()
+        wc_c = b["w_comm"].float().contiguous()
+        wo_c = b["w_out"].float().contiguous()
+        wcomp_c = b["w_comp"].float().contiguous()
+        wlin_c = b["w_lin"].float().contiguous()
+        bo_c = b["b_out"].float().squeeze(-1).contiguous()
+        out = torch.empty((W, B), device=dev, dtype=torch.float32)
+
+        block_g = max(16, 1 << (D_glob - 1).bit_length())
+        if int(M_set) == 1:
+            block_q = 32 if Q_tot >= 64 else max(1, min(16, Q_tot))
+        else:
+            block_q = 8 if Q_tot >= 16 else max(1, min(4, Q_tot))
+        grid = (W, (Q_tot + block_q - 1) // block_q)
+        _sram_mobile_colony_eval_kernel[grid](
+            xsc, xsc.stride(0), xsc.stride(1),
+            Z, Z.stride(0), Z.stride(1),
+            xgc, xgc.stride(0),
+            sl_c, al_c,
+            wl_c, wl_c.stride(0),
+            wg_c, wg_c.stride(0),
+            bs_c, bs_c.stride(0),
+            wc_c, wc_c.stride(0),
+            wo_c, wo_c.stride(0),
+            wcomp_c, wcomp_c.stride(0),
+            wlin_c, wlin_c.stride(0),
+            bo_c,
+            out, out.stride(0),
+            Q_tot, D_glob, inv_alive,
+            N=N, DH=Dh, DK=Dk, DM=Dm, D_SLOT=D_slot, K_GLOB=K_glob,
+            BLOCK_G=block_g, M_SET=int(M_set), BLOCK_Q=block_q,
+        )
+        margin = F.softplus(b["margin"].float().squeeze(-1))
+        return out, margin, None
+
+    # Exact PyTorch reference (used on CPU, parity tests, and champion Leave-One-Agent-Out credit!)
+    xsf = X_slots.float()                                               # (B, S_TOT, D_SLOT)
+    xgf = X_glob.float()                                                # (B, D_GLOB)
+    sl = slot_idx.to(device=dev, dtype=torch.long)                      # (N,)
+    al = alive_mask.to(device=dev, dtype=torch.float32)                 # (N,)
+    x_loc = xsf.index_select(1, sl)                                     # (B, N, D_SLOT)
+    V = F.normalize(b["V_glob"].float(), dim=-1)
+    z_g = torch.einsum("bi,wki->wbk", xgf, V)                           # (W, B, K_GLOB)
+
+    s_loc = torch.einsum("bni,wnhi->wbnh", x_loc, b["w_local"].float())
+    s_glb = torch.einsum("wbk,wnhk->wbnh", z_g, b["w_glob"].float())
+    s = torch.tanh(s_loc + s_glb + b["b_sense"].float().unsqueeze(1)) * al.view(1, 1, N, 1)
+
+    cr = torch.einsum("wbnh,wnch->wbnc", s, b["w_comm"].float())
+    k = F.normalize(F.elu(cr[..., :Dk]) + 1.0 + 1e-4, dim=-1)
+    q = F.normalize(F.elu(cr[..., Dk:2 * Dk]) + 1.0 + 1e-4, dim=-1)
+    m = torch.tanh(cr[..., 2 * Dk:2 * Dk + Dm])
+    e = torch.sigmoid(cr[..., -1]) * al.view(1, 1, N)
+    ek = e.unsqueeze(-1) * k
+    F_sum = torch.einsum("wbnk,wbnm->wbkm", ek, m)
+    Z_sum = ek.sum(dim=2)
+    q_dot_ek = (q * ek).sum(dim=-1)
+    num = torch.einsum("wbnk,wbkm->wbnm", q, F_sum) - q_dot_ek.unsqueeze(-1) * m
+    den = (q * (Z_sum.unsqueeze(2) - ek)).sum(dim=-1).clamp_min(0.0) + 1.0
+    r = (num / den.unsqueeze(-1)) * al.view(1, 1, N, 1)
+
+    sr = torch.cat([s, r], dim=-1)
+    u = torch.einsum("wbna,wna->wbn", sr, b["w_out"].float()) * al.view(1, 1, N)
+
+    if int(M_set) > 1:
+        u_q = u.view(W, Q_tot, int(M_set), N)
+        top1_val, top1_idx = u_q.max(dim=2, keepdim=True)
+        m_arange = torch.arange(int(M_set), device=dev).view(1, 1, int(M_set), 1)
+        is_first_top1 = (m_arange == top1_idx)
+        top2_val = u_q.masked_fill(is_first_top1, -1e9).max(dim=2, keepdim=True).values
+        rival_max = torch.where(is_first_top1, top2_val, top1_val)
+        gap = u_q - rival_max
+        wcomp = b["w_comp"].float().view(W, 1, 1, N)
+        votes = ((u_q + wcomp * torch.tanh(gap)) * al.view(1, 1, 1, N)).view(W, B, N)
+    else:
+        votes = u
+
+    pop_vote = votes.sum(dim=-1) * inv_alive
+    lin_vote = torch.einsum("bi,wi->wb", xgf, b["w_lin"].float())
+    scores = pop_vote + lin_vote + b["b_out"].float()
+    margin = F.softplus(b["margin"].float().squeeze(-1))
+    return scores, margin, (votes if return_agent_votes else None)

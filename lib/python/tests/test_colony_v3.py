@@ -785,6 +785,143 @@ class TestColonyV3(unittest.TestCase):
             st2 = col.evolve(Xs, yf, Xcm, yok, commit_valid_mask=cm_mask, warm_start=True, keep_norm_stats=True, device=str(dev))
             self.assertGreater(st2["train_trigger_auroc"], 0.75)
 
+    def test_11_mobile_multilayer_colony_sram_and_mitosis(self):
+        """Verify Triton SRAM parity for N=64 Mobile Colony (M=1 & M=8 lateral inhibition) AND real layer migration!"""
+        from colony_world.v3 import (
+            D_GLOB_COMMIT,
+            D_GLOB_SINGLE,
+            D_SLOT,
+            MobileColonyConfig,
+            MobileSubOrganNet,
+            MobileSymbiontColony,
+            T_BINS,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        torch.manual_seed(77)
+
+        # 1. Exact SRAM Triton vs PyTorch parity for BOTH M_set=1 (Organ 1A) and M_set=8 (Organ 1B lateral inhibition!)
+        S = 7
+        net1a = MobileSubOrganNet(S, D_GLOB_SINGLE, n_agents=64, h_dim=4, k_dim=4, m_dim=4, k_glob=8)
+        pop1a = net1a.init_dna(W=16, seed=11, device=str(dev))
+        Xs_a = torch.randn(48, S * T_BINS, D_SLOT, device=dev)
+        Xg_a = torch.randn(48, D_GLOB_SINGLE, device=dev)
+        sc_tri, m_tri, _ = net1a.forward_worlds(pop1a, Xs_a, Xg_a, M_set=1, use_triton=True)
+        sc_ref, m_ref, _ = net1a.forward_worlds(pop1a, Xs_a, Xg_a, M_set=1, use_triton=False)
+        self.assertLess(float((sc_tri - sc_ref).abs().max().item()), 1e-3)
+        self.assertLess(float((m_tri - m_ref).abs().max().item()), 1e-5)
+
+        net1b = MobileSubOrganNet(S, D_GLOB_COMMIT, n_agents=64, h_dim=4, k_dim=4, m_dim=4, k_glob=8)
+        pop1b = net1b.init_dna(W=16, seed=13, device=str(dev))
+        Q_t, M_t = 12, 8
+        Xs_b = torch.randn(Q_t * M_t, S * T_BINS, D_SLOT, device=dev)
+        Xg_b = torch.randn(Q_t * M_t, D_GLOB_COMMIT, device=dev)
+        sc_tri_b, m_tri_b, _ = net1b.forward_worlds(pop1b, Xs_b, Xg_b, M_set=M_t, use_triton=True)
+        sc_ref_b, m_ref_b, _ = net1b.forward_worlds(pop1b, Xs_b, Xg_b, M_set=M_t, use_triton=False)
+        self.assertLess(float((sc_tri_b - sc_ref_b).abs().max().item()), 1e-3)
+        self.assertLess(float((m_tri_b - m_ref_b).abs().max().item()), 1e-5)
+
+        # 2. Planted-Signal Evolutionary Layer Migration Test:
+        #    ONLY layer index 5 (host layer L24) carries the true failure/rescue signal; layers 0..4 & 6 are pure noise!
+        #    Global proprioception is pure noise -> evolution MUST migrate living agents into layer L24!
+        layers = [4, 8, 12, 16, 20, 24, 27]
+        Q = 80
+        M = 4
+        Xs = torch.randn(Q, S * T_BINS, D_SLOT)
+        Xg = torch.randn(Q, D_GLOB_SINGLE) * 0.1  # noise!
+        yf = torch.zeros(Q, dtype=torch.bool)
+        yf[:28] = True
+        # Plant strong signal strictly in layer_idx=5 (slots 20..23 -> host layer 24)!
+        Xs[:28, 5 * T_BINS:(5 + 1) * T_BINS, :4] += 3.0
+
+        Xsc = torch.randn(Q, M, S * T_BINS, D_SLOT)
+        Xgc = torch.randn(Q, M, D_GLOB_COMMIT) * 0.1
+        yok = torch.zeros(Q, M, dtype=torch.bool)
+        yok[28:, 0] = True
+        yok[:28, 2] = True
+        Xsc[:28, 2, 5 * T_BINS:(5 + 1) * T_BINS, 5:10] += 3.5
+
+        cfg = MobileColonyConfig(
+            n_agents=32, w_evo=64, gens=120, migrate_every=20, migrate_frac=0.25,
+            sigma=0.16, lr=0.07, seed=42,
+        )
+        col = MobileSymbiontColony(layers, manifold={}, cfg=cfg)
+        init_l24 = col.trigger_net.layer_census(layers)[24]  # uniform start (~4-5 out of 32)
+        st = col.evolve(Xs, Xg, yf, Xsc, Xgc, yok, device=str(dev))
+        final_l24 = st["trigger_layers"][24]
+        self.assertGreater(st["train_trigger_auroc"], 0.90)
+        # Verify living agents genuinely migrated into the planted rewarding layer L24 (strictly > initial uniform share!)
+        self.assertGreater(
+            final_l24, init_l24 + 3,
+            f"Expected chemotactic migration to L24! init={init_l24} final={st['trigger_layers']}",
+        )
+
+    def test_12_seed_code_lamarckian_vs_darwinian_inheritance(self):
+        """Verify procedural G(s,c) exact parity vs explicit materialization AND Lamarckian vs Darwinian (C5) replication."""
+        from colony_world.v3 import (
+            D_GLOB_COMMIT,
+            D_GLOB_SINGLE,
+            D_SLOT,
+            ProceduralSeedCodeOrgan,
+            SeedCodeColonyConfig,
+            SeedCodeSymbiontColony,
+            T_BINS,
+        )
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        torch.manual_seed(55)
+
+        # 1. Exact parity between factorized procedural forward and explicit materialized weight matrices!
+        S, Q, M = 7, 6, 4
+        org = ProceduralSeedCodeOrgan(S, D_GLOB_COMMIT, n_agents=16, code_dim=16, seed=11, device=str(dev))
+        Xs = torch.randn(Q * M, S * T_BINS, D_SLOT, device=dev)
+        Xg = torch.randn(Q * M, D_GLOB_COMMIT, device=dev)
+        sc_fac, dm_fac, v_fac = org.forward(Xs, Xg, M_set=M, materialize_ref=False)
+        sc_mat, dm_mat, v_mat = org.forward(Xs, Xg, M_set=M, materialize_ref=True)
+        self.assertLess(float((sc_fac - sc_mat).abs().max().item()), 1e-4)
+        self.assertLess(float((v_fac - v_mat).abs().max().item()), 1e-4)
+        self.assertAlmostEqual(float(dm_fac.item()), float(dm_mat.item()), places=5)
+
+        # 2. Strict inheritance contract check:
+        #    Darwinian C5 (`alpha=0.0`): daughter inherits parent.code_birth (NOT parent.code)!
+        #    Lamarckian (`alpha=1.0`): daughter inherits parent.code (learned code encoded back to seed)!
+        org_d = ProceduralSeedCodeOrgan(S, D_GLOB_SINGLE, n_agents=8, code_dim=16, seed=21, device="cpu")
+        org_d.code_birth.fill_(0.0)
+        org_d.code.fill_(0.9)  # strong simulated lifetime learning
+        cred = torch.tensor([-5.0, -4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 5.0])
+        org_d.replicate_generation(cred, inherit_alpha=0.0, frac=0.25, mut_std=0.0, p_speciate=0.0, crossover_prob=0.0)
+        # In Darwinian C5, BOTH survivors and offspring must remain at birth seed 0.0!
+        self.assertLess(float(org_d.code_birth.abs().max().item()), 1e-6)
+        self.assertLess(float(org_d.code.abs().max().item()), 1e-6)
+
+        org_l = ProceduralSeedCodeOrgan(S, D_GLOB_SINGLE, n_agents=8, code_dim=16, seed=21, device="cpu")
+        org_l.code_birth.fill_(0.0)
+        org_l.code.fill_(0.9)
+        org_l.replicate_generation(cred, inherit_alpha=1.0, frac=0.25, mut_std=0.0, p_speciate=0.0, crossover_prob=0.0)
+        # In Lamarckian, BOTH survivors and offspring must consolidate learned 0.9 into `code_birth`!
+        self.assertTrue(torch.allclose(org_l.code_birth, torch.full_like(org_l.code_birth, 0.9), atol=1e-6))
+
+        # 3. End-to-end smoke across all 4 inheritance modes
+        layers = [4, 8, 12, 14, 18, 22, 27]
+        Qs = 40
+        Xs_t = torch.randn(Qs, S * T_BINS, D_SLOT)
+        Xg_t = torch.randn(Qs, D_GLOB_SINGLE)
+        yf = torch.zeros(Qs, dtype=torch.bool)
+        yf[:14] = True
+        Xs_t[:14, 12:16, :4] += 2.5
+        Xsc_t = torch.randn(Qs, M, S * T_BINS, D_SLOT)
+        Xgc_t = torch.randn(Qs, M, D_GLOB_COMMIT)
+        yok = torch.zeros(Qs, M, dtype=torch.bool)
+        yok[14:, 0] = True
+        yok[:14, 1] = True
+        Xsc_t[:14, 1, 24:28, 5:10] += 3.0
+        for mode in ("selection_c6", "darwinian_c5", "epigenetic_0.5", "lamarckian"):
+            col = SeedCodeSymbiontColony(
+                layers, cfg=SeedCodeColonyConfig(inheritance=mode, n_agents=16, n_generations=3, life_steps=8, seed=7)
+            )
+            st = col.evolve_generations(Xs_t, Xg_t, yf, Xsc_t, Xgc_t, yok, device=str(dev))
+            self.assertEqual(st["inheritance"], mode)
+
 
 if __name__ == "__main__":
     unittest.main()

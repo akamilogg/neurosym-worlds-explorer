@@ -29,6 +29,26 @@ from .dream_surrogate import (
 )
 from .evodevo import EvoDevoConfig, EvoDevoDeveloper
 from .hook import ColonyV3ResidualHook, causal_ssm_scan, compute_proprio_from_logits
+from .mobile_colony import (
+    D_GLOB_COMMIT,
+    D_GLOB_SINGLE,
+    D_SLOT,
+    MobileColonyConfig,
+    MobileSubOrganNet,
+    MobileSymbiontColony,
+    T_BINS,
+    compress_concept_seq,
+    extract_multilayer_commit_features,
+    extract_multilayer_single_features,
+    fit_multilayer_compressor,
+    fit_multilayer_passing_manifold,
+)
+from .seed_code_colony import (
+    INHERITANCE_MODES,
+    ProceduralSeedCodeOrgan,
+    SeedCodeColonyConfig,
+    SeedCodeSymbiontColony,
+)
 from .tracer import trace_residual_steps
 
 __all__ = [
@@ -36,6 +56,9 @@ __all__ = [
     "ColonyV3Config",
     "ColonyV3ResidualHook",
     "CriticOrganConfig",
+    "D_GLOB_COMMIT",
+    "D_GLOB_SINGLE",
+    "D_SLOT",
     "DIM_COMMIT",
     "DIM_CROSS",
     "DIM_DREAM",
@@ -48,19 +71,28 @@ __all__ = [
     "EvoDevoDeveloper",
     "LivingCriticColony",
     "LivingSubOrganNet",
+    "MobileColonyConfig",
+    "MobileSubOrganNet",
+    "MobileSymbiontColony",
     "SLICE_CROSS",
     "SLICE_DREAM",
     "SLICE_PROPRIO",
     "SLICE_SSM",
+    "T_BINS",
     "auroc_score",
     "build_dream_pool",
     "causal_ssm_scan",
     "colbert_maxsim_batch",
     "colbert_maxsim_single",
+    "compress_concept_seq",
     "compute_proprio_from_logits",
     "effective_rank",
     "extract_cross_candidate_features",
+    "extract_multilayer_commit_features",
+    "extract_multilayer_single_features",
     "extract_single_features",
+    "fit_multilayer_compressor",
+    "fit_multilayer_passing_manifold",
     "fit_passing_manifold",
     "mean_pairwise_cosine",
     "trace_residual_steps",
