@@ -121,6 +121,15 @@ El sistema integra el papel del maestro externo, la colonia móvil y la consolid
 4. **Recalibración en Ronda $r+1$:**
    - Sobre `H_{r+1}` se mide primero el apilado directo con la colonia anterior y después se **recalibra la retina + evoluciona la colonia sobre los fallos residuales de `H_{r+1}`**, desplazando la frontera del techo hacia arriba en cada ciclo.
 
+### 3.1. Simbiosis Especulativa: `MTP + Colony-MoE` (Intercepción en *Streaming* `≤ 1.1×`)
+La integración natural de esta arquitectura en modelos modernos con **MTP (*Multi-Token Prediction*)** coloca la Colonia-MoE **al cierre de cada bloque MTP ($M \in \{4..6\}$ tokens)** antes de consolidar los tokens en la respuesta:
+
+1. **El MTP actúa como sensor de futuro gratuito:** entrega en una sola pasada el bloque *greedy* hacia el que se inclina el huésped $(\hat{h}_{t+1..t+M})$ sin esperar al final de la respuesta.
+2. **Evaluación causal continua por bloque:** la `SensoryRetina` + Colonia evalúa el riesgo causal de descarrilamiento en *streaming* sobre cada bloque MTP:
+   - **Bloque sano / `C` (`g = 0`):** acepta el bloque MTP de golpe (**aceleración especulativa `< 1.0×` y `0` daño en `C`**).
+   - **Primer bloque que cruza `tau` (`g = 1`):** rechaza ese bloque *antes* de contaminar el resto de la traza, aplica la compuerta anti-veneno (si salta en los 2 primeros bloques resetea a `0`, si no conserva el prefijo limpio) y **conmuta al Experto MoE $k^*$ / inyección en `down_proj`** para la nueva pasada.
+3. **Objetivo operativo:** capturar la precisión de `ARM 4b` (`+4.20 pp` en `MATH-500`, `C = 250/250`) eliminando el coste de generar un Stage 1 completo (~500 tokens descartados), llevando el coste neto a **`~1.01×–1.10×`** (o **`< 1.0×`** con MTP nativo).
+
 ---
 
 ## 4. Evidencia Empírica Consolidada (Ground Truth · 15/12/2026)
@@ -199,6 +208,39 @@ Sustituyendo el LoRA único por **`E = 4` expertos LoRA descubiertos sin etiquet
   1. **La especialización MoE (`E=4` vs `E=1`) rompe el techo estático:** en `math500`, `E=1` agresivo dio `+2`, mientras `MoE_c3` (descubierto sin etiquetas) saltó a **`+4.20 pp` (`245 → 266/500`, `p = 0.031`) a `1.0×` puro** — y transfirió **OOD puro** a `gsm_symbolic_calc` (`+5.25 pp`, `p = 0.020`).
   2. **La puerta nula (*Null-Expert*, `g = 0` en lo sano y `C`) elimina el daño colateral:** convierte `+2` (`ARM 2`) en **`+32` (`p = 0.039`) a coste `1.0×` exacto** (`ARM 3`, `0` tokens extra) y en **`+40` (`p = 0.0081`)** con `Organ 1A` en **`1` sola pasada de experto** (`ARM 4b`, sustituyendo `K=7` muestras de Stage 2, con `C = 250/250 [0%]`).
   3. **Unificación Modo 1 + Modo 2:** confirma que el camino correcto para actualizar los pesos del huésped sin destruir lo aprendido es un **MoE disperso con Experto Nulo gobernado por la Colonia** (no un LoRA monolítico).
+
+### 4.6. Simbiosis Especulativa `MTP-6 + MoE` (Paso 1 · `2,150` preguntas ciegas)
+Prueba causal en *streaming* cada `6` tokens (`runs/v3-mtp-streaming-moe/mtp_streaming_summary.json`, `tau_mtp = 0.750` calibrado solo en `TRAIN`, `C_train max = -0.468`, **0 `7B` en inferencia**):
+
+| Estrategia (`2,150` ciegas, `C = 250/250 [0%]`) | `math500` (500) | `gsm_sym` **[OOD]** (400) | `mbpp` (500) | `mmlu_pro` (500) | **4 Hard+OOD (`1,900`)** | **Tokens** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `MTP-A` · Cambio in-place (`@pos=29%`, mantiene prefijo) | `+0.60 pp` (`+3`) | `-0.50 pp` (`-2`) | `0.00 pp` (`0`) | `+0.60 pp` (`+3`) | `+4` (`63g/59l`, `p=0.79`) | `1.074×` (`0.99×` MATH) |
+| `MTP-B` · Anti-veneno (`reset 0` si `t* ≤ 2`) | `+0.60 pp` (`+3`) | `0.00 pp` (`0`) | `0.00 pp` (`0`) | `+0.20 pp` (`+1`) | `+4` (`64g/60l`, `p=0.79`) | `1.077×` |
+| `MTP-C` · Aborto temprano (`@pos=29%`) + reinicio `0` | **`+2.40 pp` (`+12`)** | **`+2.50 pp` (`+10`)** | `-0.60 pp` (`-3`) | `+0.20 pp` (`+1`) | **`+20` (`108g/88l`, `p=0.175`)** | `1.252×` (`1.16×` MATH) |
+| *Ref.* `ARM 3` (Router `L18` en `t = 0`, `1.0×` puro) | **`+4.20 pp` (`+21`, `p=0.031`)** | **`+2.75 pp` (`+11`)** | `0.00 pp` (`0`) | `-0.60 pp` (`-3`) | **`+29`** | **`1.000×`** |
+| *Ref.* `ARM 4b` (`Organ 1A` completo + reinicio `0`) | **`+4.20 pp` (`+21`, `p=0.0046`)** | **`+3.00 pp` (`+12`)** | **`+1.00 pp` (`+5`)** | **`+1.00 pp` (`+5`)** | **`+43`** | `~1.45×` |
+
+- **Ley física demostrada:** **cambiar de experto a mitad de traza heredando un prefijo largo (`@pos = 29%`) anula ~85 % de la ganancia del experto** (`+3` vs `+12`/`+21`), porque el experto `MoE_c3` rescata corrigiendo el planteamiento en los primeros `~10–20` tokens y queda atrapado en el KV-cache ya envenenado del base.
+- **Implicación directa para MTP:** el punto óptimo donde la Colonia-MoE debe interceptar el *lookahead* MTP es **al final del primer paso MTP (`t = 0 / Beat 0 + Beat 1`, `≤ 6–12` tokens)** — donde el coste de descartar el bloque inicial es `~1.01×` y el Experto $k^*$ arranca **limpio desde el token `0`** (o modula `down_proj` desde el primer token).
+- **Prueba del gate calibrado `B0 / MTP-1 (6 tok) / MTP-2 (12 tok)` (`runs/v3-mtp1-gate/mtp1_gate_summary.json`, 5-fold OOF en `TRAIN`, `2,150` ciegas, `C = 250/250 [0.0%]`):**
+  - **Éxito rotundo en código (`MBPP`, funciones cortas ~110 tok):** **`MTP-2` (`12` tok, `tau_k`)** alcanza **`235 → 243/500 (+1.60 pp, 9g/1l [9:1], p = 0.0215)` a solo `1.032×` tokens** (igualando el `+1.80 pp` del Stage 2 `K=7` a `4.51×`!). Global 4 dominios: `+21` (`97g/76l`, `1.096×`, `C = 250/250 [0%]`).
+  - **Hallazgo clave en `MATH-500` (Dificultad del *prompt* ≠ Rescatabilidad):** aunque `MoE_c3` rescata `+19` netos (`51g/32l`) y `B0` obtuvo `AUROC = 0.818`, `B0` solo capturó `+1` (`18g/17l`) porque entrenar el gate con `y = Base_fail` clasifica **dificultad del *prompt*** (`both_fail[206] = +0.291 > lost[32] = +0.002 > gained[51] = -0.108 > both_pass[211] = -0.534`), gastando los disparos en problemas imposibles (`both_fail`) en vez de los rescatables (`gained`).
+  - **Regla de diseño resultante para routers tempranos (`B0 / MTP-1 / MTP-2`):** el router MoE temprano **no debe entrenarse con `y = Base_fail`**, sino directamente con la **ventaja del experto** (`Advantage = ok(Expert_k) - ok(Base)`: `+1` en `gained`, `-1` en `lost + C`, **`0` en `both_fail`**).
+
+### 4.7. Validación Controlada del *Advantage Router* (`FAIL` vs `ADV` · `3,650` ciegas, partición 3-vías disjunta)
+Experimento causal controlado (`runs/v3-moe-adv-router/adv_router_summary.json`): los routers se entrenan en **`ROUTER_VAL` (`2,188` preguntas frescas con 0 solape contra train de expertos y 0 solape contra las `3,650` de test)** y se evalúan a ciegas sobre los 7 dominios + `250 C` (**0 tags de dominio**, **`C = 250/250 [0.0% trig]`** en todos los brazos):
+
+| Router (3-vías disjunta, `3,650` ciegas) | Tokens | `math500` (500) | `gsm8k` (500) | `gsm_sym` **[OOD]** (400) | `mmlu_pro` (500) | `arc` (500) | `csqa` **[OOD]** (500) | **7 Dom (`3,400`)** | McNemar $p$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `FAIL · B0` (`0` tok, `tau_k`) | `1.066×` | `+1` | `+4` | `+17` | `+5` | `+4` | `-4` | `+27` (`132g/105l`) | `0.091` |
+| **`ADV · B0` (`0` tok, `tau_k` · `1.0×` puro)** | **`1.025×`** | **`+8`** (`+1.6 pp`) | **`+10`** (`+2.0 pp`) | **`+17`** (`+4.25 pp`) | **`+9`** (`+1.8 pp`) | **`+6`** (`+1.2 pp`) | `-2` | **`+48` (`+1.41 pp`, `134g/86l`)** | **`0.00147`** |
+| `FAIL · MTP-1` (`6` tok, `tau_glob`) | `1.034×` | `+3` | `0` | `+1` | `-2` | `0` | `0` | `+3` (`28g/25l`) | `0.784` |
+| **`ADV · MTP-1` (`6` tok, `tau_glob`)** | **`1.066×`** | **`+9`** (`+1.8 pp`) | **`+7`** (`+1.4 pp`) | **`+19`** (`+4.75 pp`, `p=0.032`) | **`+5`** | `+3` | `-1` | **`+41` (`+1.21 pp`, `144g/103l`)** | **`0.0108`** |
+| `FAIL · MTP-2` (`12` tok, `tau_k`) | `1.028×` | `+2` | `+2` | `-2` | `+1` | `0` | `0` | `+3` (`54g/51l`) | `0.845` |
+| **`ADV · MTP-2` (`12` tok, `tau_glob`)** | **`1.075×`** | **`+16`** (`30g/14l`, `p=0.023`) | **`+9`** | **`+15`** (`+3.75 pp`) | **`+5`** | **`+8`** | `-2` | **`+50` (`+1.47 pp`, `150g/100l`)** | **`0.00188`** |
+| **`ADV · MTP-2` (`12` tok, `tau_k`)** | **`1.042×`** | **`+15`** (`+3.0 pp`) | **`+12`** (`+2.4 pp`) | **`+13`** (`+3.25 pp`) | **`+8`** (`+1.6 pp`) | **`+7`** (`9g/2l`) | **`+1`** (`1g/0l`) | **`+56` (`+1.65 pp`, `144g/88l`)** | **`0.000287`** |
+
+- **Hito histórico:** `ADV · MTP-2 (tau_k)` captura el **`90 %` de la ganancia total de `E1-Self` Stage-2 `K=7` (`+56` vs `+62` netos sobre exactamente las mismas `3,400` preguntas ciegas)** a solo **`1.042×` tokens (`~4×` más barato)**, con **`7/7` dominios no negativos (`0` regresiones)**, **`C = 250/250 (0.0% trig)`** y `p = 0.000287`; y `ADV · B0` ya alcanza **`+48` netos (`p = 0.00147`) a `1.025×`** sin siquiera esperar *lookahead* MTP.
 
 ---
 
