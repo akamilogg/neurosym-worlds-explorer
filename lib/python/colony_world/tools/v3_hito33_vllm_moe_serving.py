@@ -51,12 +51,11 @@ STACK_EVAL_SPECS: List[Tuple[str, int]] = [
 
 
 def phase_export_bundle(args, out_dir: Path) -> None:
-    bundle_dir = out_dir / "qwen15_null_expert_moe_mtp2.moe_colony"
+    bundle_dir = out_dir / args.bundle_name
     if (bundle_dir / "manifest.json").exists() and not args.force:
         print(f"=== [V3.3 · Phase 1] Reusing existing bundle {bundle_dir} ===", flush=True)
         return
 
-    print("=== [V3.3 · Phase 1] Extracting Exact Rank-16 PEFT LoRA Adapters via GPU SVD ===", flush=True)
     t0 = time.time()
     moe_dir = Path(args.moe_dir)
     cl = torch.load(moe_dir / "moe_clusters.pt", map_location="cpu", weights_only=False)
@@ -64,30 +63,41 @@ def phase_export_bundle(args, out_dir: Path) -> None:
     rt = routers[args.router_key]
     E = int(cl["num_experts"])
 
-    # Load Base weights ONCE in CPU RAM
-    m_base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
-    base_sd = {k: v.detach().cpu() for k, v in m_base.state_dict().items()}
-    del m_base
-
-    tmp_exp_dir = out_dir / "_extracted_adapters"
+    # Prefer lossless native PEFT adapters (`expert_c{k}_lora/`) saved pre-merge whenever available!
+    have_native = all((moe_dir / f"expert_c{ci}_lora" / "adapter_config.json").exists() for ci in range(E))
     exp_dirs: Dict[int, Path] = {}
     extract_stats: Dict[str, Any] = {}
-    for ci in range(E):
-        ed = tmp_exp_dir / f"expert_c{ci}"
-        st = extract_peft_lora_from_merged(
-            args.model, moe_dir / f"expert_c{ci}", ed, lora_r=int(args.lora_r), base_state_dict=base_sd,
-        )
-        exp_dirs[ci] = ed
-        extract_stats[f"c{ci}"] = st
-        print(
-            f"  [SVD Expert c{ci}] modules={st['modules']} | size={st['size_mb']:.1f} MB | "
-            f"mean_rel_err={st['mean_rel_err']:.5f} | max_rel_err={st['max_rel_err']:.5f} | {st['elapsed_s']:.1f}s",
-            flush=True,
-        )
+    if have_native:
+        print(f"=== [V3.3 · Phase 1] Packaging LOSSLESS Native PEFT LoRA Adapters (0.0000 error!) ===", flush=True)
+        for ci in range(E):
+            ed = moe_dir / f"expert_c{ci}_lora"
+            exp_dirs[ci] = ed
+            st_mb = sum(p.stat().st_size for p in ed.rglob("*") if p.is_file()) / (1024 ** 2)
+            extract_stats[f"c{ci}"] = dict(mode="native_lossless_peft", size_mb=round(st_mb, 2), mean_rel_err=0.0)
+            print(f"  [Native LoRA c{ci}] size={st_mb:.1f} MB | mean_rel_err=0.00000 (LOSSLESS)", flush=True)
+    else:
+        print("=== [V3.3 · Phase 1] Extracting Exact Rank-16 PEFT LoRA Adapters via GPU SVD ===", flush=True)
+        m_base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
+        base_sd = {k: v.detach().cpu() for k, v in m_base.state_dict().items()}
+        del m_base
+
+        tmp_exp_dir = out_dir / "_extracted_adapters"
+        for ci in range(E):
+            ed = tmp_exp_dir / f"expert_c{ci}"
+            st = extract_peft_lora_from_merged(
+                args.model, moe_dir / f"expert_c{ci}", ed, lora_r=int(args.lora_r), base_state_dict=base_sd,
+            )
+            exp_dirs[ci] = ed
+            extract_stats[f"c{ci}"] = st
+            print(
+                f"  [SVD Expert c{ci}] modules={st['modules']} | size={st['size_mb']:.1f} MB | "
+                f"mean_rel_err={st['mean_rel_err']:.5f} | max_rel_err={st['max_rel_err']:.5f} | {st['elapsed_s']:.1f}s",
+                flush=True,
+            )
 
     NullExpertMoEBundle.export(
         bundle_dir,
-        bundle_id="qwen15_null_expert_moe_mtp2",
+        bundle_id=Path(args.bundle_name).stem,
         base_model=args.model,
         centroids=cl["centroids"],
         router_dict=rt,
@@ -99,14 +109,14 @@ def phase_export_bundle(args, out_dir: Path) -> None:
         use_per_cluster_tau=bool(args.use_perk),
         lora_r=int(args.lora_r),
         d_model=1536,
-        metrics=dict(svd_extraction=extract_stats, router_key=args.router_key),
+        metrics=dict(adapter_extraction=extract_stats, router_key=args.router_key, lossless=have_native),
     )
     tot_mb = sum(p.stat().st_size for p in bundle_dir.rglob("*") if p.is_file()) / (1024 ** 2)
     print(f"  Exported portable NullExpertMoEBundle -> {bundle_dir} ({tot_mb:.1f} MB total) in {time.time()-t0:.1f}s!", flush=True)
 
 
 def phase_eval_live_moe_all7(args, out_dir: Path) -> None:
-    bundle_dir = out_dir / "qwen15_null_expert_moe_mtp2.moe_colony"
+    bundle_dir = out_dir / args.bundle_name
     bundle = NullExpertMoEBundle.load(bundle_dir)
     print(
         f"=== [V3.3 · Phase 2] LIVE Single-Engine vLLM Null-Expert MoE (`{bundle.router_mode}`, E={bundle.num_experts}) "
@@ -201,11 +211,11 @@ def phase_eval_live_moe_all7(args, out_dir: Path) -> None:
             c_ok=c_rec["moe_ok"], c_routed_pct=c_rec["routed_pct"],
         ),
     )
-    (out_dir / "live_moe_all7_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / f"{args.tag_prefix}live_moe_all7_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def phase_eval_live_stacked(args, out_dir: Path) -> None:
-    bundle_dir = out_dir / "qwen15_null_expert_moe_mtp2.moe_colony"
+    bundle_dir = out_dir / args.bundle_name
     moe_bundle = NullExpertMoEBundle.load(bundle_dir)
     colony_bundle = TwoOrganSymbiontBundle.load(args.colony_bundle)
     print(
@@ -326,7 +336,7 @@ def phase_eval_live_stacked(args, out_dir: Path) -> None:
             c_ok=c_rec["stacked_ok"], c_flag=c_rec["colony_flagged"],
         ),
     )
-    (out_dir / "live_stacked_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / f"{args.tag_prefix}live_stacked_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def main():
@@ -336,6 +346,8 @@ def main():
     ap.add_argument("--moe-dir", default=str(ROOT / "runs" / "v3-moe-probe"))
     ap.add_argument("--adv-routers", default=str(ROOT / "runs" / "v3-moe-adv-router" / "advantage_routers.pt"))
     ap.add_argument("--router-key", default="adv_mtp2")
+    ap.add_argument("--bundle-name", default="qwen15_null_expert_moe_mtp2_lossless.moe_colony")
+    ap.add_argument("--tag-prefix", default="lossless_")
     ap.add_argument("--use-perk", action="store_true", default=True)
     ap.add_argument("--colony-bundle", default=str(ROOT / "runs" / "v3-e1-retina" / "symbiont_e1_univ7_pruned3.colony"))
     ap.add_argument("--out-dir", default=str(ROOT / "runs" / "v3-hito33-moe-serving"))

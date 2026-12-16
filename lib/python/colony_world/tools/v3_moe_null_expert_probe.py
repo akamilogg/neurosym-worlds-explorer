@@ -230,8 +230,8 @@ def _train_single_expert(
 ) -> None:
     from peft import LoraConfig, get_peft_model
 
-    if (merged_dir / "config.json").exists() and not force:
-        print(f"  [{tag}] Reusing merged expert {merged_dir}", flush=True)
+    if (merged_dir / "config.json").exists() and (merged_dir.parent / f"{merged_dir.name}_lora" / "adapter_config.json").exists() and not force:
+        print(f"  [{tag}] Reusing lossless LoRA + merged expert {merged_dir}", flush=True)
         return
 
     t0 = time.time()
@@ -343,27 +343,28 @@ def phase_train_experts(args, out_dir: Path) -> None:
     t_all = time.time()
 
     # 1. E=1 Single Aggressive Corrective Expert (all 1,528 failure pairs, 0 anchors)
-    _train_single_expert(
-        tag="E1_agg",
-        base_model_name=args.model,
-        tok=tok,
-        pairs=dpo_pairs,
-        ref_c=ref_c,
-        ref_r=ref_r,
-        len_c_list=len_c,
-        len_r_list=len_r,
-        merged_dir=out_dir / "expert_e1_agg",
-        lora_r=args.lora_r,
-        lr=args.lr,
-        epochs=args.epochs,
-        grad_accum=args.grad_accum,
-        beta=args.beta,
-        lam_nll=args.lam_nll,
-        lam_dpop=args.lam_dpop,
-        max_seq_len=args.max_seq_len,
-        seed=args.seed,
-        force=args.force,
-    )
+    if not args.only_moe_clusters:
+        _train_single_expert(
+            tag="E1_agg",
+            base_model_name=args.model,
+            tok=tok,
+            pairs=dpo_pairs,
+            ref_c=ref_c,
+            ref_r=ref_r,
+            len_c_list=len_c,
+            len_r_list=len_r,
+            merged_dir=out_dir / "expert_e1_agg",
+            lora_r=args.lora_r,
+            lr=args.lr,
+            epochs=args.epochs,
+            grad_accum=args.grad_accum,
+            beta=args.beta,
+            lam_nll=args.lam_nll,
+            lam_dpop=args.lam_dpop,
+            max_seq_len=args.max_seq_len,
+            seed=args.seed,
+            force=args.force,
+        )
 
     # 2. E=4 Unsupervised Cluster-Specialized Experts (disjoint shards, 0 cross-cluster interference, 0 anchors!)
     for ci in range(E):
@@ -683,6 +684,7 @@ def main():
     ap.add_argument("--lam-dpop", type=float, default=0.50)
     ap.add_argument("--max-seq-len", type=int, default=1152)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--only-moe-clusters", action="store_true")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
