@@ -1,6 +1,18 @@
 """Colony Physics v3: Living SSM-Graph Symbiont on the Host Residual Stream (Mode 2)."""
 from .colony_v3 import ColonyNetV3, effective_rank, mean_pairwise_cosine
 from .concept_bridge_retina import ConceptBridgeRetina, D_SLOT_BRIDGE, cross_model_concept_metrics
+from .concept_mole import (
+    ConceptGatedRouter,
+    MoLELinearWrapper,
+    ROUTER_TYPE_CONCEPT_MOLE_MLP,
+    active_mole_gates,
+    attach_concept_mole,
+    discover_transformer_linear_targets,
+    export_lossless_mole_adapters,
+    locate_decoder_layers,
+    mole_load_balance_loss,
+    relative_tap_layers,
+)
 from .config import ColonyV3Config
 from .contrastive_retina import (
     D_SLOT_E1,
@@ -75,7 +87,17 @@ __all__ = [
     "D_GLOB_COMMIT",
     "D_GLOB_SINGLE",
     "ConceptBridgeRetina",
+    "ConceptGatedRouter",
     "ContrastiveSensoryRetina",
+    "MoLELinearWrapper",
+    "ROUTER_TYPE_CONCEPT_MOLE_MLP",
+    "active_mole_gates",
+    "attach_concept_mole",
+    "discover_transformer_linear_targets",
+    "export_lossless_mole_adapters",
+    "locate_decoder_layers",
+    "mole_load_balance_loss",
+    "relative_tap_layers",
     "D_SLOT",
     "D_SLOT_7B",
     "D_SLOT_BRIDGE",

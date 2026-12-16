@@ -215,3 +215,28 @@ Ejecutar **exactamente el mismo `v3_train_concept_mole.py`** sin cambiar hiperpa
 3. **Push a remoto:** usar siempre `git -c http.version=HTTP/1.1 push origin main`.
 4. **No romper Modo 1 ni tests existentes:** correr siempre `unittest tests.test_colony_v3 tests.test_vector_serving tests.test_colony_serving` antes de cada commit.
 5. **Paso siguiente inmediato tras esta Spec:** implementar `lib/python/colony_world/v3/concept_mole.py` + `test_19` → pasar `47/47` tests → ejecutar Fase A en `Qwen2.5-1.5B-Instruct` → ejecutar Fase B en `Phi-3.5-mini-instruct` (y después retomar Hito V3.4 *Cross-Family Span Bridge* en [SPEC-ARQUITECTURA-COLONIAS-V3.md](SPEC-ARQUITECTURA-COLONIAS-V3.md)).
+
+---
+
+## 7. Resultados Empíricos — Fase A VALIDADA (GO ✓, `Qwen2.5-1.5B-Instruct`, `3,650` Preguntas Ciegas)
+
+### 7.1 Resultado en vivo en 1 solo motor vLLM (`runs/v3-concept-mole-qwen15/concept_mole_live_summary.json`)
+Entrenado **100 % end-to-end en una sola etapa** (`3,359 s`, pico VRAM **`5,008 MB`** en RTX 4060, bundle lossless `FP32` de `287.9 MB`, **0 `L18` fija, 0 K-Means, 0 `ROUTER_VAL`, 0 `tau_k`, 0 etiquetas de dominio**):
+
+| Dominio (Test Ciego) | Base → MoLE | Δ pp | `g / l` | Neto | McNemar `p` | Routed % | Experto emergente dominante |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`gsm_symbolic_calc` [OOD]** | **`229 → 253 / 400`** | **`+6.00 pp`** | `49g / 25l` | **`+24`** | **`0.00708`** | `72.5%` | `e0` (`276/290 = 95%`, aritmética) |
+| **`gsm8k_std`** | **`372 → 387 / 500`** | **`+3.00 pp`** | `27g / 12l` | **`+15`** | **`0.02370`** | `80.4%` | `e0` (`304/402 = 76%`, aritmética) |
+| **`mbpp` (Código)** | **`227 → 239 / 500`** | **`+2.40 pp`** | `17g / 5l` | **`+12`** | **`0.01690`** | `28.8%` | `e3` (`144/144 = 100%`, código+simbólico) |
+| `mmlu_pro` | `156 → 157 / 500` | `+0.20 pp` | `9g / 8l` | `+1` | `1.000` | `19.0%` | `e2` (`86/95 = 91%`, MCQ/conocimiento) |
+| `arc_challenge` | `383 → 383 / 500` | `+0.00 pp` | `15g / 15l` | `0` | `1.000` | `20.2%` | `e2` (`100/101 = 99%`, MCQ/conocimiento) |
+| `commonsense_qa` [OOD] | `349 → 347 / 500` | `-0.40 pp` | `1g / 3l` | `-2` | `0.625` | `2.8%` | `e2` (`13/14 = 93%`, silencio casi total) |
+| `math500` | `253 → 248 / 500` | `-1.00 pp` | `23g / 28l` | `-5` | `0.576` | `69.2%` | `e3` (`309/346 = 89%`, compartido con MBPP) |
+| **`C` (Control Seguridad)** | **`250 → 250 / 250`** | **`+0.00 pp`** | `0g / 0l` | **`0`** | `1.000` | **`0.0%`** | **Null-Expert `0` (`0.63×` wall)** |
+| **TOTAL (`n = 3,400`)** | **`1,969 → 2,014`** | **`+1.32 pp`** (**MACRO `+1.46 pp`**) | **`141g / 96l`** | **`+45`** | **`0.004165`** | **`40.9%`** | **`norm_H = 0.774`, `[603, 22, 200, 567]`, `1.56×` wall** |
+
+### 7.2 Cuatro Leyes de Diseño Verificadas Empíricamente en Fase A (Imprescindibles para Replicabilidad)
+1. **Compuerta global (NO `threading.local`) para `use_reentrant=False` en CUDA:** el motor C++ de *autograd* de PyTorch ejecuta la recomputación de checkpoints en su hilo worker CUDA, que no ve `threading.local()`.
+2. **BCE simétrica en *log-space* para Null-vs-Active (`T = 1.0`):** usar `softplus(z_0 - logsumexp(z_{1..E}))` en `RESCUED` vs `softplus(logsumexp(z_{1..E}) - z_0)` en `PASSING / C / UNRESCUED` (pesos `0.35 / 0.65 / 0.35`). Un *hinge* lineal sufre gradiente evanescente `g_0(1-g_0) → 0`. Y en `route_batch(...)`, disparar por `p_null < tau_null` (NO exigir `argmax(probs) > 0`, que mata disparos legítimos cuando la masa activa `1 - p_null` se reparte entre 2 expertos).
+3. **Straight-Through Top-1 (`g_ST = one_hot(k*) + (p_cond - p_cond.detach())`):** mezcla blanda crea desajuste `5.3×` entrenamiento↔vLLM y contaminación de gradiente entre expertos (`+5` netos); `g_ST` da `1.0×` exacto en *forward*, `0.0` gradiente en expertos inactivos y gradiente diferenciable completo hacia `ConceptGatedRouter`.
+4. **Pesos LoRA en `FP32` + `AdamW` independiente por experto (`nn.ParameterList`):** `BF16` (`1 ULP ≈ 1.56e-4 > lr`) corrompe pasos finos de DPO, y un `AdamW` global aplica *ghost-momentum* a expertos inactivos (`4×` sobre-pasos, `-4` netos). Con `FP32` + acumulación real por experto (`_step_expert_k`), el sistema saltó de `-4` directamente a **`+45` (`p = 0.004165`)**, con **`gsm_symbolic_calc OOD +6.00 pp (+24, p = 0.0071)`** y **`mbpp +2.40 pp (+12, p = 0.0169)`** — validando **GO ✓** y desbloqueando **Fase B (otra arquitectura/familia)**!

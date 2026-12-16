@@ -1465,6 +1465,188 @@ class TestColonyV3(unittest.TestCase):
             self.assertEqual(res[1][0], list(range(20, 32)) + [32, 33, 99])
             self.assertEqual(res[2][2], "exp1_ans")
 
+    def test_19_concept_mole_end_to_end_and_cross_arch(self):
+        """Verify End-to-End Concept-Gated Null-Expert MoLE across Qwen-like & Phi3-like architectures + lossless export."""
+        import tempfile
+        import torch.nn as nn
+        from safetensors.torch import load_file
+        from torch.utils.checkpoint import checkpoint as _ckpt
+        from colony_serving import NullExpertMoEBundle
+        from colony_world.v3 import (
+            ConceptGatedRouter,
+            ROUTER_TYPE_CONCEPT_MOLE_MLP,
+            active_mole_gates,
+            attach_concept_mole,
+            discover_transformer_linear_targets,
+            export_lossless_mole_adapters,
+            mole_load_balance_loss,
+            relative_tap_layers,
+        )
+
+        # 1. Relative tap layers across Qwen-1.5B (28L), Phi-3.5 (32L), Qwen-3B (36L)
+        self.assertEqual(relative_tap_layers(28), [14, 18, 22])
+        self.assertEqual(relative_tap_layers(32), [16, 21, 26])
+        self.assertEqual(relative_tap_layers(36), [18, 23, 29])
+
+        # 2. Auto-discovery across BOTH Qwen-style and Phi-3-style fused projections!
+        class _QwenLayer(nn.Module):
+            def __init__(self, d=16):
+                super().__init__()
+                self.self_attn = nn.Module()
+                self.self_attn.q_proj = nn.Linear(d, d, bias=False)
+                self.self_attn.k_proj = nn.Linear(d, d, bias=False)
+                self.self_attn.v_proj = nn.Linear(d, d, bias=False)
+                self.self_attn.o_proj = nn.Linear(d, d, bias=False)
+                self.mlp = nn.Module()
+                self.mlp.gate_proj = nn.Linear(d, d * 2, bias=False)
+                self.mlp.up_proj = nn.Linear(d, d * 2, bias=False)
+                self.mlp.down_proj = nn.Linear(d * 2, d, bias=False)
+            def forward(self, x):
+                return x + self.mlp.down_proj(torch.relu(self.mlp.up_proj(x)))
+
+        class _Phi3Layer(nn.Module):
+            def __init__(self, d=16):
+                super().__init__()
+                self.self_attn = nn.Module()
+                self.self_attn.qkv_proj = nn.Linear(d, d * 3, bias=False)
+                self.self_attn.o_proj = nn.Linear(d, d, bias=False)
+                self.mlp = nn.Module()
+                self.mlp.gate_up_proj = nn.Linear(d, d * 4, bias=False)
+                self.mlp.down_proj = nn.Linear(d * 4, d, bias=False)
+            def forward(self, x):
+                qkv = self.self_attn.qkv_proj(x)
+                attn_out = self.self_attn.o_proj(qkv[..., :x.shape[-1]])
+                return x + 0.1 * attn_out + self.mlp.down_proj(torch.relu(self.mlp.gate_up_proj(x)))
+
+        class _TinyCausalLM(nn.Module):
+            def __init__(self, layer_cls, n_layers=4, d=16):
+                super().__init__()
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([layer_cls(d) for _ in range(n_layers)])
+            def forward(self, x, use_ckpt=False):
+                for ly in self.model.layers:
+                    x = _ckpt(ly, x, use_reentrant=False) if use_ckpt else ly(x)
+                return x
+
+        m_qwen = _TinyCausalLM(_QwenLayer, n_layers=4, d=16)
+        m_phi3 = _TinyCausalLM(_Phi3Layer, n_layers=4, d=16)
+        self.assertEqual(
+            discover_transformer_linear_targets(m_qwen),
+            ["down_proj", "gate_proj", "k_proj", "o_proj", "q_proj", "up_proj", "v_proj"],
+        )
+        self.assertEqual(
+            discover_transformer_linear_targets(m_phi3),
+            ["down_proj", "gate_up_proj", "o_proj", "qkv_proj"],
+        )
+
+        # 3. End-to-end joint gradient flow through `use_reentrant=False` gradient checkpointing
+        #    AND emergent specialization + Null-Expert silence on `C` (ZERO K-Means!)
+        torch.manual_seed(19)
+        D = 16
+        E = 2
+        wrappers, targets = attach_concept_mole(m_phi3, num_experts=E, lora_r=4, lora_alpha=8, lora_dropout=0.0)
+        self.assertEqual(len(wrappers), 4 * 4)  # 4 layers * 4 Phi-3 linear projections
+
+        router = ConceptGatedRouter(d_model=D, num_experts=E, n_layers=3, n_flags=2, d_hidden=16, dropout=0.0)
+        F_dim = 3 * 5 * D + 2
+
+        # Synthetic 3-bucket world built through the EXACT `extract_early_router_features` pipeline:
+        #   - Task A & Task B (RESCUED): distinct concept patterns, opposite target delta directions (+1 vs -1)
+        #   - Control C (PASSING): eos_in_6=True pattern -> must learn g_0 > 0.90!
+        from colony_serving.null_expert_moe import extract_early_router_features
+
+        c_C = {li: torch.zeros(2, D) for li in [1, 2, 3]}
+        c_A = {li: torch.zeros(3, D) for li in [1, 2, 3]}; c_A[1][0] = 3.0
+        c_B = {li: torch.zeros(3, D) for li in [1, 2, 3]}; c_B[1][1] = 3.0
+        f_A = extract_early_router_features(c_A, tap_layers=[1, 2, 3], mode="mtp2", eos_in_6=False, eos_in_12=False, d_model=D)
+        f_B = extract_early_router_features(c_B, tap_layers=[1, 2, 3], mode="mtp2", eos_in_6=False, eos_in_12=False, d_model=D)
+        f_C = extract_early_router_features(c_C, tap_layers=[1, 2, 3], mode="mtp2", eos_in_6=True, eos_in_12=True, d_model=D)
+        x_in = torch.randn(2, 4, D, requires_grad=True)
+
+        # Verify joint grad flow under `use_reentrant=False` checkpointing!
+        _, pr0 = router(f_A)
+        with active_mole_gates(pr0[1:]):
+            y_ck = m_phi3(x_in, use_ckpt=True)
+            loss_ck = (y_ck ** 2).mean()
+            loss_ck.backward()
+        self.assertIsNotNone(router.head.weight.grad)
+        self.assertGreater(float(router.head.weight.grad.abs().sum().item()), 0.0)
+        first_w = next(iter(wrappers.values()))
+        self.assertEqual(first_w.lora_A[0].dtype, torch.float32)
+        self.assertGreater(sum(float(p.grad.abs().sum().item()) for p in first_w.lora_B if p.grad is not None), 0.0)
+
+        # Short joint training loop: Task A wants y -> +1, Task B wants y -> -1, C wants g_0 -> 1
+        all_mole_p = [p for w in wrappers.values() for k in range(E) for p in w.expert_parameters(k)]
+        opt = torch.optim.AdamW(list(router.parameters()) + all_mole_p, lr=3e-2)
+        x_fix = torch.randn(1, 3, D)
+        for step in range(45):
+            opt.zero_grad(set_to_none=True)
+            # Rescued Task A
+            _, pA = router(f_A, temperature=0.8)
+            with active_mole_gates(pA[1:]):
+                yA = m_phi3(x_fix)
+                lA = ((yA - 1.5) ** 2).mean() + 0.5 * torch.relu(pA[0] - 0.15)
+            # Rescued Task B
+            _, pB = router(f_B, temperature=0.8)
+            with active_mole_gates(pB[1:]):
+                yB = m_phi3(x_fix)
+                lB = ((yB + 1.5) ** 2).mean() + 0.5 * torch.relu(pB[0] - 0.15)
+            # Load balance over rescued + Null-Expert loss on C
+            l_bal = 0.5 * mole_load_balance_loss(torch.stack([pA, pB], dim=0))
+            _, pC = router(f_C, temperature=0.8)
+            l_null = -2.0 * torch.log(pC[0].clamp(min=1e-6))
+            tot_l = lA + lB + l_bal + l_null
+            tot_l.backward()
+            opt.step()
+
+        router.eval()
+        with torch.no_grad():
+            _, pA_e = router(f_A)
+            _, pB_e = router(f_B)
+            _, pC_e = router(f_C)
+        # C must stay firmly on Null-Expert 0 (`g_0 > 0.90`)!
+        self.assertGreater(float(pC_e[0].item()), 0.90)
+        # Task A & Task B must activate experts (`g_0 < 0.35`) and specialize to DIFFERENT experts!
+        self.assertLess(float(pA_e[0].item()), 0.35)
+        self.assertLess(float(pB_e[0].item()), 0.35)
+        self.assertNotEqual(int(pA_e[1:].argmax().item()), int(pB_e[1:].argmax().item()))
+
+        # 4. Lossless PEFT export (`0.0000` reconstruction error) + NullExpertMoEBundle roundtrip!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            exp_dirs = export_lossless_mole_adapters(
+                wrappers, "tiny/phi3", td_p / "adapters",
+                target_modules=targets, num_experts=E, lora_r=4, lora_alpha=8,
+            )
+            sd0 = load_file(str(exp_dirs[0] / "adapter_model.safetensors"))
+            sample_path, sample_wrap = next(iter(wrappers.items()))
+            diff_A = (sd0[f"base_model.model.{sample_path}.lora_A.weight"] - sample_wrap.lora_A[0].detach().cpu()).abs().max().item()
+            diff_B = (sd0[f"base_model.model.{sample_path}.lora_B.weight"] - sample_wrap.lora_B[0].detach().cpu()).abs().max().item()
+            self.assertEqual(float(diff_A), 0.0)
+            self.assertEqual(float(diff_B), 0.0)
+
+            bdir = td_p / "mole_phi3.moe_colony"
+            NullExpertMoEBundle.export(
+                bdir,
+                bundle_id="unit_concept_mole",
+                base_model="tiny/phi3",
+                centroids=None,
+                router_dict=router.export_state(),
+                expert_adapter_dirs=exp_dirs,
+                tap_layers=[1, 2, 3],
+                router_mode="mtp2",
+                lora_r=4,
+                d_model=D,
+            )
+            loaded = NullExpertMoEBundle.load(bdir)
+            self.assertEqual(loaded.router["router_type"], ROUTER_TYPE_CONCEPT_MOLE_MLP)
+            # Route batch using the exact same synthetic concepts: [C-like, Task A-like, Task B-like]
+            ks, trigs, _ = loaded.route_batch([c_C, c_A, c_B], [3, 12, 12], [True, False, False])
+            self.assertFalse(trigs[0])  # C stays on Null-Expert 0!
+            self.assertTrue(trigs[1])   # Task A routes to its specialized expert!
+            self.assertTrue(trigs[2])   # Task B routes to the OTHER specialized expert!
+            self.assertNotEqual(ks[1], ks[2])
+
 
 if __name__ == "__main__":
     unittest.main()

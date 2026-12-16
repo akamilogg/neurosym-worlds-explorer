@@ -240,10 +240,51 @@ class NullExpertMoEBundle:
         *,
         use_per_cluster_tau: Optional[bool] = None,
     ) -> Tuple[List[int], List[bool], torch.Tensor]:
-        """Score `(k_star, route_to_expert_bool, adv_scores)` in `< 1 ms` with ZERO domain tags!"""
+        """Score `(k_star, route_to_expert_bool, adv_scores)` in `< 1 ms` with ZERO domain tags!
+
+        Supports BOTH:
+          - `router_type == "concept_mole_mlp"` (End-to-End Concept-Gated Null-Expert MoLE — 0 K-Means, 0 tau_k!)
+          - `router_type == "ridge_v1"` (legacy V3.3 AdvantageRouter + centroids)
+        """
         Q = len(concepts_list)
         if Q == 0:
             return [], [], torch.zeros(0, dtype=torch.float32)
+
+        feats: List[torch.Tensor] = []
+        for i in range(Q):
+            rc = concepts_list[i] if isinstance(concepts_list[i], dict) else {}
+            hit = bool(draft_hits_eos[i])
+            dl = int(draft_lens[i])
+            feats.append(extract_early_router_features(
+                rc,
+                tap_layers=self.tap_layers,
+                mode=self.router_mode,
+                eos_in_6=(hit and dl <= 6),
+                eos_in_12=(hit and dl <= 12),
+                d_model=self.d_model,
+            ))
+        X = torch.stack(feats, dim=0).float()
+
+        if self.router.get("router_type") == "concept_mole_mlp":
+            from colony_world.v3.concept_mole import ConceptGatedRouter
+
+            mlp = getattr(self, "_cached_mole_router", None)
+            if mlp is None:
+                mlp = ConceptGatedRouter.from_export_state(self.router)
+                self._cached_mole_router = mlp
+            tau_null = float(self.router.get("tau_null", 0.50))
+            t_eval = float(self.router.get("eval_temperature", 1.0))
+            with torch.no_grad():
+                _, probs = mlp(X, temperature=t_eval)
+            p_null = probs[:, 0]
+            p_exp = probs[:, 1:]
+            k_star = p_exp.argmax(dim=-1).tolist()
+            # Route strictly when total active expert mass `1 - p_null` beats Null-Expert (`p_null < tau_null`).
+            # Note: do NOT require `argmax(probs) > 0`, because `1 - p_null = sum_{k=1}^E g_k` can exceed 0.50
+            # even when mass is shared across 2 experts (`p_null=0.35, g_1=0.33, g_2=0.32`).
+            trig = [bool(p_null[i].item() < tau_null) for i in range(Q)]
+            scores = (1.0 - p_null).contiguous()
+            return k_star, trig, scores
 
         centroids = self.router["centroids"].float()
         mu = self.router["mu"].float()
@@ -255,8 +296,7 @@ class NullExpertMoEBundle:
         use_perk = self.use_per_cluster_tau if use_per_cluster_tau is None else bool(use_per_cluster_tau)
         cl_l = self.cluster_layer
 
-        k_star: List[int] = []
-        feats: List[torch.Tensor] = []
+        k_star = []
         for i in range(Q):
             rc = concepts_list[i] if isinstance(concepts_list[i], dict) else {}
             t_cl = rc.get(cl_l)
@@ -265,21 +305,10 @@ class NullExpertMoEBundle:
                 k_star.append(int((h0 @ centroids.T).argmax().item()))
             else:
                 k_star.append(0)
-            hit = bool(draft_hits_eos[i])
-            dl = int(draft_lens[i])
-            feats.append(extract_early_router_features(
-                rc,
-                tap_layers=self.tap_layers,
-                mode=self.router_mode,
-                eos_in_6=(hit and dl <= 6),
-                eos_in_12=(hit and dl <= 12),
-                d_model=self.d_model,
-            ))
 
-        X = torch.stack(feats, dim=0).float()
         Xn = ((X - mu.unsqueeze(0)) / sd.unsqueeze(0)).clamp(-6.0, 6.0)
         scores = Xn @ w + b
-        trig: List[bool] = []
+        trig = []
         for i in range(Q):
             tau = tau_by_k.get(k_star[i], tau_glob) if use_perk else tau_glob
             trig.append(bool(scores[i].item() > tau))
@@ -292,7 +321,7 @@ class NullExpertMoEBundle:
         *,
         bundle_id: str,
         base_model: str,
-        centroids: torch.Tensor,
+        centroids: Optional[torch.Tensor] = None,
         router_dict: Dict[str, Any],
         expert_adapter_dirs: Dict[int, Union[str, Path]],
         tap_layers: Sequence[int] = (14, 18, 22),
@@ -319,15 +348,20 @@ class NullExpertMoEBundle:
                 shutil.copytree(src, dst)
             exp_entries.append({"cluster_id": int(k), "rel_path": f"experts/expert_c{int(k)}"})
 
-        router_payload = dict(
-            centroids=centroids.detach().cpu().float(),
-            mu=router_dict["mu"].detach().cpu().float(),
-            sd=router_dict["sd"].detach().cpu().float(),
-            w=router_dict["w"].detach().cpu().float(),
-            b=float(router_dict["b"]),
-            tau_glob=float(router_dict["tau_glob"]),
-            tau_by_k={int(k): float(v) for k, v in router_dict["tau_by_k"].items()},
-        )
+        if router_dict.get("router_type") == "concept_mole_mlp":
+            router_payload = dict(router_dict)
+        else:
+            assert centroids is not None, "centroids required for legacy ridge_v1 router!"
+            router_payload = dict(
+                router_type="ridge_v1",
+                centroids=centroids.detach().cpu().float(),
+                mu=router_dict["mu"].detach().cpu().float(),
+                sd=router_dict["sd"].detach().cpu().float(),
+                w=router_dict["w"].detach().cpu().float(),
+                b=float(router_dict["b"]),
+                tau_glob=float(router_dict["tau_glob"]),
+                tau_by_k={int(k): float(v) for k, v in router_dict["tau_by_k"].items()},
+            )
         torch.save(router_payload, root / "router.pt")
 
         manifest = dict(
