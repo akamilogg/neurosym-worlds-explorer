@@ -315,13 +315,17 @@ def _train_single_expert(
         )
 
     model.eval()
+    # Save lossless PEFT LoRA adapter BEFORE BF16 merge_and_unload (prevents BF16 ULP quantization loss!)
+    adapter_dir = merged_dir.parent / f"{merged_dir.name}_lora"
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(adapter_dir)
     merged = model.merge_and_unload()
     merged_dir.mkdir(parents=True, exist_ok=True)
     merged.save_pretrained(merged_dir, safe_serialization=True)
     tok.save_pretrained(merged_dir)
     del merged, model, opt
     torch.cuda.empty_cache()
-    print(f"  [{tag}] Saved merged expert -> {merged_dir.name} ({time.time()-t0:.1f}s)", flush=True)
+    print(f"  [{tag}] Saved lossless LoRA -> {adapter_dir.name} & merged -> {merged_dir.name} ({time.time()-t0:.1f}s)", flush=True)
 
 
 def phase_train_experts(args, out_dir: Path) -> None:

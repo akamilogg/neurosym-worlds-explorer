@@ -78,13 +78,17 @@ def _rpc_pop_concepts(worker, rids):
 
 class ColonyVLLMEngine:
     def __init__(self, model, dev, tok, model_path, beta, stack_budget="shared", stack_cap_max=2.5, log=None,
-                 max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None):
+                 max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None,
+                 enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16):
         self.model, self.dev, self.tok = model, dev, tok
         self.model_path = str(model_path)
         self.beta, self.budget, self.cap = float(beta), str(stack_budget), float(stack_cap_max)
         self.log = log or (lambda m: None)
         self.max_model_len, self.max_num_seqs = int(max_model_len), int(max_num_seqs)
         self.enable_prefix_caching = enable_prefix_caching  # None = vLLM default
+        self.enable_lora = bool(enable_lora)
+        self.max_loras = int(max_loras)
+        self.max_lora_rank = int(max_lora_rank)
         gc_cfg = getattr(model, "generation_config", None)
         self.top_k = int(top_k if top_k is not None else (getattr(gc_cfg, "top_k", None) or -1))
         self.llm = None
@@ -112,6 +116,8 @@ class ColonyVLLMEngine:
         try:
             from vllm import LLM
             extra = {} if self.enable_prefix_caching is None else dict(enable_prefix_caching=bool(self.enable_prefix_caching))
+            if self.enable_lora:
+                extra.update(enable_lora=True, max_loras=self.max_loras, max_lora_rank=self.max_lora_rank)
             self.llm = LLM(model=self.model_path, dtype="bfloat16", enforce_eager=True, generation_config="vllm",
                            max_model_len=self.max_model_len, max_num_seqs=self.max_num_seqs,
                            gpu_memory_utilization=util, seed=0, **extra)
@@ -217,6 +223,7 @@ class ColonyVLLMEngine:
         return_concepts: bool = False,
         return_proprio: bool = False,
         logprobs_k: int = 5,
+        lora_requests=None,
     ):
         """Heterogeneous batched generation where each prompt carries its own `(colony_id_or_None, dose)` route!
 
@@ -247,7 +254,9 @@ class ColonyVLLMEngine:
         ordered_rids = []
         self._n += 1
         tag = f"rt{self._n}"
-        for i, ((ids, st), (cid, dose), mt) in enumerate(zip(prompts, routes, mts)):
+        lrs = lora_requests if lora_requests is not None else [None] * len(prompts)
+        assert len(lrs) == len(prompts), (len(lrs), len(prompts))
+        for i, ((ids, st), (cid, dose), mt, lr) in enumerate(zip(prompts, routes, mts, lrs)):
             sp = SamplingParams(
                 n=int(n), temperature=float(temperature), top_p=1.0 if greedy else float(top_p),
                 top_k=-1 if greedy else self.top_k, repetition_penalty=1.0, max_tokens=int(mt),
@@ -258,7 +267,10 @@ class ColonyVLLMEngine:
             rid = encode_colony_request_id(cid, float(dose), int(st), f"{tag}_{i}")
             rid2i[rid] = i
             ordered_rids.append(rid)
-            eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp)
+            if lr is not None:
+                eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp, lora_request=lr)
+            else:
+                eng.add_request(rid, {"prompt_token_ids": list(ids)}, sp)
         outs = [None] * len(prompts)
         t0 = time.time()
         while eng.has_unfinished_requests():

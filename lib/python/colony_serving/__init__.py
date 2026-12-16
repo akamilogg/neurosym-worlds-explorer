@@ -35,6 +35,12 @@ from .runtime import (
     V3SSMGraphOp,
     build_runtime_op,
 )
+from .null_expert_moe import (
+    ARCH_V3_NULL_EXPERT_MOE,
+    NullExpertMoEBundle,
+    NullExpertMoEEngine,
+    extract_peft_lora_from_merged,
+)
 from .two_organ import (
     ARCH_V3_TWO_ORGAN_SYMBIONT,
     TwoOrganAdaptiveEngine,
@@ -50,6 +56,7 @@ __all__ = [
     "ARCH_REGISTRY",
     "ARCH_V2_SPARSE_MLP_BUS",
     "ARCH_V2_SPARSE_VECTOR",
+    "ARCH_V3_NULL_EXPERT_MOE",
     "ARCH_V3_SSM_GRAPH",
     "ARCH_V3_TWO_ORGAN_SYMBIONT",
     "BUNDLE_SCHEMA_VERSION",
@@ -59,6 +66,8 @@ __all__ = [
     "ColonyRuntimeOp",
     "HostEmbeddingEncoder",
     "HostMidLayerEncoder",
+    "NullExpertMoEBundle",
+    "NullExpertMoEEngine",
     "RouteDecision",
     "SERVING_MODE_CAPABILITY",
     "SERVING_MODE_EFFICIENCY",
@@ -75,6 +84,7 @@ __all__ = [
     "export_colony_bundle",
     "export_v3_bundle",
     "export_vector_bundle",
+    "extract_peft_lora_from_merged",
     "infer_serving_mode",
     "load_colony_manifest",
     "normalize_serving_mode",

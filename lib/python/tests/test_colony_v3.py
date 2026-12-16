@@ -1343,6 +1343,128 @@ class TestColonyV3(unittest.TestCase):
         self.assertLess(float((popped[1] - h_full[5:9].mean(dim=0)).abs().max().item()), 1e-2)
         self.assertLess(float((popped[2] - h_full[9:13].mean(dim=0)).abs().max().item()), 1e-2)
 
+    def test_18_null_expert_moe_bundle_and_engine(self):
+        """Verify Hito V3.3 NullExpertMoEBundle export/load, AdvantageRouter routing, and single-engine Mode 2A/2B."""
+        import tempfile
+        from colony_serving import (
+            ARCH_V3_NULL_EXPERT_MOE,
+            NullExpertMoEBundle,
+            NullExpertMoEEngine,
+        )
+
+        torch.manual_seed(18)
+        D = 16
+        tap_layers = [14, 18, 22]
+        # 2 orthogonal cluster centroids in R^16
+        c0 = torch.zeros(D); c0[0] = 1.0
+        c1 = torch.zeros(D); c1[1] = 1.0
+        centroids = torch.stack([c0, c1], dim=0)
+
+        # MTP-2 feature dim = 3 layers * 5 vectors * D + 2 eos flags = 15 * D + 2
+        F_dim = len(tap_layers) * 5 * D + 2
+        w = torch.zeros(F_dim)
+        # Positive weight on L18 Beat-0 dim 1 (cluster 1 -> route!), negative weight on eos_in_6 (C -> stay null!)
+        l18_b0_off = 5 * D
+        w[l18_b0_off + 1] = 2.0
+        w[-2] = -3.0
+        router_dict = dict(
+            mu=torch.zeros(F_dim),
+            sd=torch.ones(F_dim),
+            w=w,
+            b=0.0,
+            tau_glob=0.5,
+            tau_by_k={0: 0.5, 1: 0.5},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            e0 = td_p / "src_c0"; e0.mkdir(); (e0 / "adapter_config.json").write_text("{}", encoding="utf-8")
+            e1 = td_p / "src_c1"; e1.mkdir(); (e1 / "adapter_config.json").write_text("{}", encoding="utf-8")
+            bdir = td_p / "test.moe_colony"
+            NullExpertMoEBundle.export(
+                bdir,
+                bundle_id="unit_moe",
+                base_model="tiny/host",
+                centroids=centroids,
+                router_dict=router_dict,
+                expert_adapter_dirs={0: e0, 1: e1},
+                tap_layers=tap_layers,
+                cluster_layer=18,
+                chunk_size=6,
+                router_mode="mtp2",
+                use_per_cluster_tau=True,
+                lora_r=8,
+                d_model=D,
+            )
+            bundle = NullExpertMoEBundle.load(bdir)
+            self.assertEqual(bundle.manifest["arch"], ARCH_V3_NULL_EXPERT_MOE)
+            self.assertEqual(bundle.num_experts, 2)
+            self.assertEqual(bundle.draft_tokens, 12)
+
+            # Build a mock single vLLM engine supporting `lora_requests` & `ConceptTap`
+            class _MockTok:
+                def encode(self, text, add_special_tokens=False):
+                    return [1, 2, 3]
+                def decode(self, ids, skip_special_tokens=True):
+                    return " ".join(str(x) for x in ids)
+
+            class _MockEng:
+                def __init__(self):
+                    self.tok = _MockTok()
+                    self.max_model_len = 512
+                    self.calls = []
+                def acquire(self):
+                    return self
+                def enable_concept_tap(self, layers, chunk_size=6, capture_prompt_end=True):
+                    self.tap = (list(layers), chunk_size, capture_prompt_end)
+                def generate_routed(
+                    self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=64,
+                    seed=0, eos_id=None, return_concepts=False, return_proprio=False,
+                    logprobs_k=5, lora_requests=None,
+                ):
+                    self.calls.append((len(prompts), lora_requests))
+                    outs, concepts = [], []
+                    if len(self.calls) == 1:
+                        # Pass 1 (12-tok Base draft for 3 prompts):
+                        #   0: C-like trivial (3 toks, hit_eos=True, c0) -> Bucket 0 (early finish!)
+                        #   1: Healthy long (12 toks, hit_eos=False, c0) -> Bucket 1 (Null-Expert continuation!)
+                        #   2: Hard c1 (12 toks, hit_eos=False, c1) -> Bucket 2 (Expert c1 LoRARequest!)
+                        outs = [
+                            [([10, 11, 99], True, "C_ok")],
+                            [(list(range(20, 32)), False, "draft1")],
+                            [(list(range(40, 52)), False, "draft2")],
+                        ]
+                        c_0 = {li: c0.unsqueeze(0).repeat(2, 1) for li in tap_layers}
+                        c_1 = {li: c0.unsqueeze(0).repeat(3, 1) for li in tap_layers}
+                        c_2 = {li: c1.unsqueeze(0).repeat(3, 1) for li in tap_layers}
+                        concepts = [c_0, c_1, c_2]
+                    else:
+                        # Pass 2: 2 requests (req 1 -> lora=None continuation, req 2 -> lora=moe_c1 from 0!)
+                        outs = [
+                            [([32, 33, 99], True, "cont1")],
+                            [([70, 71, 72, 99], True, "exp1_ans")],
+                        ]
+                        concepts = [None, None]
+                    return (outs, concepts) if return_concepts else outs
+
+            eng = _MockEng()
+            moe_eng = NullExpertMoEEngine(eng, bundle, device="cpu")
+            # Avoid importing vllm.lora.request in CPU unit test by stubbing `_get_lora_request`
+            moe_eng._get_lora_request = lambda ci: f"LORA_c{ci}"
+            res, tel = moe_eng.generate_chat_moe(["qC", "qSafe", "qHard"], max_tokens=[16, 64, 64])
+
+            self.assertEqual(tel["early_finished"], 1)  # C finished in Pass 1!
+            self.assertEqual(tel["routed"], 1)          # Only qHard routed to Expert c1!
+            self.assertEqual(tel["routed_mask"], [False, False, True])
+            self.assertEqual(tel["k_star"], [0, 0, 1])
+            # Pass 2 received EXACTLY 2 requests: `[None, "LORA_c1"]`!
+            self.assertEqual(len(eng.calls), 2)
+            self.assertEqual(eng.calls[1][1], [None, "LORA_c1"])
+            # Check stitched Null-Expert continuation vs clean Expert c1 output!
+            self.assertEqual(res[0][2], "C_ok")
+            self.assertEqual(res[1][0], list(range(20, 32)) + [32, 33, 99])
+            self.assertEqual(res[2][2], "exp1_ans")
+
 
 if __name__ == "__main__":
     unittest.main()

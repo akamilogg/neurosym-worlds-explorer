@@ -1,6 +1,6 @@
 # SPEC · Arquitectura de Colonias V3: Simbionte Epigenético Móvil, Retinas Enchufables, Puente Conceptual y Consolidación On-Policy
 
-**Estado (15/12/2026):** **Implementada y verificada en vLLM (`45/45` tests en `test_colony_v3.py`, Modo 1 intacto)** sobre `Qwen2.5-1.5B-Instruct` y maestro `Qwen2.5-7B-Instruct-AWQ` en GPU local (RTX 4060 8 GB). **Hito V3.1 (`E3` Ronda 1) completado** sobre `3,650` preguntas ciegas + apilado en vivo (`E3 + E1`).
+**Estado (16/12/2026):** **Implementada y verificada en vLLM (`46/46` tests en `test_colony_v3.py` + Modo 1 intacto)** sobre `Qwen2.5-1.5B-Instruct` y maestro `Qwen2.5-7B-Instruct-AWQ` en GPU local (RTX 4060 8 GB). **Hitos V3.1, V3.2 y V3.3 completados:** motor único vLLM con `Null-Expert MoE` (`141 MB`, 4 LoRAs + `Advantage Router`) y apilado vivo **Suelo-MoE + Techo-Colonia** verificados.
 
 Esta especificación unifica todas las piezas validadas en la línea V3 para fijar el **norte arquitectónico**, los **contratos estables**, la **evidencia empírica** y la **hoja de ruta** sin perder foco ni romper lo que ya funciona en producción.
 
@@ -242,6 +242,17 @@ Experimento causal controlado (`runs/v3-moe-adv-router/adv_router_summary.json`)
 
 - **Hito histórico:** `ADV · MTP-2 (tau_k)` captura el **`90 %` de la ganancia total de `E1-Self` Stage-2 `K=7` (`+56` vs `+62` netos sobre exactamente las mismas `3,400` preguntas ciegas)** a solo **`1.042×` tokens (`~4×` más barato)**, con **`7/7` dominios no negativos (`0` regresiones)**, **`C = 250/250 (0.0% trig)`** y `p = 0.000287`; y `ADV · B0` ya alcanza **`+48` netos (`p = 0.00147`) a `1.025×`** sin siquiera esperar *lookahead* MTP.
 
+### 4.8. Hito V3.3 — Serving Nativo en Motor Único vLLM (`NullExpertMoEEngine`) y Apilado Vivo
+Implementado en [`lib/python/colony_serving/null_expert_moe.py`](lib/python/colony_serving/null_expert_moe.py) + `lora_requests` en [`vllm_colony_engine.py`](lib/python/colony_world/vllm_colony_engine.py) (`enable_lora=True`, `max_loras=4`, `enable_prefix_caching=True`, `ConceptTap` intacto, bundle portable `141.4 MB` = **`85×` más compacto** que los 4 checkpoints fusionados):
+
+- **Modo 2A en vivo (`live_moe_all7_summary.json`, `3,650` ciegas, 1 solo motor vLLM, 0 recargas):**
+  - **Total 7 dominios (`3,400`):** **`1,994 → 2,040 (+1.35 pp, MACRO +1.38 pp, +46 netos [157g/111l], p = 0.00588)`**, tiempo real **`1.52×`** (`230.7 s → 351.8 s`), **`C = 250/250 (0.0 % routed, 0.61× wall)`**.
+  - Destacados: `gsm8k_std +2.60 pp (+13)`, `gsm_symbolic_calc [OOD] +2.25 pp (+9)`, `arc_challenge +2.00 pp (13g/3l, p = 0.021, 1.03× wall)`, `math500 +1.80 pp (+9)`, `mmlu_pro +1.40 pp (+7)`.
+- **Modo 2B en vivo — Apilado Suelo-MoE + Techo-Colonia (`live_stacked_summary.json`, `1,350` ciegas: `MATH-500 [500]`, `MBPP [200]`, `GSM-Sym OOD [200]`, `MMLU-Pro [200]`, `C [250]`):**
+  - **Pooled (`1,100` hard+OOD):** `Base = 525 (47.73 %)` → `MoE = 536 (48.73 %, +11)` → **`STACKED = 559 (50.82 %, +34 vs Base [87g/53l, p = 0.0051] y +23 ADICIONALES sobre MoE [62g/39l, p = 0.0281])`**, **`C = 250/250 (0 flag, 0 daño)`**.
+  - En `MATH-500 (500)`: `STACKED` suma **`+20` sobre `MoE` (`37g/17l, p = 0.0091`)**; en `gsm_symbolic_calc [OOD]`: `MoE` sube **`+5.0 pp` (`121 → 131/200`)**.
+- **Lección técnica verificada (SVD post-merge vs LoRA sin pérdida):** reconstruir adaptadores LoRA por SVD desde un checkpoint ya fusionado en BF16 pierde ~`58 %` de norma en ruido de cuantización ULP (`mean_rel_err = 0.58`, costando `~10` puntos netos frente a los `+56` sin pérdida de §4.7). **Regla fija:** guardar siempre el adaptador PEFT nativo (`model.save_pretrained(adapter_dir)`) *antes* de `merge_and_unload()` (ya parcheado en `v3_moe_null_expert_probe.py`).
+
 ---
 
 ## 5. Qué Queda Descartado (Lecciones para No Desviarnos)
@@ -266,9 +277,8 @@ PYTHONPATH=lib/python ~/.venv-colony-vllm/bin/python -m unittest \
 ### 6.2. Hoja de ruta estricta (4 hitos)
 1. **Hito V3.1 y V3.2 — `E3` monolítico vs *Null-Expert MoE* Nivel A (cerrados · evidencia en §4.4–§4.5):**
    - Descartado el LoRA monolítico (`+4`, `p = 0.81`). Validado el **Null-Expert MoE gobernado por la Colonia** (`E = 4` expertos no supervisados + `Experto 0` congelado): **`+32` netos a `1.0×` puro (`p = 0.039`, `MATH-500 +4.20 pp`)** y **`+40` netos con `Organ 1A` (`p = 0.0081`, `MATH-500 36g/15l`, `C = 250/250`)**.
-2. **Hito V3.3 — Apilado Suelo-MoE + Techo-Colonia y *Serving* MoE Nativo en vLLM (Nivel B):**
-   - Verificar si apilar la colonia viva (`E1-Self` Stage 2 / escalado en 2 niveles: `Base → Experto MoE [1 pasada] → Stage 2 solo si sigue fallando`) sobre el suelo `1.0×` de `ARM 3` (`MATH 53.4%`) empuja el techo hacia `~58–60 %`.
-   - Integrar el router `L18` + `E` adaptadores LoRA ligeros (`~35 MB`/experto) + *Null-Expert* dentro de un único motor vLLM (`vllm_plugin.py` / multi-LoRA o *upcycling* MoE token-a-token en `[14, 18, 22]`), unificando Modo 1 y Modo 2 en producción.
+2. **Hito V3.3 — Serving MoE Nativo en Motor Único vLLM y Apilado Vivo (completado · evidencia en §4.8):**
+   - Implementados `NullExpertMoEBundle` (`141 MB`), `NullExpertMoEEngine` (Modos 2A y 2B en un único motor vLLM con `enable_lora=True` + `ConceptTap` + `test_18`). Verificados en vivo: **`+46` netos (`p = 0.0059`, `1.52×` wall, `C = 250/250`)** en Modo 2A (`3,650` ciegas) y **`+34 vs Base (p = 0.0051) / +23 sobre MoE (p = 0.028)`** en Modo 2B apilado. Queda parcheado el guardado *lossless* del adaptador PEFT pre-merge para futuras rondas (recuperando los `~10` pts perdidos por cuantización BF16 del SVD).
 3. **Hito V3.4 — Puente Conceptual *Cross-Family* sin Etiquetas (`cross_family_span_bridge_v1`):**
    - Implementar alineado por **spans de texto / cláusulas / líneas** (offsets de caracteres → *mean-pooling* por span) + proyector lineal (`Ridge / CCA / Procrustes`) entre familias distintas (`Qwen2.5-1.5B-Instruct ↔ Phi-3.5-mini-instruct` en `runs/.models/phi35`).
    - Alimentar los expertos del *Null-Expert MoE* y la calibración de retinas con rescates obtenidos **sin verificador humano** (solo desacuerdo conceptual *cross-family*).
