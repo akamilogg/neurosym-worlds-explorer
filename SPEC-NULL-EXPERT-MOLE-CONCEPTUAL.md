@@ -47,6 +47,56 @@
 
 ---
 
+## 2.5. Visión Completa del Ciclo Día / Noche (Sueño REM con ES + Sueño Profundo MoLE)
+
+El sistema completo combina **evolución (`ES`, Estrategias Evolutivas)** y **consolidación por gradiente** en un ciclo cerrado de **3 etapas**, porque cada mecanismo resuelve lo que el otro no puede hacer bien:
+
+```text
+═══════════════════════════════════════════════════════════════════════════════
+  1. DÍA (sobre el suelo actual H_r en vLLM · 0 tags de dominio)
+═══════════════════════════════════════════════════════════════════════════════
+  • Huésped H_r (= Base en r=0; Base + Null-Expert MoLE en r>=1)
+  • Colonia móvil viva E1 (3.3 MB, evolucionada por ES en Sueño REM)
+      ├─ Calla en aciertos y triviales C (250/250, daño 0)
+      └─ Detecta descarrilamiento (Organ 1A) -> rescata trazas 100% on-policy (Organ 1B)
+         (con verificador automático O con Puente Conceptual Cross-Family V3.4 sin etiquetas)
+  • Salida natural del Día: 3 cubos on-policy del huésped H_r
+      [1] RESCUED (chosen, rejected)   [2] PASSING + C   [3] UNRESCUED (both_fail)
+
+═══════════════════════════════════════════════════════════════════════════════
+  2. NOCHE · FASE 1 — SUEÑO REM (Evolución ES + Sustituto Lineal · segundos en GPU)
+═══════════════════════════════════════════════════════════════════════════════
+  • SIN generación autorregresiva del LLM: corre sobre el sustituto lineal
+    `W_dream: z(t) -> z(t+1)` + distancias ColBERT + kernels Triton SRAM (`G(s, c)`).
+  • Qué entrena ES (`SeedCodeSymbiontColony`, lib/python/colony_world/v3/mobile_colony.py):
+      - Migración quimiotáctica de parásitos entre capas y poda automática (`pruned3`).
+      - Herencia epigenética y optimización directa de recompensas discretas
+        (rescates vs daños, castigo total en C -> C = 250/250).
+      - Recalibra la colonia viva E1 sobre los fallos residuales de H_r para la ronda r+1.
+      - *(En Modo 1 V2, ES + `DualSurrogate` en `down_proj` entrena además colonias directas.)*
+      - *(Extensión Diseño B: la propia colonia móvil ES puede actuar también como router
+         del MoLE optimizando directamente la ventaja discreta `gained - lost` sobre
+         `W_dream` / `MTP-2` sin gradientes del router.)*
+
+═══════════════════════════════════════════════════════════════════════════════
+  3. NOCHE · FASE 2 — SUEÑO PROFUNDO (Consolidación en Pesos · Null-Expert MoLE)
+═══════════════════════════════════════════════════════════════════════════════
+  • Por qué gradiente aquí: ES es imbatible en cerebros compactos (3.3 MB) con recompensa
+    discreta, pero mover ~70M parámetros de E expertos LoRA en el Transformer requiere
+    ancho de banda de gradiente (DPOP+NLL sobre las trazas on-policy que rescató la colonia).
+  • Entrena end-to-end (Diseño A, §3) el router conceptual `MTP-2` + los E expertos LoRA
+    usando los 3 cubos del Día -> exporta bundle lossless `.moe_colony` para vLLM.
+  • Resultado: nuevo suelo permanente H_{r+1} (Modo 2A en 1 pasada ~1.04x tok), sobre el
+    que arranca el Día de la ronda r+1 cerrando la espiral H_0 -> H_1 -> H_2.
+```
+
+**Resumen de papeles sin solapamiento ni contradicción:**
+- **ES + Sustituto Lineal (`W_dream` / `DualSurrogate`):** cerebro de control rápido, descubrimiento de capas, silencio exacto en `C`, rescate *on-policy* del Día (y candidato a router evolutivo en Diseño B).
+- **Puente Conceptual (*Cross-Family* V3.4):** señal de alarma/acuerdo sin etiquetas humanas para arranque en frío y dominios abiertos sin tests.
+- **Sueño Profundo (`Null-Expert MoLE`):** cristalización sin pérdida en pesos especializados del huésped (`H_r → H_{r+1}`) sin interferencia entre regímenes ni olvido en `C`.
+
+---
+
 ## 3. Arquitectura Matemática
 
 ### 3.1. Descubrimiento Agnóstico de Capas y Proyecciones
