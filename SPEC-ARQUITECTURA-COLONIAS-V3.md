@@ -176,10 +176,29 @@ Evaluación ciega a coste **`1.0×`** (`runs/v3-e3-consolidation/e3_eval_summary
 | **Control `C`** | Ancla | **250** | **100.0 %** | **100.0 %** | **0.00** | **0 / 0** | — |
 
 - **Apilado en vivo sin recalibrar (`qwen15_e3_merged + symbiont_e1_univ7_pruned3.colony`, 200 preguntas):** **`+5` netos (`7r / 2b`)**, manteniendo **`C = 40/40 (0 trig)`** y rescatando `math500 4r/0b`, `gsm8k_std 2r/0b`, `mbpp 1r/0b`, pero con `0r/2b` en `gsm_symbolic_calc` (donde los pesos de `E3` ya habían desplazado activaciones, confirmando que la retina debe recalibrarse tras cada consolidación).
-- **Diagnóstico clave (Colonia vs LoRA con pocos datos):**
-  - La colonia viva `E1-Self` (3.3 MB, sin tocar pesos) es quirúrgica (**`77r/15b = 5.13:1`**, `p = 3.3e-11`).
-  - Un LoRA `r=16` (`lr=3e-5`) sobre solo **`399` pares** (~80/dominio) genera demasiado *churn* global (`141` arriba / `126` abajo = `1.12:1`), aunque **protege perfectamente `C = 250/250`** gracias a las anclas y **muestra señal OOD prometedora (`+19` netos en 900 OOD)**.
-  - **Acción derivada para `E3` Ronda 2:** escalar volumen de pares *on-policy* (`≥ 2,000–3,000` pares, combinando verificación exacta + puente conceptual) y usar un LoRA más conservador (`r=8`, `lr=1e-5`, mayor peso de anclas/KL) para colapsar el *churn* de `126` pérdidas a `< 30`.
+- **Experimento de control `E3-v2` Escalado (`1,528` pares *on-policy* + `1,358` anclas KL, `LCP + DPOP + KL`, `r=8, lr=1.5e-5, 1 ep`, `runs/v3-e3-scaled/e3_v2_eval_summary.json`):**
+  - El *churn* cayó casi a la mitad (`267 → 152` cambios) y **`C = 250/250 (0g/0l)`** quedó intacto.
+  - Ganó donde existía un **hábito conductual transferible** (`mmlu_pro`: `30.8% → 32.4%`, **`+1.60 pp`, `13g/5l`, `p = 0.096`**; `commonsense_qa` OOD: `+0.80 pp`, `8g/4l`).
+  - Pero en razonamiento duro (`math500` `-2 [18g/20l]`, `gsm8k_std` `-3 [11g/14l]`, `mbpp` `+1 [7g/6l]`) quedó plano: **Total 7 dominios = `+4` netos (`78g/74l`, `+0.12 pp`, `p = 0.808`)**, **OOD = `-1` (`24g/25l`)**.
+- **Conclusión científica firme (`E3-v1` + `E3-v2` vs Colonia Viva `E1-Self`):**
+  - En un huésped pequeño **ya post-entrenado con RL** (`Qwen2.5-1.5B-Instruct`), un **único LoRA global** (`g ≡ 1`) con DPO *offline* no logra subir el suelo `1.0×` en matemáticas/código por **interferencia destructiva entre regímenes** (si es agresivo rompe `266` aciertos; si es tímido con KL apenas mueve `dpo`).
+
+### 4.5. Avance Clave: *Colony-Routed Null-Expert MoE* (Nivel A · `3,650` preguntas ciegas, 0 tags)
+Sustituyendo el LoRA único por **`E = 4` expertos LoRA descubiertos sin etiquetas** (K-Means esférico en `L18` *Beat-0* sobre los `1,528` fallos: `c0` MCQ/corto, `c1` aritmética verbal, `c2` 100 % `mbpp`, `c3` 100 % `math500`) + **Experto Nulo `0` (huésped congelado)** enrutado por la colonia (`runs/v3-moe-probe/moe_probe_summary.json`):
+
+| Brazo (ciego `3,650` preg., 0 tags) | Coste | `math500` (500) | `mbpp` (500) | `mmlu_pro` (500) | `gsm_sym` **[OOD]** (400) | `csqa` **[OOD]** (500) | **Total 7 Dom (3,400)** | McNemar $p$ | **Control `C`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `E3-v2` (1 LoRA tímido + KL) | `1.0×` | `-0.40 pp` (`-2`) | `+0.20 pp` (`+1`) | `+1.60 pp` (`+8`) | `-1.25 pp` (`-5`) | `+0.80 pp` (`+4`) | `+4` (`78g/74l`) | `0.808` | `250/250` |
+| **ARM 1 · `E=1` Agresivo sin router (`g≡1`)** | `1.0×` | `+0.40 pp` (`+2`) | `+2.00 pp` (`+10`) | `-4.40 pp` (`-22`) | `+5.25 pp` (`+21`) | `-4.80 pp` (`-24`) | `-29` (`237g/266l`) | `0.212` | `250/250` |
+| **ARM 2 · `E=4` MoE sin puerta nula (`g≡1`)** | `1.0×` | **`+4.20 pp` (`+21`)** | `-0.20 pp` (`-1`) | `-1.60 pp` (`-8`) | **`+5.25 pp` (`+21`)** | `-5.60 pp` (`-28`) | `+2` (`290g/288l`) | `0.967` | `250/250` |
+| **ARM 3 · `E=4` *Null-Expert MoE* (Router `L18`)** | **`1.0×` PURO** | **`+4.20 pp` (`+21`, `p=0.031`)** | `0.00 pp` (`0`) | `-0.60 pp` (`-3`) | **`+2.75 pp` (`+11`)** | `0.00 pp` (`0`) | **`+32` (`+0.94 pp`, `129g/97l`)** | **`0.039`** | **`250/250 (0%)`** |
+| **ARM 4a · `E=1` + Router Colonia (`Organ 1A`)** | `~1.3×` (`1` pass) | `0.00 pp` (`0`) | **`+1.80 pp` (`+9`, `p=0.049`)** | `+0.20 pp` (`+1`) | `+1.75 pp` (`+7`) | `-1.20 pp` (`-6`) | `+13` (`96g/83l`) | `0.370` | **`250/250 (0%)`** |
+| **ARM 4b · `E=4` *Null-Expert MoE* + Colonia (`1A`)** | `~1.3×` (`1` pass) | **`+4.20 pp` (`+21`, `36g/15l`, `p=0.0046`)** | `+1.00 pp` (`+5`) | `+1.00 pp` (`+5`) | **`+3.00 pp` (`+12`)** | `-0.80 pp` (`-4`) | **`+40` (`+1.18 pp`, `129g/89l`)** | **`0.0081`** | **`250/250 (0%)`** |
+
+- **Tres pruebas causales en una sola tabla:**
+  1. **La especialización MoE (`E=4` vs `E=1`) rompe el techo estático:** en `math500`, `E=1` agresivo dio `+2`, mientras `MoE_c3` (descubierto sin etiquetas) saltó a **`+4.20 pp` (`245 → 266/500`, `p = 0.031`) a `1.0×` puro** — y transfirió **OOD puro** a `gsm_symbolic_calc` (`+5.25 pp`, `p = 0.020`).
+  2. **La puerta nula (*Null-Expert*, `g = 0` en lo sano y `C`) elimina el daño colateral:** convierte `+2` (`ARM 2`) en **`+32` (`p = 0.039`) a coste `1.0×` exacto** (`ARM 3`, `0` tokens extra) y en **`+40` (`p = 0.0081`)** con `Organ 1A` en **`1` sola pasada de experto** (`ARM 4b`, sustituyendo `K=7` muestras de Stage 2, con `C = 250/250 [0%]`).
+  3. **Unificación Modo 1 + Modo 2:** confirma que el camino correcto para actualizar los pesos del huésped sin destruir lo aprendido es un **MoE disperso con Experto Nulo gobernado por la Colonia** (no un LoRA monolítico).
 
 ---
 
@@ -189,6 +208,7 @@ Evaluación ciega a coste **`1.0×`** (`runs/v3-e3-consolidation/e3_eval_summary
 2. **PCA ciego `1536 → 96` delante de los sensores de descarrilamiento:** descarta direcciones discriminativas y cuesta `6–12` puntos de AUROC en dominios duros; las proyecciones deben ser contrastivas (`E1-Self`) o alineadas al maestro (`Bloque A`).
 3. **Bifurcar en el pico tardío de NLL (`argmax_t`, ~41–52 % de la traza):** la bifurcación conceptual errónea ocurre en torno al `10 %`; bifurcar tarde hereda un plan ya envenenado.
 4. **Trasplantar `X_glob` crudo (longitud/entropía) entre modelos con hábitos de verbosidad incompatibles:** si un modelo razona en CoT y el otro en reflejos cortos, los estadísticos globales invierten el signo; requieren normalización por régimen o `1A` calibrado en el huésped.
+5. **LoRA monolítico (`g ≡ 1`) para subir el suelo `1.0×` en un huésped multi-dominio ya RL-alineado:** tanto `E3-v1` (`+15`, `p = 0.39`), `E3-v2` (`+4`, `p = 0.81`) como `ARM 1` agresivo (`-29`) demuestran que un único adaptador global sufre interferencia destructiva entre regímenes. Queda reemplazado por el **MoE con Experto Nulo gobernado por la Colonia (`V3-MoE`, §4.5)**, que sí rompe el suelo `1.0×` con significación estadística (`+32` a `1.0×` puro, `p = 0.039`; `+40` con `Organ 1A`, `p = 0.0081`).
 
 ---
 
@@ -202,12 +222,13 @@ PYTHONPATH=lib/python ~/.venv-colony-vllm/bin/python -m unittest \
 - **Condición de paso:** `100 %` verde (`45/45` en `test_colony_v3` + Modo 1 intacto), `C = 250/250` en evaluaciones completas y cero etiquetas de dominio en el camino de inferencia.
 
 ### 6.2. Hoja de ruta estricta (4 hitos)
-1. **Hito V3.1 — `E3` Ronda 1 (completado · diagnóstico en §4.4):**
-   - Validado `C = 250/250` (cero olvido), señal OOD positiva (`+2.11 pp` en `900` OOD, `p = 0.064`) y supervivencia de la colonia en vivo sobre pesos modificados (`7r/2b`, `C = 40/40`), pero **`399` pares con `r=16, lr=3e-5` resultó sub-escalado** (`+15` netos `141/126`, `p = 0.392`).
-2. **Hito V3.2 — Escalar `E3` (`≥ 2,000` pares + LoRA conservador) y Espiral Ronda 2:**
-   - Escalar volumen de pares *on-policy* (`≥ 2,000–3,000` pares) con LoRA más conservador (`r=8`, `lr=1e-5`, mayor anclaje/KL) para lograr una ganancia `1.0×` estadísticamente significativa con bajo *churn*; luego recalibrar `contrastive_v1` sobre el huésped subido `H_{r+1}` para comprobar la espiral ascendente suelo → techo → suelo.
-3. **Hito V3.3 — Puente Conceptual *Cross-Family* sin Etiquetas (`cross_family_span_bridge_v1`):**
-   - Implementar alineado por **spans de texto / cláusulas / líneas** (offsets de caracteres → *mean-pooling* por span) + proyector lineal (`Ridge / CCA / Procrustes`) entre familias distintas (primera prueba local: `Qwen2.5-1.5B-Instruct ↔ Phi-3.5-mini-instruct` ya disponible en `runs/.models/phi35`).
-   - Validar el bucle completo **sin verificador humano**: calibración de retina por desacuerdo conceptual → rescate en el huésped → filtrado por percentil alto de acuerdo → consolidación `E3` en LoRA.
-4. **Hito V3.4 — Consolidación de Serving Unificado (Modo 1 + Modo 2):**
-   - Integrar el ensamble de retinas (`contrastive_v1` + `concept_bridge`) y el disparo condicional de `E2 v2` (solo CoT largo) en `TwoOrganAdaptiveEngine` detrás del mismo router HTTP de producción ([SPEC-SERVING-COLONIAS-VLLM](SPEC-SERVING-COLONIAS-VLLM.md)), manteniendo Modo 1 y Modo 2 seleccionables por petición.
+1. **Hito V3.1 y V3.2 — `E3` monolítico vs *Null-Expert MoE* Nivel A (cerrados · evidencia en §4.4–§4.5):**
+   - Descartado el LoRA monolítico (`+4`, `p = 0.81`). Validado el **Null-Expert MoE gobernado por la Colonia** (`E = 4` expertos no supervisados + `Experto 0` congelado): **`+32` netos a `1.0×` puro (`p = 0.039`, `MATH-500 +4.20 pp`)** y **`+40` netos con `Organ 1A` (`p = 0.0081`, `MATH-500 36g/15l`, `C = 250/250`)**.
+2. **Hito V3.3 — Apilado Suelo-MoE + Techo-Colonia y *Serving* MoE Nativo en vLLM (Nivel B):**
+   - Verificar si apilar la colonia viva (`E1-Self` Stage 2 / escalado en 2 niveles: `Base → Experto MoE [1 pasada] → Stage 2 solo si sigue fallando`) sobre el suelo `1.0×` de `ARM 3` (`MATH 53.4%`) empuja el techo hacia `~58–60 %`.
+   - Integrar el router `L18` + `E` adaptadores LoRA ligeros (`~35 MB`/experto) + *Null-Expert* dentro de un único motor vLLM (`vllm_plugin.py` / multi-LoRA o *upcycling* MoE token-a-token en `[14, 18, 22]`), unificando Modo 1 y Modo 2 en producción.
+3. **Hito V3.4 — Puente Conceptual *Cross-Family* sin Etiquetas (`cross_family_span_bridge_v1`):**
+   - Implementar alineado por **spans de texto / cláusulas / líneas** (offsets de caracteres → *mean-pooling* por span) + proyector lineal (`Ridge / CCA / Procrustes`) entre familias distintas (`Qwen2.5-1.5B-Instruct ↔ Phi-3.5-mini-instruct` en `runs/.models/phi35`).
+   - Alimentar los expertos del *Null-Expert MoE* y la calibración de retinas con rescates obtenidos **sin verificador humano** (solo desacuerdo conceptual *cross-family*).
+4. **Hito V3.5 — Fusión de Retinas (`contrastive_v1` + `concept_bridge`) y Escalado Multi-Ronda del MoE:**
+   - Combinar la señal auto-contrastiva (`MATH AUROC 0.886`) con la deriva conceptual (`MBPP AUROC 0.784`, `5×` detección temprana) y recalibrar expertos/retinas por rondas sobre los fallos residuales del suelo MoE.
