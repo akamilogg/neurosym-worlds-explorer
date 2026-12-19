@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "colony_id": "e1_univ7_epig_N128_c32_pruned3",
+  "arch": "v3_two_organ_symbiont",
+  "critic_arch": "v3_seed_code_epigenetic_colony",
+  "serving_mode": "capability",
+  "L": 28,
+  "H": 8960,
+  "d_model": 1536,
+  "tap_layers": [
+    8,
+    12,
+    14,
+    18,
+    22
+  ],
+  "chunk_size": 6,
+  "capture_prompt_end": true,
+  "use_birth_seed": true,
+  "delib_short_max_tokens": 24,
+  "delib_max_tokens": 256,
+  "delib_suffix": "\n\nWait \u2014 pause and carefully reason through each detail step by step (2-4 sentences) before committing to your final answer in the exact format requested above.",
+  "k_alt": 7,
+  "temp": 0.75,
+  "organ2_dose": 1.0,
+  "organ2_pulses": 0,
+  "organ2_colonies": [],
+  "domain_tags": [
+    "gsm8k_std",
+    "gsm_symbolic_calc",
+    "arc_challenge",
+    "commonsense_qa",
+    "math500",
+    "mmlu_pro",
+    "mbpp"
+  ],
+  "metrics": {
+    "n": 3400,
+    "base_ok": 1985,
+    "ada_ok": 2046,
+    "oracle_ok": 2528,
+    "pooled_delta_pp": 1.794,
+    "macro_delta_pp": 1.814,
+    "macro_auroc": 0.7629,
+    "resc": 82,
+    "brok": 21,
+    "net": 61,
+    "p": 0.0,
+    "c_trig": 0,
+    "c_n": 250
+  },
+  "inheritance": "epigenetic_0.5",
+  "code_params_per_organ": 4096,
+  "trigger_active_layers": [
+    14,
+    18,
+    22
+  ],
+  "commit_active_layers": [
+    8,
+    12,
+    14
+  ],
+  "retina_type": "contrastive_v1",
+  "d_slot": 24
+}

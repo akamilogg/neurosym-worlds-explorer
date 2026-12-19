@@ -1,0 +1,5 @@
+[gsm8k_std] Q=600 fail=79 rescuable=57
+[gsm_symbolic_calc] Q=600 fail=269 rescuable=169
+[math] Q=574 fail=261 rescuable=115
+[mmlu_pro] Q=600 fail=443 rescuable=108
+[commonsense_qa] Q=600 fail=173 rescuable=79

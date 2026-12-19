@@ -1,0 +1,16 @@
+                       n    host_a    select  e1_plain    host_b   alarm select/e1
+C                    249       248       248       248       248   0/0
+arc_challenge        672       503       509       502       503   54/41
+commonsense_qa       721       507       512       506       508   156/92
+gsm8k_std            819       613       621       623       604   120/153
+gsm_symbolic_calc    800       483       501       494       476   210/363
+math                 569       321       335       339       306   229/243
+mbpp                  90        47        48        48        45   47/35
+mmlu_pro             720       189       205       194       190   304/393
+select    vs host_a: +121/-53 net +68 ratio 2.28 p=0.0000 | C +0/-0 net +0 ratio 0.00 p=1.0000
+          per domain arc_challenge:+9/-3 commonsense_qa:+9/-4 gsm8k_std:+11/-3 gsm_symbolic_calc:+41/-23 math:+28/-14 mbpp:+3/-2 mmlu_pro:+20/-4
+e1_plain  vs host_a: +143/-100 net +43 ratio 1.43 p=0.0069 | C +0/-0 net +0 ratio 0.00 p=1.0000
+          per domain arc_challenge:+3/-4 commonsense_qa:+2/-3 gsm8k_std:+33/-23 gsm_symbolic_calc:+50/-39 math:+39/-21 mbpp:+3/-2 mmlu_pro:+13/-8
+host_b    vs host_a: +65/-96 net -31 ratio 0.68 p=0.0178 | C +0/-0 net +0 ratio 0.00 p=1.0000
+          per domain arc_challenge:+4/-4 commonsense_qa:+3/-2 gsm8k_std:+18/-27 gsm_symbolic_calc:+23/-30 math:+15/-30 mbpp:+0/-2 mmlu_pro:+2/-1
+select vs e1_plain: +150/-125 net +25 ratio 1.20 p=0.1477

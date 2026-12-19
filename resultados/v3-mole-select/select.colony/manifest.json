@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "colony_id": "mole_select_s44_pruned3",
+  "arch": "v3_two_organ_symbiont",
+  "critic_arch": "v3_seed_code_epigenetic_colony",
+  "serving_mode": "capability",
+  "L": 28,
+  "H": 8960,
+  "d_model": 1536,
+  "tap_layers": [
+    8,
+    12,
+    14,
+    22,
+    27
+  ],
+  "chunk_size": 6,
+  "capture_prompt_end": true,
+  "use_birth_seed": true,
+  "delib_short_max_tokens": 24,
+  "delib_max_tokens": 256,
+  "delib_suffix": "\n\nWait \u2014 pause and carefully reason through each detail step by step (2-4 sentences) before committing to your final answer in the exact format requested above.",
+  "k_alt": 7,
+  "temp": 0.75,
+  "organ2_dose": 1.0,
+  "organ2_pulses": 0,
+  "organ2_colonies": [],
+  "domain_tags": [
+    "gsm8k_std",
+    "gsm_symbolic_calc",
+    "math",
+    "mmlu_pro",
+    "commonsense_qa"
+  ],
+  "metrics": {
+    "seed": 44,
+    "gate": 12
+  },
+  "inheritance": "epigenetic_0.5",
+  "code_params_per_organ": 4096,
+  "trigger_active_layers": [
+    8,
+    12,
+    14
+  ],
+  "commit_active_layers": [
+    8,
+    22,
+    27
+  ],
+  "retina_type": "contrastive_v1",
+  "d_slot": 24
+}

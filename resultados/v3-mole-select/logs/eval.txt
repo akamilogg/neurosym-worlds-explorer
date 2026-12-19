@@ -1,0 +1,22 @@
+  [fresh] gsm8k_std           819 rows ->  819 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] gsm_symbolic_calc   800 rows ->  800 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] math                572 rows ->  569 kept (already used: 3 dropped, duplicates: 0)
+  [fresh] mbpp                 90 rows ->   90 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] mmlu_pro            720 rows ->  720 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] arc_challenge       672 rows ->  672 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] commonsense_qa      721 rows ->  721 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] C                   250 rows ->  249 kept (already used: 8 (kept), duplicates: 1)
+[0;36m(EngineCore_DP0 pid=5556)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=5556)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=5556)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=5556)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:02<00:00,  2.01s/it]
+[0;36m(EngineCore_DP0 pid=5556)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:02<00:00,  2.01s/it]
+[0;36m(EngineCore_DP0 pid=5556)[0;0m 
+[gsm8k_std] n=819 host_a=613 select=621 e1_plain=623 host_b=604 | trig select 120 e1 153 | 921s
+[gsm_symbolic_calc] n=800 host_a=483 select=501 e1_plain=494 host_b=476 | trig select 210 e1 363 | 2918s
+[math] n=569 host_a=321 select=335 e1_plain=339 host_b=306 | trig select 229 e1 243 | 8145s
+[mbpp] n=90 host_a=47 select=48 e1_plain=48 host_b=45 | trig select 47 e1 35 | 8327s
+[mmlu_pro] n=720 host_a=189 select=205 e1_plain=194 host_b=190 | trig select 304 e1 393 | 8842s
+[arc_challenge] n=672 host_a=503 select=509 e1_plain=502 host_b=503 | trig select 54 e1 41 | 8916s
+[commonsense_qa] n=721 host_a=507 select=512 e1_plain=506 host_b=508 | trig select 156 e1 92 | 9002s
+[C] n=249 host_a=248 select=248 e1_plain=248 host_b=248 | trig select 0 e1 0 | 9017s

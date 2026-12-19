@@ -1,0 +1,1983 @@
+{
+ "s42": {
+  "history": [
+   {
+    "epoch": 1,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 4,
+       "trig": 31,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 7,
+       "dam": 2,
+       "trig": 56,
+       "lost": 28
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 7,
+       "dam": 1,
+       "trig": 40,
+       "lost": 17
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 0,
+       "dam": 1,
+       "trig": 38,
+       "lost": 20
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 11,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       1,
+       31,
+       47,
+       63,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       102
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       4,
+       30,
+       31,
+       105
+      ],
+      "gsm_symbolic_calc": [
+       74,
+       103
+      ],
+      "math": [
+       107
+      ],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 15,
+     "dam": 8,
+     "c_trig": 0,
+     "net": 7
+    },
+    "score": -9.0,
+    "kept": true
+   },
+   {
+    "epoch": 2,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 2,
+       "dam": 7,
+       "trig": 39,
+       "lost": 9
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 4,
+       "dam": 1,
+       "trig": 32,
+       "lost": 31
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 6,
+       "dam": 1,
+       "trig": 38,
+       "lost": 18
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 1,
+       "trig": 41,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 1,
+       "trig": 20,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68,
+       118
+      ],
+      "gsm_symbolic_calc": [
+       63,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       83
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       4,
+       30,
+       31,
+       40,
+       52,
+       105,
+       106
+      ],
+      "gsm_symbolic_calc": [
+       74
+      ],
+      "math": [
+       107
+      ],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": [
+       64
+      ]
+     },
+     "resc": 13,
+     "dam": 11,
+     "c_trig": 0,
+     "net": 2
+    },
+    "score": -20.0,
+    "kept": false
+   },
+   {
+    "epoch": 3,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 2,
+       "dam": 6,
+       "trig": 38,
+       "lost": 9
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 5,
+       "dam": 1,
+       "trig": 33,
+       "lost": 30
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 6,
+       "dam": 1,
+       "trig": 39,
+       "lost": 18
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 0,
+       "dam": 0,
+       "trig": 39,
+       "lost": 20
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 24,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68,
+       118
+      ],
+      "gsm_symbolic_calc": [
+       1,
+       63,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       85,
+       102
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       4,
+       30,
+       31,
+       52,
+       105,
+       106
+      ],
+      "gsm_symbolic_calc": [
+       74
+      ],
+      "math": [
+       107
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "resc": 13,
+     "dam": 8,
+     "c_trig": 0,
+     "net": 5
+    },
+    "score": -11.0,
+    "kept": false
+   },
+   {
+    "epoch": 4,
+    "kind": "single",
+    "domains": [
+     "gsm_symbolic_calc"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 0,
+       "trig": 1,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 8,
+       "dam": 0,
+       "trig": 52,
+       "lost": 27
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 1,
+       "dam": 0,
+       "trig": 8,
+       "lost": 23
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 2,
+       "dam": 1,
+       "trig": 61,
+       "lost": 18
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 1,
+       "trig": 35,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       15,
+       47,
+       50,
+       51,
+       63,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       85
+      ],
+      "mmlu_pro": [
+       53,
+       61
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": [
+       25
+      ]
+     },
+     "resc": 11,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 9
+    },
+    "score": 5.0,
+    "kept": true
+   },
+   {
+    "epoch": 5,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 0,
+       "trig": 3,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 6,
+       "dam": 0,
+       "trig": 21,
+       "lost": 29
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 6,
+       "dam": 1,
+       "trig": 31,
+       "lost": 18
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 2,
+       "dam": 1,
+       "trig": 68,
+       "lost": 18
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 1,
+       "dam": 0,
+       "trig": 37,
+       "lost": 11
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       63,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       48,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       61,
+       83
+      ],
+      "commonsense_qa": [
+       114
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [
+       107
+      ],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 16,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 14
+    },
+    "score": 10.0,
+    "kept": true
+   },
+   {
+    "epoch": 6,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 4,
+       "trig": 18,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 6,
+       "dam": 0,
+       "trig": 29,
+       "lost": 29
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 5,
+       "dam": 0,
+       "trig": 38,
+       "lost": 19
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 0,
+       "dam": 1,
+       "trig": 57,
+       "lost": 20
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 30,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       1,
+       31,
+       47,
+       63,
+       71,
+       117
+      ],
+      "math": [
+       27,
+       28,
+       34,
+       85,
+       102
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       4,
+       30,
+       40,
+       105
+      ],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 12,
+     "dam": 5,
+     "c_trig": 0,
+     "net": 7
+    },
+    "score": -3.0,
+    "kept": false
+   }
+  ],
+  "pruned3_gate": {
+   "domains": {
+    "gsm8k_std": {
+     "n": 120,
+     "base_ok": 104,
+     "resc": 1,
+     "dam": 0,
+     "trig": 3,
+     "lost": 10
+    },
+    "gsm_symbolic_calc": {
+     "n": 120,
+     "base_ok": 66,
+     "resc": 6,
+     "dam": 0,
+     "trig": 20,
+     "lost": 29
+    },
+    "math": {
+     "n": 115,
+     "base_ok": 63,
+     "resc": 5,
+     "dam": 1,
+     "trig": 30,
+     "lost": 19
+    },
+    "mmlu_pro": {
+     "n": 120,
+     "base_ok": 31,
+     "resc": 2,
+     "dam": 1,
+     "trig": 69,
+     "lost": 18
+    },
+    "commonsense_qa": {
+     "n": 120,
+     "base_ok": 85,
+     "resc": 1,
+     "dam": 0,
+     "trig": 38,
+     "lost": 11
+    }
+   },
+   "rescued": {
+    "gsm8k_std": [
+     68
+    ],
+    "gsm_symbolic_calc": [
+     31,
+     47,
+     63,
+     71,
+     97,
+     117
+    ],
+    "math": [
+     27,
+     28,
+     29,
+     85,
+     102
+    ],
+    "mmlu_pro": [
+     61,
+     83
+    ],
+    "commonsense_qa": [
+     114
+    ]
+   },
+   "damaged": {
+    "gsm8k_std": [],
+    "gsm_symbolic_calc": [],
+    "math": [
+     107
+    ],
+    "mmlu_pro": [
+     4
+    ],
+    "commonsense_qa": []
+   },
+   "resc": 15,
+   "dam": 2,
+   "c_trig": 0,
+   "net": 13
+  },
+  "pruned3_score": 9.0
+ },
+ "s43": {
+  "history": [
+   {
+    "epoch": 1,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 0,
+       "trig": 26,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 2,
+       "dam": 0,
+       "trig": 32,
+       "lost": 33
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 3,
+       "dam": 0,
+       "trig": 39,
+       "lost": 21
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 0,
+       "trig": 48,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 17,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       47,
+       63
+      ],
+      "math": [
+       28,
+       34,
+       85
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "resc": 6,
+     "dam": 0,
+     "c_trig": 0,
+     "net": 6
+    },
+    "score": 6.0,
+    "kept": true
+   },
+   {
+    "epoch": 2,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 3,
+       "trig": 42,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 4,
+       "dam": 1,
+       "trig": 39,
+       "lost": 31
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 5,
+       "dam": 0,
+       "trig": 40,
+       "lost": 19
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 0,
+       "trig": 31,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 21,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       41,
+       47,
+       63,
+       97
+      ],
+      "math": [
+       19,
+       27,
+       28,
+       34,
+       85
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       40,
+       57,
+       105
+      ],
+      "gsm_symbolic_calc": [
+       74
+      ],
+      "math": [],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "resc": 11,
+     "dam": 4,
+     "c_trig": 0,
+     "net": 7
+    },
+    "score": -1.0,
+    "kept": false
+   },
+   {
+    "epoch": 3,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 2,
+       "trig": 23,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 4,
+       "dam": 0,
+       "trig": 33,
+       "lost": 31
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 4,
+       "dam": 0,
+       "trig": 32,
+       "lost": 20
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 0,
+       "trig": 50,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 25,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       15,
+       47,
+       55,
+       97
+      ],
+      "math": [
+       27,
+       28,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       40,
+       51
+      ],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "resc": 9,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 7
+    },
+    "score": 3.0,
+    "kept": false
+   },
+   {
+    "epoch": 4,
+    "kind": "single",
+    "domains": [
+     "gsm_symbolic_calc"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 0,
+       "trig": 0,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 7,
+       "dam": 1,
+       "trig": 36,
+       "lost": 28
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 3,
+       "dam": 0,
+       "trig": 24,
+       "lost": 21
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 3,
+       "dam": 1,
+       "trig": 66,
+       "lost": 17
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 1,
+       "dam": 2,
+       "trig": 27,
+       "lost": 11
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       15,
+       41,
+       47,
+       55,
+       71,
+       97,
+       117
+      ],
+      "math": [
+       27,
+       29,
+       102
+      ],
+      "mmlu_pro": [
+       53,
+       61,
+       91
+      ],
+      "commonsense_qa": [
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       34
+      ],
+      "math": [],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": [
+       25,
+       64
+      ]
+     },
+     "resc": 14,
+     "dam": 4,
+     "c_trig": 0,
+     "net": 10
+    },
+    "score": 2.0,
+    "kept": false
+   },
+   {
+    "epoch": 5,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 4,
+       "trig": 11,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 3,
+       "dam": 1,
+       "trig": 21,
+       "lost": 32
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 5,
+       "dam": 0,
+       "trig": 30,
+       "lost": 19
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 2,
+       "dam": 0,
+       "trig": 54,
+       "lost": 18
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 2,
+       "trig": 42,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       47,
+       63,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       34,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       83,
+       91
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       30,
+       40,
+       105,
+       106
+      ],
+      "gsm_symbolic_calc": [
+       74
+      ],
+      "math": [],
+      "mmlu_pro": [],
+      "commonsense_qa": [
+       11,
+       64
+      ]
+     },
+     "resc": 10,
+     "dam": 7,
+     "c_trig": 0,
+     "net": 3
+    },
+    "score": -11.0,
+    "kept": false
+   },
+   {
+    "epoch": 6,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 4,
+       "trig": 23,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 4,
+       "dam": 1,
+       "trig": 28,
+       "lost": 31
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 5,
+       "dam": 0,
+       "trig": 35,
+       "lost": 19
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 0,
+       "trig": 48,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 0,
+       "dam": 0,
+       "trig": 36,
+       "lost": 12
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       63,
+       97
+      ],
+      "math": [
+       27,
+       28,
+       34,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": []
+     },
+     "damaged": {
+      "gsm8k_std": [
+       30,
+       40,
+       105,
+       106
+      ],
+      "gsm_symbolic_calc": [
+       74
+      ],
+      "math": [],
+      "mmlu_pro": [],
+      "commonsense_qa": []
+     },
+     "resc": 11,
+     "dam": 5,
+     "c_trig": 0,
+     "net": 6
+    },
+    "score": -4.0,
+    "kept": false
+   }
+  ],
+  "pruned3_gate": {
+   "domains": {
+    "gsm8k_std": {
+     "n": 120,
+     "base_ok": 104,
+     "resc": 0,
+     "dam": 0,
+     "trig": 21,
+     "lost": 11
+    },
+    "gsm_symbolic_calc": {
+     "n": 120,
+     "base_ok": 66,
+     "resc": 2,
+     "dam": 0,
+     "trig": 27,
+     "lost": 33
+    },
+    "math": {
+     "n": 115,
+     "base_ok": 63,
+     "resc": 3,
+     "dam": 0,
+     "trig": 38,
+     "lost": 21
+    },
+    "mmlu_pro": {
+     "n": 120,
+     "base_ok": 31,
+     "resc": 1,
+     "dam": 0,
+     "trig": 51,
+     "lost": 19
+    },
+    "commonsense_qa": {
+     "n": 120,
+     "base_ok": 85,
+     "resc": 0,
+     "dam": 1,
+     "trig": 21,
+     "lost": 12
+    }
+   },
+   "rescued": {
+    "gsm8k_std": [],
+    "gsm_symbolic_calc": [
+     47,
+     63
+    ],
+    "math": [
+     28,
+     34,
+     85
+    ],
+    "mmlu_pro": [
+     91
+    ],
+    "commonsense_qa": []
+   },
+   "damaged": {
+    "gsm8k_std": [],
+    "gsm_symbolic_calc": [],
+    "math": [],
+    "mmlu_pro": [],
+    "commonsense_qa": [
+     11
+    ]
+   },
+   "resc": 6,
+   "dam": 1,
+   "c_trig": 0,
+   "net": 5
+  },
+  "pruned3_score": 3.0
+ },
+ "s44": {
+  "history": [
+   {
+    "epoch": 1,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 2,
+       "trig": 17,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 3,
+       "dam": 0,
+       "trig": 22,
+       "lost": 32
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 8,
+       "dam": 0,
+       "trig": 39,
+       "lost": 16
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 0,
+       "dam": 1,
+       "trig": 60,
+       "lost": 20
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 2,
+       "dam": 0,
+       "trig": 33,
+       "lost": 10
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       95,
+       102
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": [
+       38,
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [
+       4,
+       76
+      ],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       48
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 14,
+     "dam": 3,
+     "c_trig": 0,
+     "net": 11
+    },
+    "score": 5.0,
+    "kept": true
+   },
+   {
+    "epoch": 2,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 0,
+       "trig": 19,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 4,
+       "dam": 0,
+       "trig": 27,
+       "lost": 31
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 7,
+       "dam": 0,
+       "trig": 38,
+       "lost": 17
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 0,
+       "dam": 1,
+       "trig": 51,
+       "lost": 20
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 2,
+       "dam": 0,
+       "trig": 32,
+       "lost": 10
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       68
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       63,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       102
+      ],
+      "mmlu_pro": [],
+      "commonsense_qa": [
+       38,
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       48
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 14,
+     "dam": 1,
+     "c_trig": 0,
+     "net": 13
+    },
+    "score": 11.0,
+    "kept": true
+   },
+   {
+    "epoch": 3,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 1,
+       "trig": 27,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 3,
+       "dam": 0,
+       "trig": 34,
+       "lost": 32
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 7,
+       "dam": 0,
+       "trig": 41,
+       "lost": 17
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 1,
+       "trig": 42,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 2,
+       "dam": 0,
+       "trig": 25,
+       "lost": 10
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       118
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": [
+       38,
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [
+       76
+      ],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       48
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 14,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 12
+    },
+    "score": 8.0,
+    "kept": false
+   },
+   {
+    "epoch": 4,
+    "kind": "single",
+    "domains": [
+     "gsm_symbolic_calc"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 0,
+       "trig": 0,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 0,
+       "dam": 0,
+       "trig": 7,
+       "lost": 35
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 1,
+       "dam": 0,
+       "trig": 12,
+       "lost": 23
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 2,
+       "dam": 1,
+       "trig": 79,
+       "lost": 18
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 1,
+       "dam": 1,
+       "trig": 61,
+       "lost": 11
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [
+       27
+      ],
+      "mmlu_pro": [
+       53,
+       91
+      ],
+      "commonsense_qa": [
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       4
+      ],
+      "commonsense_qa": [
+       25
+      ]
+     },
+     "resc": 4,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 2
+    },
+    "score": -2.0,
+    "kept": false
+   },
+   {
+    "epoch": 5,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 1,
+       "dam": 1,
+       "trig": 24,
+       "lost": 10
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 3,
+       "dam": 0,
+       "trig": 32,
+       "lost": 32
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 7,
+       "dam": 0,
+       "trig": 41,
+       "lost": 17
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 1,
+       "trig": 45,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 2,
+       "dam": 0,
+       "trig": 30,
+       "lost": 10
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [
+       118
+      ],
+      "gsm_symbolic_calc": [
+       31,
+       47,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": [
+       38,
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [
+       76
+      ],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       48
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 14,
+     "dam": 2,
+     "c_trig": 0,
+     "net": 12
+    },
+    "score": 8.0,
+    "kept": false
+   },
+   {
+    "epoch": 6,
+    "kind": "joint",
+    "domains": [
+     "gsm8k_std",
+     "gsm_symbolic_calc",
+     "math",
+     "mmlu_pro",
+     "commonsense_qa"
+    ],
+    "gate": {
+     "domains": {
+      "gsm8k_std": {
+       "n": 120,
+       "base_ok": 104,
+       "resc": 0,
+       "dam": 0,
+       "trig": 20,
+       "lost": 11
+      },
+      "gsm_symbolic_calc": {
+       "n": 120,
+       "base_ok": 66,
+       "resc": 2,
+       "dam": 0,
+       "trig": 27,
+       "lost": 33
+      },
+      "math": {
+       "n": 115,
+       "base_ok": 63,
+       "resc": 7,
+       "dam": 0,
+       "trig": 38,
+       "lost": 17
+      },
+      "mmlu_pro": {
+       "n": 120,
+       "base_ok": 31,
+       "resc": 1,
+       "dam": 1,
+       "trig": 50,
+       "lost": 19
+      },
+      "commonsense_qa": {
+       "n": 120,
+       "base_ok": 85,
+       "resc": 2,
+       "dam": 0,
+       "trig": 33,
+       "lost": 10
+      }
+     },
+     "rescued": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [
+       31,
+       71
+      ],
+      "math": [
+       27,
+       28,
+       29,
+       34,
+       82,
+       85,
+       102
+      ],
+      "mmlu_pro": [
+       91
+      ],
+      "commonsense_qa": [
+       38,
+       78
+      ]
+     },
+     "damaged": {
+      "gsm8k_std": [],
+      "gsm_symbolic_calc": [],
+      "math": [],
+      "mmlu_pro": [
+       48
+      ],
+      "commonsense_qa": []
+     },
+     "resc": 12,
+     "dam": 1,
+     "c_trig": 0,
+     "net": 11
+    },
+    "score": 9.0,
+    "kept": false
+   }
+  ],
+  "pruned3_gate": {
+   "domains": {
+    "gsm8k_std": {
+     "n": 120,
+     "base_ok": 104,
+     "resc": 1,
+     "dam": 0,
+     "trig": 19,
+     "lost": 10
+    },
+    "gsm_symbolic_calc": {
+     "n": 120,
+     "base_ok": 66,
+     "resc": 3,
+     "dam": 0,
+     "trig": 25,
+     "lost": 32
+    },
+    "math": {
+     "n": 115,
+     "base_ok": 63,
+     "resc": 7,
+     "dam": 0,
+     "trig": 38,
+     "lost": 17
+    },
+    "mmlu_pro": {
+     "n": 120,
+     "base_ok": 31,
+     "resc": 0,
+     "dam": 1,
+     "trig": 52,
+     "lost": 20
+    },
+    "commonsense_qa": {
+     "n": 120,
+     "base_ok": 85,
+     "resc": 2,
+     "dam": 0,
+     "trig": 33,
+     "lost": 10
+    }
+   },
+   "rescued": {
+    "gsm8k_std": [
+     68
+    ],
+    "gsm_symbolic_calc": [
+     31,
+     63,
+     71
+    ],
+    "math": [
+     27,
+     28,
+     29,
+     34,
+     82,
+     85,
+     102
+    ],
+    "mmlu_pro": [],
+    "commonsense_qa": [
+     38,
+     78
+    ]
+   },
+   "damaged": {
+    "gsm8k_std": [],
+    "gsm_symbolic_calc": [],
+    "math": [],
+    "mmlu_pro": [
+     48
+    ],
+    "commonsense_qa": []
+   },
+   "resc": 13,
+   "dam": 1,
+   "c_trig": 0,
+   "net": 12
+  },
+  "pruned3_score": 10.0
+ }
+}

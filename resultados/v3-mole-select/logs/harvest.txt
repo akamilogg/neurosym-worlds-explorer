@@ -1,0 +1,25 @@
+  [fresh] gsm8k_std           819 rows ->  819 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] gsm_symbolic_calc   800 rows ->  800 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] math                572 rows ->  569 kept (already used: 3 dropped, duplicates: 0)
+  [fresh] mbpp                 90 rows ->   90 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] mmlu_pro            720 rows ->  720 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] arc_challenge       672 rows ->  672 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] commonsense_qa      721 rows ->  721 kept (already used: 0 dropped, duplicates: 0)
+  [fresh] C                   250 rows ->  249 kept (already used: 8 (kept), duplicates: 1)
+  [pool] gsm8k_std          2400 rows -> 1800 free
+  [pool] gsm_symbolic_calc   600 rows ->  600 free
+  [pool] math                574 rows ->  574 free
+  [pool] mmlu_pro            600 rows ->  600 free
+  [pool] commonsense_qa      700 rows ->  700 free
+[0;36m(EngineCore_DP0 pid=1958)[0;0m /home/camilo/.venv-colony-vllm/lib/python3.12/site-packages/tvm_ffi/_optional_torch_c_dlpack.py:194: UserWarning: Failed to JIT torch c dlpack extension, EnvTensorAllocator will not be enabled.
+[0;36m(EngineCore_DP0 pid=1958)[0;0m We recommend installing via `pip install torch-c-dlpack-ext`
+[0;36m(EngineCore_DP0 pid=1958)[0;0m   warnings.warn(
+[0;36m(EngineCore_DP0 pid=1958)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:01<00:00,  1.92s/it]
+[0;36m(EngineCore_DP0 pid=1958)[0;0m Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:01<00:00,  1.92s/it]
+[0;36m(EngineCore_DP0 pid=1958)[0;0m 
+[gsm8k_std] Q=600 draft_ok=521 | expert ok [523, 525, 516, 517] sample ok [506, 483, 507] | rescuable by experts 32 by samples 53 any 57 | 1051s
+[gsm_symbolic_calc] Q=600 draft_ok=331 | expert ok [341, 378, 370, 352] sample ok [316, 317, 307] | rescuable by experts 128 by samples 123 any 169 | 1590s
+[math] Q=574 draft_ok=313 | expert ok [320, 328, 324, 323] sample ok [308, 306, 305] | rescuable by experts 72 by samples 94 any 115 | 3140s
+[mmlu_pro] Q=600 draft_ok=157 | expert ok [141, 148, 145, 160] sample ok [139, 138, 144] | rescuable by experts 83 by samples 50 any 108 | 3421s
+[commonsense_qa] Q=600 draft_ok=427 | expert ok [429, 439, 440, 437] sample ok [420, 430, 426] | rescuable by experts 74 by samples 36 any 79 | 3516s
+[C] Q=250 draft_ok=248 | 3518s

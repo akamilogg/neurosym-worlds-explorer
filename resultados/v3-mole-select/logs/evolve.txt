@@ -1,0 +1,22 @@
+[s42] epoch 1 joint   gate: 15r/8d net=+7 C_trig=0 score=-9 KEPT (42s)
+[s42] epoch 2 joint   gate: 13r/11d net=+2 C_trig=0 score=-20 DISCARDED (41s)
+[s42] epoch 3 joint   gate: 13r/8d net=+5 C_trig=0 score=-11 DISCARDED (41s)
+[s42] epoch 4 single gsm_symbolic_calc gate: 11r/2d net=+9 C_trig=0 score=5 KEPT (10s)
+[s42] epoch 5 joint   gate: 16r/2d net=+14 C_trig=0 score=10 KEPT (42s)
+[s42] epoch 6 joint   gate: 12r/5d net=+7 C_trig=0 score=-3 DISCARDED (42s)
+[s42] pruned3 gate: 15r/2d net=+13 C_trig=0 score=9 | per domain gsm8k_std:1/0 gsm_symbolic_calc:6/0 math:5/1 mmlu_pro:2/1 commonsense_qa:1/0
+[s43] epoch 1 joint   gate: 6r/0d net=+6 C_trig=0 score=6 KEPT (42s)
+[s43] epoch 2 joint   gate: 11r/4d net=+7 C_trig=0 score=-1 DISCARDED (42s)
+[s43] epoch 3 joint   gate: 9r/2d net=+7 C_trig=0 score=3 DISCARDED (41s)
+[s43] epoch 4 single gsm_symbolic_calc gate: 14r/4d net=+10 C_trig=0 score=2 DISCARDED (10s)
+[s43] epoch 5 joint   gate: 10r/7d net=+3 C_trig=0 score=-11 DISCARDED (41s)
+[s43] epoch 6 joint   gate: 11r/5d net=+6 C_trig=0 score=-4 DISCARDED (43s)
+[s43] pruned3 gate: 6r/1d net=+5 C_trig=0 score=3 | per domain gsm8k_std:0/0 gsm_symbolic_calc:2/0 math:3/0 mmlu_pro:1/0 commonsense_qa:0/1
+[s44] epoch 1 joint   gate: 14r/3d net=+11 C_trig=0 score=5 KEPT (43s)
+[s44] epoch 2 joint   gate: 14r/1d net=+13 C_trig=0 score=11 KEPT (41s)
+[s44] epoch 3 joint   gate: 14r/2d net=+12 C_trig=0 score=8 DISCARDED (42s)
+[s44] epoch 4 single gsm_symbolic_calc gate: 4r/2d net=+2 C_trig=0 score=-2 DISCARDED (10s)
+[s44] epoch 5 joint   gate: 14r/2d net=+12 C_trig=0 score=8 DISCARDED (41s)
+[s44] epoch 6 joint   gate: 12r/1d net=+11 C_trig=0 score=9 DISCARDED (43s)
+[s44] pruned3 gate: 13r/1d net=+12 C_trig=0 score=10 | per domain gsm8k_std:1/0 gsm_symbolic_calc:3/0 math:7/0 mmlu_pro:0/1 commonsense_qa:2/0
+exporting seed 44 (best pruned3 gate score)
