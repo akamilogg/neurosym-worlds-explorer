@@ -153,7 +153,8 @@ class ColonyVLLMEngine:
     def __init__(self, model, dev, tok, model_path, beta, stack_budget="shared", stack_cap_max=2.5, log=None,
                  max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None,
                  enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16,
-                 quantization: str = None, trust_remote_code: bool = False, enforce_eager: bool = True):
+                 quantization: str = None, trust_remote_code: bool = False, enforce_eager: bool = True,
+                 gpu_mem_headroom_gb: float = 0.35):
         self.model, self.dev, self.tok = model, dev, tok
         self.model_path = str(model_path)
         self.beta, self.budget, self.cap = float(beta), str(stack_budget), float(stack_cap_max)
@@ -166,6 +167,7 @@ class ColonyVLLMEngine:
         self.quantization = quantization
         self.trust_remote_code = bool(trust_remote_code)
         self.enforce_eager = bool(enforce_eager)
+        self.gpu_mem_headroom_gb = float(gpu_mem_headroom_gb)
         gc_cfg = getattr(model, "generation_config", None)
         self.top_k = int(top_k if top_k is not None else (getattr(gc_cfg, "top_k", None) or -1))
         self.llm = None
@@ -189,7 +191,7 @@ class ColonyVLLMEngine:
         os.environ.pop("VLLM_COLONY_DIR", None)
         prev_alloc = os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
         free, total = torch.cuda.mem_get_info()
-        util = max(0.3, min(0.9, (free - 0.35 * 2**30) / total))
+        util = max(0.3, min(0.9, (free - self.gpu_mem_headroom_gb * 2**30) / total))
         try:
             from vllm import LLM
             extra = {} if self.enable_prefix_caching is None else dict(enable_prefix_caching=bool(self.enable_prefix_caching))

@@ -171,6 +171,7 @@ def phase_prep_data(args, out_dir: Path) -> None:
         _Dummy(), "cuda", tok, args.model, beta=0.05,
         max_model_len=int(args.max_model_len), max_num_seqs=int(args.vllm_max_seqs), top_k=20,
         quantization=args.vllm_quantization, trust_remote_code=args.trust_remote_code,
+        gpu_mem_headroom_gb=float(getattr(args, "gpu_mem_headroom_gb", 0.35)),
     )
     eng.acquire()
     eng.enable_concept_tap(tap_layers, chunk_size=CHUNK_SIZE, capture_prompt_end=True)
@@ -233,10 +234,8 @@ def phase_prep_data(args, out_dir: Path) -> None:
             x_unr = torch.stack(unrescued_feats_l, dim=0).contiguous()
             print(f"  Collected {x_unr.shape[0]} UNRESCUED train examples in {time.time()-t_u:.1f}s", flush=True)
         else:
-            # Generic self-contained 3-bucket harvest for ANY new model/architecture (e.g. Phi-3.5-mini)!
-            print("  Running fresh architecture-agnostic 3-bucket TRAIN harvest...", flush=True)
-            x_resc_l, x_pass_l = [], []
-            fresh_specs = [
+            # Generic self-contained 3-bucket harvest for ANY new model/architecture (or scaled Gen-1+)!
+            specs = list(SCALED_TRAIN_SPECS) if getattr(args, "use_scaled_specs", False) else [
                 ("math500", 800, 7, 150),
                 ("gsm8k_std", 1000, 7, 180),
                 ("mbpp", 374, 10, 120),
@@ -244,7 +243,23 @@ def phase_prep_data(args, out_dir: Path) -> None:
                 ("arc_challenge", 700, 7, 120),
                 ("C", 250, 1, 250),
             ]
-            for dname, n_req, k_alt, max_anc in fresh_specs:
+            print(f"  Running fresh architecture-agnostic 3-bucket TRAIN harvest (scaled={bool(getattr(args, 'use_scaled_specs', False))}, n_doms={len(specs)})...", flush=True)
+            prep_cache = out_dir / "prep_cache"
+            prep_cache.mkdir(parents=True, exist_ok=True)
+            x_resc_l, x_pass_l = [], []
+            for dname, n_req, k_alt, max_anc in specs:
+                cf = prep_cache / f"{dname}.pt"
+                if cf.exists() and not args.force:
+                    cd = torch.load(cf, map_location="cpu", weights_only=False)
+                    dpo_pairs.extend(cd["dpo_pairs"])
+                    x_resc_l.extend(cd["x_resc_l"])
+                    passing_items.extend(cd["passing_items"])
+                    x_pass_l.extend(cd["x_pass_l"])
+                    unrescued_feats_l.extend(cd["unr_feats_l"])
+                    unrescued_doms.extend(cd["unr_doms"])
+                    print(f"    [Cache {dname:14s}] pass={len(cd['passing_items']):3d} | resc={len(cd['dpo_pairs']):3d} | unr={len(cd['unr_feats_l']):3d}", flush=True)
+                    continue
+
                 b = load_benchmark(dname, n_life=n_req, n_holdout=0, n_reserved=250 if dname == "C" else 500)
                 items = [it for it in b["life"][:n_req] if it["prompt"].strip() not in all_test_prompts]
                 max_tok = int(items[0]["max_new_tokens"])
@@ -252,27 +267,50 @@ def phase_prep_data(args, out_dir: Path) -> None:
                 golds = [it["answer"] for it in items]
                 enc = _encode_prompts_generic(tok, [it["prompt"] for it in items], int(args.max_model_len) - max_tok - 32)
 
-                o1, c1 = eng.generate_routed(
-                    enc, [(None, 0.0)] * len(enc), n=1, temperature=0.0,
-                    max_tokens=max_tok, eos_id=eos_id, return_concepts=True,
-                )
-                ok1 = verify_answers_batch([o1[i][0][2] for i in range(len(items))], golds, ver)
+                # Chunk Stage 1 into 250-prompt sub-batches so raw 1536d ConceptTap never accumulates 3,600 seqs!
+                eng.enable_concept_tap(tap_layers, chunk_size=CHUNK_SIZE, capture_prompt_end=True)
+                ok1: List[bool] = []
+                s1_lens: List[int] = []
+                s1_rids: List[List[int]] = []
+                s1_feats: List[torch.Tensor] = []
+                for s0 in range(0, len(enc), 250):
+                    s1 = min(len(enc), s0 + 250)
+                    o_sub, c_sub = eng.generate_routed(
+                        enc[s0:s1], [(None, 0.0)] * (s1 - s0), n=1, temperature=0.0,
+                        max_tokens=max_tok, eos_id=eos_id, return_concepts=True,
+                    )
+                    ok_sub = verify_answers_batch([o_sub[j][0][2] for j in range(s1 - s0)], golds[s0:s1], ver)
+                    ok1.extend(bool(x) for x in ok_sub)
+                    for j in range(s1 - s0):
+                        r_ids_j = list(o_sub[j][0][0])
+                        dl = len(r_ids_j)
+                        hit = bool(o_sub[j][0][1])
+                        s1_rids.append(r_ids_j)
+                        s1_lens.append(dl)
+                        s1_feats.append(extract_early_router_features(
+                            c_sub[j], tap_layers=tap_layers, mode="mtp2",
+                            eos_in_6=(hit and dl <= 6), eos_in_12=(hit and dl <= 12), d_model=d_model,
+                        ).to(torch.float16))
+                    del o_sub, c_sub
+
+                # CRITICAL leak + speed fix: Stage 2 does NOT use ConceptTap -> disable it before k_alt sampling!
+                eng.disable_concept_tap()
+
                 pass_is = [i for i in range(len(items)) if ok1[i]]
                 fail_is = [i for i in range(len(items)) if not ok1[i]]
 
-                def _feat_i(i: int) -> torch.Tensor:
-                    dl = len(o1[i][0][0])
-                    hit = bool(o1[i][0][1])
-                    return extract_early_router_features(
-                        c1[i], tap_layers=tap_layers, mode="mtp2",
-                        eos_in_6=(hit and dl <= 6), eos_in_12=(hit and dl <= 12), d_model=d_model,
-                    ).to(torch.float16)
+                dom_dpo_pairs: List[Dict[str, Any]] = []
+                dom_x_resc_l: List[torch.Tensor] = []
+                dom_passing: List[Dict[str, Any]] = []
+                dom_x_pass_l: List[torch.Tensor] = []
+                dom_unr_feats_l: List[torch.Tensor] = []
+                dom_unr_doms: List[str] = []
 
                 n_anc = min(max_anc, len(pass_is))
                 stride = max(1, len(pass_is) // max(1, n_anc))
                 for i in pass_is[::stride][:n_anc]:
-                    passing_items.append(dict(domain=dname, prompt_ids=enc[i][0], chosen_ids=list(o1[i][0][0])))
-                    x_pass_l.append(_feat_i(i))
+                    dom_passing.append(dict(domain=dname, prompt_ids=enc[i][0], chosen_ids=s1_rids[i]))
+                    dom_x_pass_l.append(s1_feats[i])
 
                 n_r, n_u = 0, 0
                 if dname != "C" and fail_is:
@@ -280,7 +318,7 @@ def phase_prep_data(args, out_dir: Path) -> None:
                         sub = fail_is[b0:b0 + 150]
                         exp_p, exp_mt, exp_g = [], [], []
                         for i in sub:
-                            mt = max(max_tok, 256) if len(o1[i][0][0]) <= 24 else max_tok
+                            mt = max(max_tok, 256) if s1_lens[i] <= 24 else max_tok
                             for _ in range(k_alt):
                                 exp_p.append(enc[i]); exp_mt.append(mt); exp_g.append(golds[i])
                         o2, pr2 = eng.generate_routed(
@@ -299,18 +337,33 @@ def phase_prep_data(args, out_dir: Path) -> None:
                             if best_m is not None:
                                 idx = lj * k_alt + best_m
                                 c_ids = list(o2[idx][0][0])
-                                r_ids = list(o1[i][0][0])
+                                r_ids = s1_rids[i]
                                 if c_ids and r_ids and c_ids != r_ids:
-                                    dpo_pairs.append(dict(
+                                    dom_dpo_pairs.append(dict(
                                         domain=dname, prompt_ids=enc[i][0], chosen_ids=c_ids, rejected_ids=r_ids,
                                         lcp=_lcp_len(c_ids, r_ids),
                                     ))
-                                    x_resc_l.append(_feat_i(i))
+                                    dom_x_resc_l.append(s1_feats[i])
                                     n_r += 1
                             else:
-                                unrescued_feats_l.append(_feat_i(i))
-                                unrescued_doms.append(dname)
+                                dom_unr_feats_l.append(s1_feats[i])
+                                dom_unr_doms.append(dname)
                                 n_u += 1
+
+                torch.save(
+                    dict(
+                        dpo_pairs=dom_dpo_pairs, x_resc_l=dom_x_resc_l,
+                        passing_items=dom_passing, x_pass_l=dom_x_pass_l,
+                        unr_feats_l=dom_unr_feats_l, unr_doms=dom_unr_doms,
+                    ),
+                    cf,
+                )
+                dpo_pairs.extend(dom_dpo_pairs)
+                x_resc_l.extend(dom_x_resc_l)
+                passing_items.extend(dom_passing)
+                x_pass_l.extend(dom_x_pass_l)
+                unrescued_feats_l.extend(dom_unr_feats_l)
+                unrescued_doms.extend(dom_unr_doms)
                 print(f"    [Fresh {dname:14s}] Q={len(items):4d} | pass={len(pass_is):4d} | resc={n_r:3d} | unr={n_u:3d}", flush=True)
             x_resc = torch.stack(x_resc_l, dim=0).contiguous()
             x_pass = torch.stack(x_pass_l, dim=0).contiguous()
@@ -344,8 +397,10 @@ def phase_prep_data(args, out_dir: Path) -> None:
             for ex in dpo_pairs:
                 lcp = int(ex.get("lcp", _lcp_len(ex["chosen_ids"], ex["rejected_ids"])))
                 ex["lcp"] = lcp
-                lc, _, nc = _seq_suffix_logprob_and_nll(m_ref, ex["prompt_ids"], ex["chosen_ids"], dev, skip_resp_prefix=lcp, max_seq_len=args.max_seq_len, chunk_size=256)
-                lr, _, nr = _seq_suffix_logprob_and_nll(m_ref, ex["prompt_ids"], ex["rejected_ids"], dev, skip_resp_prefix=lcp, max_seq_len=args.max_seq_len, chunk_size=256)
+                lc, _, nc, lr, _, nr = _pair_suffix_logprob_and_nll(
+                    m_ref, ex["prompt_ids"], ex["chosen_ids"], ex["rejected_ids"], dev,
+                    skip_resp_prefix=lcp, max_seq_len=args.max_seq_len, chunk_size=256,
+                )
                 ref_c.append(float(lc.item())); ref_r.append(float(lr.item()))
                 len_c.append(max(1, nc)); len_r.append(max(1, nr))
         del m_ref
@@ -841,6 +896,8 @@ def main():
     ap.add_argument("--max-model-len", type=int, default=MAX_MODEL_LEN)
     ap.add_argument("--vllm-max-seqs", type=int, default=128)
     ap.add_argument("--vllm-quantization", default=None)
+    ap.add_argument("--use-scaled-specs", action="store_true", help="prep_data: use SCALED_TRAIN_SPECS for fresh harvest")
+    ap.add_argument("--gpu-mem-headroom-gb", type=float, default=0.35, help="vLLM WDDM headroom in GiB")
     ap.add_argument("--load-in-4bit", action="store_true")
     ap.add_argument("--trust-remote-code", action="store_true")
     ap.add_argument("--seed", type=int, default=42)

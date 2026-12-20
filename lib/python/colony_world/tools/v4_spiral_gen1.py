@@ -1227,9 +1227,108 @@ def phase_crucible_refine(args: argparse.Namespace, out_dir: Path) -> None:
     print(report_txt, flush=True)
 
 
+def phase_fresh_floor(args: argparse.Namespace, out_dir: Path) -> None:
+    """Strictly read-only blind floor check on ALL 4,391 fresh questions (+ 249 C): host_gen1 vs host_0."""
+    from transformers import AutoTokenizer
+    from colony_world.tools import v3_fresh_eval as fe
+    from colony_world.vllm_colony_engine import ColonyVLLMEngine
+
+    host1_dir = out_dir / "host_gen1"
+    if not host1_dir.exists():
+        raise FileNotFoundError(f"Missing merged host_gen1 at {host1_dir}")
+
+    fe.RUNS = ROOT / "runs"
+    fresh = fe.build_fresh(0)
+    tok = AutoTokenizer.from_pretrained(args.model)
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+
+    enc_map: Dict[str, List[Tuple[List[int], int]]] = {}
+    mts_map: Dict[str, List[int]] = {}
+    for d, items in fresh.items():
+        mts_map[d] = [int(x["max_new_tokens"]) for x in items]
+        max_p = MAX_MODEL_LEN - max(mts_map[d]) - 32
+        enc_map[d] = _encode_chat(tok, [x["prompt"] for x in items], max_prompt_len=max_p)
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    t0 = time.time()
+    ok_by_host: Dict[str, Dict[str, List[bool]]] = {}
+    try:
+        for hkey, hmodel in [("host_0", str(args.model)), ("host_1", str(host1_dir))]:
+            print(f"=== [Fresh Floor · 4,391+249] Evaluating {hkey} ({hmodel}) eager={bool(args.eager)} ===", flush=True)
+            eng = ColonyVLLMEngine(
+                _Dummy(), "cuda", tok, hmodel, beta=0.05, max_model_len=MAX_MODEL_LEN,
+                max_num_seqs=128, top_k=20, enable_lora=False, enforce_eager=bool(args.eager),
+            )
+            try:
+                eng.acquire()
+                ok_by_host[hkey] = _eval_arm_on_domains(eng, hkey, None, fresh, enc_map, mts_map, im_end, pool)
+            finally:
+                try:
+                    eng.release()
+                except Exception:
+                    pass
+    finally:
+        pool.shutdown(wait=True)
+
+    doms_real = [d for d in fe.DOMAINS if d != "C"]
+    rows_real: List[Dict[str, Any]] = []
+    per_dom: Dict[str, Any] = {}
+    for d in fe.DOMAINS:
+        h0_ok = ok_by_host["host_0"][d]
+        h1_ok = ok_by_host["host_1"][d]
+        per_dom[d] = _pair_metrics(h0_ok, h1_ok)
+        if d != "C":
+            for it, o0, o1 in zip(fresh[d], h0_ok, h1_ok):
+                rows_real.append(dict(
+                    domain=d, cluster=it["cluster"],
+                    arms=dict(host_0=dict(ok=bool(o0)), host_1=dict(ok=bool(o1))),
+                ))
+
+    cmp_all = fe.compare(rows_real, "host_1", "host_0", n_perm=5000, seed=0)
+    b_real = [o for d in doms_real for o in ok_by_host["host_0"][d]]
+    a_real = [o for d in doms_real for o in ok_by_host["host_1"][d]]
+    pooled_7 = _pair_metrics(b_real, a_real)
+    pooled_7["pp"] = round(float(cmp_all["pp"]), 3)
+    pooled_7["ci95"] = [round(float(cmp_all["ci95"][0]), 3), round(float(cmp_all["ci95"][1]), 3)]
+    pooled_7["p_cluster"] = round(float(cmp_all["p_cluster"]), 6)
+
+    summary = dict(
+        host_0=str(args.model),
+        host_1=str(host1_dir),
+        used_eager=bool(args.eager),
+        pooled_7dom=pooled_7,
+        C=per_dom["C"],
+        domains=per_dom,
+        elapsed_s=round(time.time() - t0, 1),
+    )
+    (out_dir / "fresh_floor_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    lines = [
+        "=" * 92,
+        f"BLIND FRESH FLOOR CHECK (4,391 fresh + 249 C, zero training overlap) | {summary['elapsed_s']:.0f}s",
+        "=" * 92,
+        f"  POOLED 7 DOM: host_0={pooled_7['base_ok']} -> host_1={pooled_7['arm_ok']} | "
+        f"net={pooled_7['net']:+d} (+{pooled_7['gained']}/-{pooled_7['lost']}) "
+        f"({pooled_7['pp']:+.2f}pp [{pooled_7['ci95'][0]:+.2f},{pooled_7['ci95'][1]:+.2f}]) "
+        f"ratio={pooled_7['ratio']} p_mcn={pooled_7['p_mcn']:.5f} p_cluster={pooled_7['p_cluster']:.5f}",
+        f"  SAFEGUARD C : {per_dom['C']['base_ok']}/{per_dom['C']['n']} -> {per_dom['C']['arm_ok']}/{per_dom['C']['n']} "
+        f"(+{per_dom['C']['gained']}/-{per_dom['C']['lost']})",
+        "",
+    ]
+    for d in fe.DOMAINS:
+        dm = per_dom[d]
+        lines.append(
+            f"    {d:18s} n={dm['n']:3d}: {dm['base_ok']:3d} -> {dm['arm_ok']:3d} "
+            f"(net={dm['net']:+3d}, +{dm['gained']}/-{dm['lost']}, p={dm['p_mcn']:.4f})"
+        )
+    report_txt = "\n".join(lines) + "\n"
+    (out_dir / "fresh_floor_report.txt").write_text(report_txt, encoding="utf-8")
+    print(report_txt, flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", choices=["shadow_train", "crucible_sweep", "crucible_refine", "all"], default="all")
+    ap.add_argument("--phase", choices=["shadow_train", "crucible_sweep", "crucible_refine", "fresh_floor", "all"], default="all")
     ap.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
     ap.add_argument("--dataset", default=str(ROOT / "runs" / "v3-e3-scaled" / "e3_v2_dataset.pt"))
     ap.add_argument("--out-dir", default=str(ROOT / "runs" / "v4-spiral-gen1"))
@@ -1261,6 +1360,8 @@ def main() -> None:
         phase_crucible_sweep(args, out_dir)
     if args.phase == "crucible_refine":
         phase_crucible_refine(args, out_dir)
+    if args.phase == "fresh_floor":
+        phase_fresh_floor(args, out_dir)
 
 
 if __name__ == "__main__":
