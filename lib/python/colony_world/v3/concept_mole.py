@@ -282,11 +282,13 @@ class MoLELinearWrapper(nn.Module):
         g = get_active_mole_gates()
         if g is None:
             return y
-        xd = self.drop(x).to(torch.float32)
-        gf = g.to(device=xd.device, dtype=torch.float32)  # (E,)
-        A_all = torch.stack(list(self.lora_A), dim=0)  # (E, r, in)
-        B_all = torch.stack(list(self.lora_B), dim=0)  # (E, out, r)
-        # Batched across all E experts in 2 compact FP32 einsums (zero Python loop, full router gradient!)
+        # Compute einsums in activation precision (BF16/FP16 on Tensor Cores) while keeping
+        # master `lora_A`/`lora_B` parameters strictly FP32 for exact AdamW updates!
+        compute_dt = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
+        xd = self.drop(x).to(compute_dt)
+        gf = g.to(device=xd.device, dtype=compute_dt)  # (E,)
+        A_all = torch.stack(list(self.lora_A), dim=0).to(compute_dt)  # (E, r, in)
+        B_all = torch.stack(list(self.lora_B), dim=0).to(compute_dt)  # (E, out, r)
         h = torch.einsum("...i,eri->...er", xd, A_all)
         view_shape = (1,) * (h.ndim - 2) + (self.num_experts, 1)
         h = h * gf.view(*view_shape)

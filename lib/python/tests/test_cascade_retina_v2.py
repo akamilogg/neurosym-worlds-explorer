@@ -482,6 +482,7 @@ class TestCascadeRetinaV2(unittest.TestCase):
                 head_bundle=head_bundle,
                 Rh=Rh,
                 lreq=lreq,
+                merge_stage2=False,
             )
 
             self.assertEqual(out_casc["cascade_state"], [CASCADE_GREEN, CASCADE_YELLOW_COMMIT, CASCADE_YELLOW_TO_RED, CASCADE_RED])
@@ -517,6 +518,7 @@ class TestCascadeRetinaV2(unittest.TestCase):
                 head_bundle=head_bundle,
                 Rh=Rh,
                 lreq=lreq,
+                merge_stage2=False,
             )
             self.assertEqual(out_hyb["cascade_state"], [CASCADE_GREEN])
             self.assertEqual(out_hyb["extra_gens"], [1])
@@ -603,8 +605,8 @@ class TestCascadeRetinaV2(unittest.TestCase):
                 def release(self):
                     pass
 
-                def enable_concept_tap(self, layers, chunk_size=6, capture_prompt_end=True):
-                    tap_events.append(("enable", list(layers), chunk_size, capture_prompt_end))
+                def enable_concept_tap(self, layers, chunk_size=6, capture_prompt_end=True, compressor=None):
+                    tap_events.append(("enable", list(layers), chunk_size, capture_prompt_end, compressor is not None))
 
                 def disable_concept_tap(self):
                     tap_events.append(("disable",))
@@ -621,8 +623,9 @@ class TestCascadeRetinaV2(unittest.TestCase):
                     **kw,
                 ):
                     is_c = bool(prompts and prompts[0][0][0] == ord("C"))
+                    lrs = lora_requests if lora_requests is not None else [None] * len(prompts)
                     outs, cs, prs = [], [], []
-                    for _ in prompts:
+                    for _, lr_i in zip(prompts, lrs):
                         if is_c:
                             rc = {14: c14_96[0].unsqueeze(0).expand(3, -1).clone(),
                                   18: c18_96[0].unsqueeze(0).expand(3, -1).clone(),
@@ -633,8 +636,8 @@ class TestCascadeRetinaV2(unittest.TestCase):
                             outs.append([([1, 2, 3], True, "YES")])
                         else:
                             rc = {li: torch.eye(96)[20 + li].unsqueeze(0).expand(3, -1).clone() for li in LAYERS_7}
-                            pr = torch.zeros(3, 5); pr[:, 0] = 0.0 if lora_requests is not None else 5.0
-                            ans = "\\boxed{42}" if lora_requests is not None else "\\boxed{99}"
+                            pr = torch.zeros(3, 5); pr[:, 0] = 0.0 if lr_i is not None else 5.0
+                            ans = "\\boxed{42}" if lr_i is not None else "\\boxed{99}"
                             outs.append([([1, 2, 3, 4], True, ans)])
                         cs.append(rc)
                         prs.append([pr])

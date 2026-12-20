@@ -53,6 +53,7 @@ from colony_world.tools.v3_e3_onpolicy_consolidation import EVAL_SPECS, MAX_MODE
 from colony_world.tools.v3_e3_scaled_consolidation import (
     SCALED_TRAIN_SPECS,
     _lcp_len,
+    _pair_suffix_logprob_and_nll,
     _seq_suffix_logprob_and_nll,
 )
 from colony_world.v3.concept_mole import (
@@ -516,12 +517,8 @@ def phase_train_mole(args, out_dir: Path) -> None:
             g_exp = g_hard_i + (p_cond_i - p_cond_i.detach())
             # Keep `active_mole_gates` live across BOTH forward AND backward for `use_reentrant=False` checkpointing!
             with active_mole_gates(g_exp):
-                lc, nll_c, _ = _seq_suffix_logprob_and_nll(
-                    model, ex["prompt_ids"], ex["chosen_ids"], dev,
-                    skip_resp_prefix=lcp, max_seq_len=args.max_seq_len, chunk_size=256,
-                )
-                lr_t, _, _ = _seq_suffix_logprob_and_nll(
-                    model, ex["prompt_ids"], ex["rejected_ids"], dev,
+                lc, nll_c, _, lr_t, _, _ = _pair_suffix_logprob_and_nll(
+                    model, ex["prompt_ids"], ex["chosen_ids"], ex["rejected_ids"], dev,
                     skip_resp_prefix=lcp, max_seq_len=args.max_seq_len, chunk_size=256,
                 )
                 adv_c = (lc - ref_c[i]) / lc_len

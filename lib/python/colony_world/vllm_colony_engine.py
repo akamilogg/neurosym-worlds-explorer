@@ -51,8 +51,8 @@ def _rpc_unregister(worker, cids):
     return removed
 
 
-def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False, capture_prefill_chunks=False):
-    """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture."""
+def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False, capture_prefill_chunks=False, compressor=None):
+    """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture (optional GPU PCA)."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptTap
     if layer_idx is None:
         if GLOBAL_VLLM_BRIDGE.concept_tap is not None:
@@ -63,24 +63,97 @@ def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=Fa
         layer_idx, chunk_size=int(chunk_size),
         capture_prompt_end=bool(capture_prompt_end),
         capture_prefill_chunks=bool(capture_prefill_chunks),
+        compressor=compressor,
     )
     return True
 
 
+def _extract_proprio_fast(lps, raw_tids) -> torch.Tensor:
+    """Vectorized extraction of `(n_steps, 3)` FP16 `[entropy_t, gap_t, surprisal_t]` from vLLM top-k logprobs."""
+    n_steps = min(len(lps), len(raw_tids))
+    if n_steps <= 0:
+        return torch.zeros(1, 3, dtype=torch.float16)
+
+    max_k = 0
+    for ti in range(n_steps):
+        d_lp = lps[ti]
+        if d_lp and len(d_lp) > max_k:
+            max_k = len(d_lp)
+    if max_k <= 0:
+        return torch.zeros(n_steps, 3, dtype=torch.float16)
+
+    lp_mat = torch.full((n_steps, max_k), float("-inf"), dtype=torch.float32)
+    chosen_lp = torch.full((n_steps,), float("nan"), dtype=torch.float32)
+    valid_row = torch.zeros(n_steps, dtype=torch.bool)
+
+    for ti in range(n_steps):
+        d_lp = lps[ti]
+        if not d_lp:
+            continue
+        valid_row[ti] = True
+        j = 0
+        for v in d_lp.values():
+            lp_mat[ti, j] = float(v.logprob)
+            j += 1
+        c_obj = d_lp.get(raw_tids[ti])
+        if c_obj is not None:
+            chosen_lp[ti] = float(c_obj.logprob)
+
+    if not bool(valid_row.any().item()):
+        return torch.zeros(n_steps, 3, dtype=torch.float16)
+
+    # Top-2 per row for exact l1, l2, gap
+    if max_k >= 2:
+        top2 = torch.topk(lp_mat, k=2, dim=1).values
+        l1 = top2[:, 0]
+        l2 = top2[:, 1]
+        l2 = torch.where(torch.isfinite(l2), l2, l1 - 10.0)
+    else:
+        l1 = lp_mat[:, 0]
+        l2 = l1 - 10.0
+
+    gap = (l1 - l2).clamp_min(0.0)
+    c_eff = torch.where(torch.isfinite(chosen_lp), chosen_lp, l1)
+    surp = (-c_eff).clamp_min(0.0)
+
+    # Vectorized truncated-top-k + tail entropy (exact match to Python loop!)
+    fin_m = torch.isfinite(lp_mat)
+    safe_lp = torch.where(fin_m, lp_mat.clamp_max(0.0), torch.zeros_like(lp_mat))
+    ps = torch.where(fin_m, torch.exp(safe_lp), torch.zeros_like(lp_mat))
+    s_p = ps.sum(dim=1)
+    p_pos = ps > 1e-12
+    safe_p = torch.where(p_pos, ps, torch.ones_like(ps))
+    ent = -torch.where(p_pos, ps * torch.log(safe_p), torch.zeros_like(ps)).sum(dim=1)
+    p_tail = (1.0 - s_p).clamp_min(0.0)
+    has_tail = p_tail > 1e-9
+    safe_tail = torch.where(has_tail, p_tail, torch.ones_like(p_tail))
+    ent = ent - torch.where(has_tail, p_tail * torch.log(safe_tail), torch.zeros_like(p_tail))
+
+    out = torch.stack([ent, gap, surp], dim=1)
+    out = torch.where(valid_row.unsqueeze(1), out, torch.zeros_like(out))
+    return out.to(torch.float16)
+
+
 def _rpc_pop_concepts(worker, rids):
-    """Pop captured FP16 concept chunks `(K_chunks, D)` for `rids` from the resident vLLM worker."""
+    """Pop captured FP16 concept chunks (or GPU-compressed `(Z, norms)` packed as bytes) from vLLM worker."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
     tap = GLOBAL_VLLM_BRIDGE.concept_tap
     if tap is None:
         return {}
-    return tap.pop(rids)
+    out = tap.pop(rids)
+    if getattr(tap, "_has_comp", False) and out:
+        import io
+        buf = io.BytesIO()
+        torch.save(out, buf)
+        return buf.getvalue()
+    return out
 
 
 class ColonyVLLMEngine:
     def __init__(self, model, dev, tok, model_path, beta, stack_budget="shared", stack_cap_max=2.5, log=None,
                  max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None,
                  enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16,
-                 quantization: str = None, trust_remote_code: bool = False):
+                 quantization: str = None, trust_remote_code: bool = False, enforce_eager: bool = True):
         self.model, self.dev, self.tok = model, dev, tok
         self.model_path = str(model_path)
         self.beta, self.budget, self.cap = float(beta), str(stack_budget), float(stack_cap_max)
@@ -92,6 +165,7 @@ class ColonyVLLMEngine:
         self.max_lora_rank = int(max_lora_rank)
         self.quantization = quantization
         self.trust_remote_code = bool(trust_remote_code)
+        self.enforce_eager = bool(enforce_eager)
         gc_cfg = getattr(model, "generation_config", None)
         self.top_k = int(top_k if top_k is not None else (getattr(gc_cfg, "top_k", None) or -1))
         self.llm = None
@@ -127,7 +201,7 @@ class ColonyVLLMEngine:
                     extra["load_format"] = "bitsandbytes"
             if self.trust_remote_code:
                 extra["trust_remote_code"] = True
-            self.llm = LLM(model=self.model_path, dtype="bfloat16", enforce_eager=True, generation_config="vllm",
+            self.llm = LLM(model=self.model_path, dtype="bfloat16", enforce_eager=self.enforce_eager, generation_config="vllm",
                            max_model_len=self.max_model_len, max_num_seqs=self.max_num_seqs,
                            gpu_memory_utilization=util, seed=0, **extra)
         except Exception:
@@ -215,11 +289,28 @@ class ColonyVLLMEngine:
             self._registered.discard(c)
         return n
 
-    def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False, capture_prefill_chunks: bool = False):
+    def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False, capture_prefill_chunks: bool = False, compressor=None):
         """Enable zero-extra-pass chunked residual capture at `layer_idx` (`int` or `list[int]`) in vLLM worker."""
         self.acquire()
         arg = [int(x) for x in layer_idx] if isinstance(layer_idx, (list, tuple, set)) else int(layer_idx)
-        return self.llm.collective_rpc(_rpc_set_concept_tap, args=(arg, int(chunk_size), bool(capture_prompt_end), bool(capture_prefill_chunks)))
+        comp_rpc = None
+        if compressor is not None:
+            import io
+            cleaned = {
+                int(li): dict(
+                    mu=e["mu"].detach().to(dtype=torch.float32, device="cpu").contiguous(),
+                    U=e["U"].detach().to(dtype=torch.float32, device="cpu").contiguous(),
+                )
+                for li, e in compressor.items()
+                if isinstance(e, dict) and "mu" in e and "U" in e
+            }
+            buf = io.BytesIO()
+            torch.save(cleaned, buf)
+            comp_rpc = buf.getvalue()
+        return self.llm.collective_rpc(
+            _rpc_set_concept_tap,
+            args=(arg, int(chunk_size), bool(capture_prompt_end), bool(capture_prefill_chunks), comp_rpc),
+        )
 
     def disable_concept_tap(self):
         """Disable concept tap and release any buffered concept tensors."""
@@ -255,23 +346,28 @@ class ColonyVLLMEngine:
             return []
         assert len(prompts) == len(routes), (len(prompts), len(routes))
         self.acquire()
-        greedy = float(temperature) == 0.0
-        mts = max_tokens if isinstance(max_tokens, (list, tuple)) else [int(max_tokens)] * len(prompts)
+        n_p = len(prompts)
+        temps = [float(x) for x in temperature] if isinstance(temperature, (list, tuple)) else [float(temperature)] * n_p
+        top_ps = [float(x) for x in top_p] if isinstance(top_p, (list, tuple)) else [float(top_p)] * n_p
+        seeds = [int(x) if x is not None else 0 for x in seed] if isinstance(seed, (list, tuple)) else [int(seed)] * n_p
+        mts = [int(x) for x in max_tokens] if isinstance(max_tokens, (list, tuple)) else [int(max_tokens)] * n_p
+        assert len(temps) == n_p and len(top_ps) == n_p and len(seeds) == n_p and len(mts) == n_p
         lp_arg = int(logprobs_k) if return_proprio else None
         eng = self.llm.llm_engine
         rid2i = {}
         ordered_rids = []
         self._n += 1
         tag = f"rt{self._n}"
-        lrs = lora_requests if lora_requests is not None else [None] * len(prompts)
-        assert len(lrs) == len(prompts), (len(lrs), len(prompts))
-        for i, ((ids, st), (cid, dose), mt, lr) in enumerate(zip(prompts, routes, mts, lrs)):
+        lrs = lora_requests if lora_requests is not None else [None] * n_p
+        assert len(lrs) == n_p, (len(lrs), n_p)
+        for i, ((ids, st), (cid, dose), mt, lr, t_i, tp_i, sd_i) in enumerate(zip(prompts, routes, mts, lrs, temps, top_ps, seeds)):
+            greedy_i = t_i == 0.0
             sp = SamplingParams(
-                n=int(n), temperature=float(temperature), top_p=1.0 if greedy else float(top_p),
-                top_k=-1 if greedy else self.top_k, repetition_penalty=1.0, max_tokens=int(mt),
+                n=int(n), temperature=t_i, top_p=1.0 if greedy_i else tp_i,
+                top_k=-1 if greedy_i else self.top_k, repetition_penalty=1.0, max_tokens=mt,
                 stop_token_ids=[int(eos_id)] if eos_id is not None else None,
                 logprobs=lp_arg,
-                seed=None if greedy else int(seed) * 1000003 + i, output_kind=RequestOutputKind.FINAL_ONLY,
+                seed=None if greedy_i else sd_i * 1000003 + i, output_kind=RequestOutputKind.FINAL_ONLY,
             )
             rid = encode_colony_request_id(cid, float(dose), int(st), f"{tag}_{i}")
             rid2i[rid] = i
@@ -305,38 +401,16 @@ class ColonyVLLMEngine:
                 row.append((tids, bool(hit), self.tok.decode(tids, skip_special_tokens=True)))
                 if return_proprio:
                     lps = getattr(c, "logprobs", None) or []
-                    n_steps = min(len(lps), len(raw_tids))
-                    if n_steps > 0:
-                        arr = torch.zeros(n_steps, 3, dtype=torch.float32)
-                        for ti in range(n_steps):
-                            d_lp = lps[ti]
-                            if not d_lp:
-                                continue
-                            vals = sorted((float(v.logprob) for v in d_lp.values()), reverse=True)
-                            l1 = vals[0]
-                            l2 = vals[1] if len(vals) >= 2 else (l1 - 10.0)
-                            gap = max(0.0, l1 - l2)
-                            ct = raw_tids[ti]
-                            c_obj = d_lp.get(ct)
-                            surp = max(0.0, -(float(c_obj.logprob) if c_obj is not None else l1))
-                            ps = [_math.exp(min(0.0, v)) for v in vals]
-                            s_p = sum(ps)
-                            ent = -sum(p * _math.log(max(p, 1e-12)) for p in ps if p > 1e-12)
-                            p_tail = max(0.0, 1.0 - s_p)
-                            if p_tail > 1e-9:
-                                ent -= p_tail * _math.log(p_tail)
-                            arr[ti, 0] = ent
-                            arr[ti, 1] = gap
-                            arr[ti, 2] = surp
-                        prow.append(arr.to(torch.float16))
-                    else:
-                        prow.append(torch.zeros(1, 3, dtype=torch.float16))
+                    prow.append(_extract_proprio_fast(lps, raw_tids))
             res.append(row)
             if return_proprio:
                 proprio_all.append(prow)
         if return_concepts:
             raw_rpc = self.llm.collective_rpc(_rpc_pop_concepts, args=(ordered_rids,))
             cmap = raw_rpc[0] if isinstance(raw_rpc, list) and raw_rpc else (raw_rpc or {})
+            if isinstance(cmap, (bytes, bytearray)):
+                import io
+                cmap = torch.load(io.BytesIO(bytes(cmap)), map_location="cpu", weights_only=True)
             concepts = [cmap.get(rid, None) for rid in ordered_rids]
             if return_proprio:
                 return res, concepts, proprio_all

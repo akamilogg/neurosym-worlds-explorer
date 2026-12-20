@@ -121,6 +121,81 @@ def _seq_suffix_logprob_and_nll(
     return sum_lp, mean_nll, eff_len
 
 
+def _pair_suffix_logprob_and_nll(
+    model,
+    prompt_ids: List[int],
+    chosen_ids: List[int],
+    rejected_ids: List[int],
+    device: torch.device,
+    *,
+    skip_resp_prefix: int = 0,
+    max_seq_len: int = 1152,
+    chunk_size: int = 256,
+    pad_id: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor, int]:
+    """Compute exact `(lp_c, nll_c, eff_c, lp_r, nll_r, eff_r)` in ONE batched `B=2` backbone pass!
+
+    Uses right-padding + exact `attention_mask` so causal hidden states on `[0:len_c]` and `[0:len_r]`
+    match two sequential `B=1` calls, while running `lm_head + F.cross_entropy` chunked & checkpointed.
+    """
+    from torch.utils.checkpoint import checkpoint as _ckpt
+
+    p_len = len(prompt_ids)
+    full_c = (prompt_ids + chosen_ids)[:max_seq_len]
+    full_r = (prompt_ids + rejected_ids)[:max_seq_len]
+    len_c, len_r = len(full_c), len(full_r)
+    rc_len = len_c - p_len
+    rr_len = len_r - p_len
+    sk_c = min(int(skip_resp_prefix), max(0, rc_len - 1))
+    sk_r = min(int(skip_resp_prefix), max(0, rr_len - 1))
+    eff_c = rc_len - sk_c
+    eff_r = rr_len - sk_r
+
+    if eff_c <= 0 or eff_r <= 0:
+        lc, nc, ec = _seq_suffix_logprob_and_nll(
+            model, prompt_ids, chosen_ids, device,
+            skip_resp_prefix=skip_resp_prefix, max_seq_len=max_seq_len, chunk_size=chunk_size,
+        )
+        lr, nr, er = _seq_suffix_logprob_and_nll(
+            model, prompt_ids, rejected_ids, device,
+            skip_resp_prefix=skip_resp_prefix, max_seq_len=max_seq_len, chunk_size=chunk_size,
+        )
+        return lc, nc, ec, lr, nr, er
+
+    l_max = max(len_c, len_r)
+    row_c = full_c + [int(pad_id)] * (l_max - len_c)
+    row_r = full_r + [int(pad_id)] * (l_max - len_r)
+    mask_c = [1] * len_c + [0] * (l_max - len_c)
+    mask_r = [1] * len_r + [0] * (l_max - len_r)
+
+    inp = torch.tensor([row_c, row_r], device=device, dtype=torch.long)
+    attn_mask = torch.tensor([mask_c, mask_r], device=device, dtype=torch.long)
+    backbone, lm_head = _unwrap_backbone_and_head(model)
+    h_all = backbone(input_ids=inp, attention_mask=attn_mask, use_cache=False).last_hidden_state
+
+    def _chunk_nll_sum(h_c: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(lm_head(h_c).float(), t_c, reduction="sum")
+
+    def _eval_row(row_i: int, start_pos: int, end_pos: int, eff_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        h_resp = h_all[row_i, start_pos - 1:end_pos - 1, :]
+        targets = inp[row_i, start_pos:end_pos]
+        total_nll = torch.zeros((), device=device, dtype=torch.float32)
+        use_ckpt = torch.is_grad_enabled() and h_resp.requires_grad
+        for s in range(0, eff_len, chunk_size):
+            e = min(eff_len, s + chunk_size)
+            hc = h_resp[s:e]
+            tc = targets[s:e]
+            if use_ckpt:
+                total_nll = total_nll + _ckpt(_chunk_nll_sum, hc, tc, use_reentrant=False)
+            else:
+                total_nll = total_nll + _chunk_nll_sum(hc, tc)
+        return -total_nll, total_nll / float(eff_len)
+
+    lp_c, nll_c = _eval_row(0, p_len + sk_c, len_c, eff_c)
+    lp_r, nll_r = _eval_row(1, p_len + sk_r, len_r, eff_r)
+    return lp_c, nll_c, eff_c, lp_r, nll_r, eff_r
+
+
 # =============================================================================
 # PHASE 1: SCALED STRICTLY-DISJOINT ON-POLICY HARVEST (REUSING RONDA 1 PAIRS)
 # =============================================================================

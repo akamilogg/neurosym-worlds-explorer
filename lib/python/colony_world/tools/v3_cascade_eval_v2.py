@@ -697,10 +697,18 @@ def _compress_raw_dict(
 
     if not isinstance(raw_c, dict):
         return {int(li): None for li in layers}
-    return {
-        int(li): compress_concept_seq(raw_c.get(int(li)), comp[int(li)]) if int(li) in comp else None
-        for li in layers
-    }
+    out: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]] = {}
+    for li in layers:
+        li_i = int(li)
+        val = raw_c.get(li_i)
+        if isinstance(val, tuple) and len(val) == 2:
+            # Already GPU-compressed inside vLLM ConceptTap worker!
+            out[li_i] = val
+        elif li_i in comp:
+            out[li_i] = compress_concept_seq(val, comp[li_i])
+        else:
+            out[li_i] = None
+    return out
 
 
 def _run_cascade_or_hybrid_arm(
@@ -721,6 +729,9 @@ def _run_cascade_or_hybrid_arm(
     head_bundle: Any,
     Rh: Any,
     lreq: Dict[int, Any],
+    use_gpu_tap_comp: bool = True,
+    merge_stage2: bool = True,
+    defer_verify: bool = False,
 ) -> Dict[str, Any]:
     """Execute Stage-1 -> Ley 18 + Organ 1A -> 3-State Cascade (or Hybrid M=2 GREEN) on CPU+vLLM."""
     from colony_serving.null_expert_moe import extract_early_router_features
@@ -736,7 +747,7 @@ def _run_cascade_or_hybrid_arm(
     )
     s1_rows = [d_outs[i][0] for i in range(Q)]
     s1_texts = [x[2] for x in s1_rows]
-    draft_ok = [bool(x) for x in verify_answers_batch(s1_texts, golds, ver)]
+    draft_ok = None if defer_verify else [bool(x) for x in verify_answers_batch(s1_texts, golds, ver)]
     draft_n = [len(x[0]) for x in s1_rows]
 
     comp_0: List[Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]]] = []
@@ -823,23 +834,44 @@ def _run_cascade_or_hybrid_arm(
     for qi in green_m2_qis + yellow_qis + red_qis:
         cand_bank[qi] = {0: (s1_rows[qi], comp_0[qi], d_proprio[qi][0])}
 
-    if g_prompts:
-        go, gc, gp = eng.generate_routed(
-            g_prompts, [(None, 0.0)] * len(g_prompts), n=1, temperature=0.0,
-            max_tokens=g_mts, eos_id=im_end, lora_requests=g_lrs,
-            return_concepts=True, return_proprio=True, logprobs_k=5,
-        )
-        for (qi, cid), ro, rc, rp in zip(g_meta, go, gc, gp):
-            cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
+    # Switch Stage-2 ConceptTap to in-worker GPU PCA compression (`16x` less IPC, zero decode D2H!)
+    if use_gpu_tap_comp and (g_prompts or s_prompts):
+        eng.enable_concept_tap(LAYERS_7, chunk_size=6, capture_prompt_end=True, compressor=comp_7l)
 
-    if s_prompts:
-        so, sc, sp = eng.generate_routed(
-            s_prompts, [(None, 0.0)] * len(s_prompts), n=1, temperature=TEMP, top_p=0.95,
-            max_tokens=s_mts, seed=eval_seed, eos_id=im_end,
+    if merge_stage2 and g_prompts and s_prompts:
+        m_prompts = g_prompts + s_prompts
+        m_mts = g_mts + s_mts
+        m_lrs = g_lrs + [None] * len(s_prompts)
+        m_temps = [0.0] * len(g_prompts) + [float(TEMP)] * len(s_prompts)
+        m_top_ps = [1.0] * len(g_prompts) + [0.95] * len(s_prompts)
+        m_seeds = [0] * len(g_prompts) + [int(eval_seed)] * len(s_prompts)
+        m_meta = g_meta + s_meta
+        mo, mc, mp = eng.generate_routed(
+            m_prompts, [(None, 0.0)] * len(m_prompts), n=1,
+            temperature=m_temps, top_p=m_top_ps, seed=m_seeds,
+            max_tokens=m_mts, eos_id=im_end, lora_requests=m_lrs,
             return_concepts=True, return_proprio=True, logprobs_k=5,
         )
-        for (qi, cid), ro, rc, rp in zip(s_meta, so, sc, sp):
+        for (qi, cid), ro, rc, rp in zip(m_meta, mo, mc, mp):
             cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
+    else:
+        if g_prompts:
+            go, gc, gp = eng.generate_routed(
+                g_prompts, [(None, 0.0)] * len(g_prompts), n=1, temperature=0.0,
+                max_tokens=g_mts, eos_id=im_end, lora_requests=g_lrs,
+                return_concepts=True, return_proprio=True, logprobs_k=5,
+            )
+            for (qi, cid), ro, rc, rp in zip(g_meta, go, gc, gp):
+                cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
+
+        if s_prompts:
+            so, sc, sp = eng.generate_routed(
+                s_prompts, [(None, 0.0)] * len(s_prompts), n=1, temperature=TEMP, top_p=0.95,
+                max_tokens=s_mts, seed=eval_seed, eos_id=im_end,
+                return_concepts=True, return_proprio=True, logprobs_k=5,
+            )
+            for (qi, cid), ro, rc, rp in zip(s_meta, so, sc, sp):
+                cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
 
     # Stage 2B: Hybrid GREEN M=2 + YELLOW L27 agreement check
     for qi in green_m2_qis:
@@ -893,22 +925,39 @@ def _run_cascade_or_hybrid_arm(
                 es_prompts.append(enc[qi])
                 es_mts.append(mts[qi])
                 es_meta.append((qi, 1 + N_EXP + s_i))
-        if eg_prompts:
-            go2, gc2, gp2 = eng.generate_routed(
-                eg_prompts, [(None, 0.0)] * len(eg_prompts), n=1, temperature=0.0,
-                max_tokens=eg_mts, eos_id=im_end, lora_requests=eg_lrs,
+        if merge_stage2 and eg_prompts and es_prompts:
+            em_prompts = eg_prompts + es_prompts
+            em_mts = eg_mts + es_mts
+            em_lrs = eg_lrs + [None] * len(es_prompts)
+            em_temps = [0.0] * len(eg_prompts) + [float(TEMP)] * len(es_prompts)
+            em_top_ps = [1.0] * len(eg_prompts) + [0.95] * len(es_prompts)
+            em_seeds = [0] * len(eg_prompts) + [int(eval_seed)] * len(es_prompts)
+            em_meta = eg_meta + es_meta
+            mo2, mc2, mp2 = eng.generate_routed(
+                em_prompts, [(None, 0.0)] * len(em_prompts), n=1,
+                temperature=em_temps, top_p=em_top_ps, seed=em_seeds,
+                max_tokens=em_mts, eos_id=im_end, lora_requests=em_lrs,
                 return_concepts=True, return_proprio=True, logprobs_k=5,
             )
-            for (qi, cid), ro, rc, rp in zip(eg_meta, go2, gc2, gp2):
+            for (qi, cid), ro, rc, rp in zip(em_meta, mo2, mc2, mp2):
                 cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
-        if es_prompts:
-            so2, sc2, sp2 = eng.generate_routed(
-                es_prompts, [(None, 0.0)] * len(es_prompts), n=1, temperature=TEMP, top_p=0.95,
-                max_tokens=es_mts, seed=eval_seed, eos_id=im_end,
-                return_concepts=True, return_proprio=True, logprobs_k=5,
-            )
-            for (qi, cid), ro, rc, rp in zip(es_meta, so2, sc2, sp2):
-                cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
+        else:
+            if eg_prompts:
+                go2, gc2, gp2 = eng.generate_routed(
+                    eg_prompts, [(None, 0.0)] * len(eg_prompts), n=1, temperature=0.0,
+                    max_tokens=eg_mts, eos_id=im_end, lora_requests=eg_lrs,
+                    return_concepts=True, return_proprio=True, logprobs_k=5,
+                )
+                for (qi, cid), ro, rc, rp in zip(eg_meta, go2, gc2, gp2):
+                    cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
+            if es_prompts:
+                so2, sc2, sp2 = eng.generate_routed(
+                    es_prompts, [(None, 0.0)] * len(es_prompts), n=1, temperature=TEMP, top_p=0.95,
+                    max_tokens=es_mts, seed=eval_seed, eos_id=im_end,
+                    return_concepts=True, return_proprio=True, logprobs_k=5,
+                )
+                for (qi, cid), ro, rc, rp in zip(es_meta, so2, sc2, sp2):
+                    cand_bank[qi][cid] = (ro[0], _compress_raw_dict(rc, LAYERS_7, comp_7l), rp[0])
 
     # Score all M=8 canonical [0..7] sets for both direct RED and expanded YELLOW -> RED
     for qi, cs_code in [(q, CASCADE_RED) for q in red_qis] + [(q, CASCADE_YELLOW_TO_RED) for q in expand_qis]:
@@ -925,10 +974,14 @@ def _run_cascade_or_hybrid_arm(
             final_outs[qi] = cand_bank[qi][chosen_cid][0]
             overrides += 1
 
-    final_ok = [bool(x) for x in verify_answers_batch([x[2] for x in final_outs], golds, ver)]
+    # Re-arm raw ConceptTap for clean Stage-1 of any subsequent arm if we switched to GPU PCA
+    if use_gpu_tap_comp and (g_prompts or s_prompts):
+        eng.enable_concept_tap(LAYERS_7, chunk_size=6, capture_prompt_end=True)
+
+    final_texts = [x[2] for x in final_outs]
     total_gens = [1 + eg for eg in extra_gens]
-    return dict(
-        ok=final_ok,
+    out_dict = dict(
+        ok=(None if defer_verify else [bool(x) for x in verify_answers_batch(final_texts, golds, ver)]),
         n=[len(x[0]) for x in final_outs],
         draft_ok=draft_ok,
         draft_n=draft_n,
@@ -939,6 +992,10 @@ def _run_cascade_or_hybrid_arm(
         extra_gens=extra_gens,
         total_gens=total_gens,
     )
+    if defer_verify:
+        out_dict["_final_texts"] = final_texts
+        out_dict["_draft_texts"] = s1_texts
+    return out_dict
 
 
 def phase_eval(args: argparse.Namespace, out: Path) -> None:
@@ -978,12 +1035,18 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
     head_bundle = NullExpertMoEBundle.load(head_dir)
     Rh = ConceptGatedRouter.from_export_state(head_bundle.router).eval()
 
+    from concurrent.futures import ThreadPoolExecutor
+
     tok = AutoTokenizer.from_pretrained(MODEL)
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     eng = ColonyVLLMEngine(
         _Dummy(), "cuda", tok, MODEL, beta=0.05, max_model_len=MAX_MODEL_LEN,
         max_num_seqs=128, top_k=20, enable_lora=True, max_loras=4, max_lora_rank=16,
+        enforce_eager=(not bool(getattr(args, "cuda_graphs", False))),
     )
+    use_gpu_tap_comp = not bool(getattr(args, "no_gpu_tap_comp", False))
+    merge_stage2 = not bool(getattr(args, "no_merge_stage2", False))
+    use_async_io = not bool(getattr(args, "no_async_io", False))
 
     lreq = {int(k): LoRARequest(f"moe_c{int(k)}", int(k) + 1, str(p)) for k, p in head_bundle.expert_paths.items()}
 
@@ -1047,6 +1110,32 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
 
     eng.generate_routed = _s44_routed
     t0 = time.time()
+    pending_futs: List[Any] = []
+    pool = ThreadPoolExecutor(max_workers=2) if use_async_io else None
+
+    def _finalize_and_write_domain(
+        dom_name: str,
+        out_path: Path,
+        res_obj: Dict[str, Any],
+        dom_golds: List[Any],
+        dom_ver: str,
+        n_items: int,
+    ) -> None:
+        for arm_d in res_obj["arms"].values():
+            if "_final_texts" in arm_d:
+                ft = arm_d.pop("_final_texts")
+                arm_d["ok"] = [bool(x) for x in verify_answers_batch(ft, dom_golds, dom_ver)]
+            if "_draft_texts" in arm_d:
+                dt_ = arm_d.pop("_draft_texts")
+                arm_d["draft_ok"] = [bool(x) for x in verify_answers_batch(dt_, dom_golds, dom_ver)]
+        out_path.write_text(json.dumps(res_obj), encoding="utf-8")
+        print(
+            f"[{dom_name}] n={n_items} "
+            + " ".join(f"{ak}={sum(av['ok'])}" for ak, av in res_obj["arms"].items())
+            + f" | {time.time() - t0:.0f}s",
+            flush=True,
+        )
+
     try:
         eng.acquire()
         for d, items in fresh.items():
@@ -1066,9 +1155,11 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
                     o = eng.generate_routed(enc, [(None, 0.0)] * len(enc), n=1, temperature=0.0, max_tokens=mts, eos_id=im_end)
                     o_rows = [row[0] for row in o]
                     res["arms"][a] = dict(
-                        ok=[bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)],
+                        ok=(None if use_async_io else [bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)]),
                         n=[len(x[0]) for x in o_rows],
                     )
+                    if use_async_io:
+                        res["arms"][a]["_final_texts"] = [x[2] for x in o_rows]
                 elif a == "select_s44":
                     assert sel_s44_eng is not None
                     sel_s44_eng.prepare()
@@ -1093,13 +1184,17 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
                         extra["choice"] = [next(it) if tr else -1 for tr in trig]
                     if s44_hook_state["s1_outs"] is not None:
                         s1_o = [x[0] for x in s44_hook_state["s1_outs"]]
-                        extra["draft_ok"] = [bool(x) for x in verify_answers_batch([x[2] for x in s1_o], golds, ver)]
+                        extra["draft_ok"] = None if use_async_io else [bool(x) for x in verify_answers_batch([x[2] for x in s1_o], golds, ver)]
+                        if use_async_io:
+                            extra["_draft_texts"] = [x[2] for x in s1_o]
                         extra["draft_n"] = [len(x[0]) for x in s1_o]
                     res["arms"][a] = dict(
-                        ok=[bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)],
+                        ok=(None if use_async_io else [bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)]),
                         n=[len(x[0]) for x in o_rows],
                         **extra,
                     )
+                    if use_async_io:
+                        res["arms"][a]["_final_texts"] = [x[2] for x in o_rows]
                 elif a == "head_s44_guarded":
                     assert moe_eng is not None
                     moe_eng._prepared = False
@@ -1108,7 +1203,7 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
                     routed_m = [bool(x) for x in tel["routed_mask"]]
                     k_stars = [int(x) for x in tel["k_star"]]
                     res["arms"][a] = dict(
-                        ok=[bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)],
+                        ok=(None if use_async_io else [bool(x) for x in verify_answers_batch([x[2] for x in o_rows], golds, ver)]),
                         n=[len(x[0]) for x in o_rows],
                         triggered=routed_m,
                         overrides=sum(int(x) for x in routed_m),
@@ -1116,6 +1211,8 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
                         extra_gens=[1 if r else 0 for r in routed_m],
                         total_gens=[2 if r else 1 for r in routed_m],
                     )
+                    if use_async_io:
+                        res["arms"][a]["_final_texts"] = [x[2] for x in o_rows]
                 elif a in ("cascade_v2", "hybrid_v2"):
                     res["arms"][a] = _run_cascade_or_hybrid_arm(
                         a,
@@ -1134,18 +1231,22 @@ def phase_eval(args: argparse.Namespace, out: Path) -> None:
                         head_bundle=head_bundle,
                         Rh=Rh,
                         lreq=lreq,
+                        use_gpu_tap_comp=use_gpu_tap_comp,
+                        merge_stage2=merge_stage2,
+                        defer_verify=use_async_io,
                     )
                 else:
                     raise ValueError(f"Unsupported arm: {a!r}")
 
-            f.write_text(json.dumps(res), encoding="utf-8")
-            print(
-                f"[{d}] n={len(items)} "
-                + " ".join(f"{a}={sum(r['ok'])}" for a, r in res["arms"].items())
-                + f" | {time.time() - t0:.0f}s",
-                flush=True,
-            )
+            if pool is not None:
+                pending_futs.append(pool.submit(_finalize_and_write_domain, d, f, res, list(golds), ver, len(items)))
+            else:
+                _finalize_and_write_domain(d, f, res, golds, ver, len(items))
     finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+            for fut in pending_futs:
+                fut.result()
         eng.release()
 
 
@@ -1292,6 +1393,10 @@ def main() -> None:
     ap.add_argument("--selector-v2", default=None)
     ap.add_argument("--cascade-v2", default=None)
     ap.add_argument("--ley18-guard", default=None)
+    ap.add_argument("--cuda-graphs", action="store_true", help="eval: disable enforce_eager to enable vLLM CUDA graphs")
+    ap.add_argument("--no-gpu-tap-comp", action="store_true", help="eval: disable in-worker GPU PCA ConceptTap compression")
+    ap.add_argument("--no-merge-stage2", action="store_true", help="eval: run greedy & sampled Stage-2 separately")
+    ap.add_argument("--no-async-io", action="store_true", help="eval: disable async background verify+write threadpool")
     args = ap.parse_args()
     out = Path(args.out_dir) if args.out_dir else (Path(args.runs_dir) / "v3-mole-select-v2")
     out.mkdir(parents=True, exist_ok=True)

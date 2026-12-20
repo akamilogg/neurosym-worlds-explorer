@@ -1002,6 +1002,7 @@ class ConceptTap:
         capture_prompt_end: bool = False,
         capture_prefill_chunks: bool = False,
         initial_pool_cap: int = 256,
+        compressor: Optional[Dict[int, Dict[str, Any]]] = None,
     ):
         if isinstance(layer_idx, (list, tuple, set)):
             self.layer_indices = tuple(int(x) for x in layer_idx)
@@ -1015,18 +1016,64 @@ class ConceptTap:
         self.capture_prompt_end = bool(capture_prompt_end)
         self.capture_prefill_chunks = bool(capture_prefill_chunks)
         self._init_cap = max(32, int(initial_pool_cap))
+        self._comp_cpu: Optional[Dict[int, Dict[str, torch.Tensor]]] = None
+        if compressor is not None:
+            if isinstance(compressor, (bytes, bytearray)):
+                import io
+                compressor = torch.load(io.BytesIO(bytes(compressor)), map_location="cpu", weights_only=True)
+            self._comp_cpu = {}
+            for li, entry in compressor.items():
+                li_i = int(li)
+                if li_i in self.layer_set and isinstance(entry, dict) and "mu" in entry and "U" in entry:
+                    mu_t = entry["mu"] if isinstance(entry["mu"], torch.Tensor) else torch.as_tensor(entry["mu"], dtype=torch.float32)
+                    u_t = entry["U"] if isinstance(entry["U"], torch.Tensor) else torch.as_tensor(entry["U"], dtype=torch.float32)
+                    self._comp_cpu[li_i] = dict(
+                        mu=mu_t.detach().float().cpu().contiguous(),
+                        U=u_t.detach().float().cpu().contiguous(),
+                    )
+        self._has_comp: bool = bool(self._comp_cpu)
+        self._comp_gpu: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.device]] = {}
         self._pools: Dict[int, Dict[str, Any]] = {li: self._new_layer_state() for li in self.layer_indices}
         self._acc = self._pools[self.layer_idx]["chunks"]  # Backward-compatible alias
+
+    def _get_comp_gpu(self, li: int, device: torch.device) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if not self._comp_cpu or li not in self._comp_cpu:
+            return None
+        cached = self._comp_gpu.get(li)
+        if cached is not None and cached[2] == device:
+            return cached[0], cached[1]
+        entry = self._comp_cpu[li]
+        mu_g = entry["mu"].to(device=device, dtype=torch.float32, non_blocking=False)
+        U_g = entry["U"].to(device=device, dtype=torch.float32, non_blocking=False)
+        self._comp_gpu[li] = (mu_g, U_g, device)
+        return mu_g, U_g
+
+    def _project_gpu(self, li: int, vecs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project `(N, D)` or `(D,)` tensor on GPU using PCA `(mu, U)` -> `(z_fp16, norms_fp16)`."""
+        comp = self._get_comp_gpu(li, vecs.device)
+        assert comp is not None
+        mu_g, U_g = comp
+        vf = vecs.float()
+        if vf.dim() == 1:
+            cent = vf - mu_g
+            nrm = torch.linalg.vector_norm(cent, dim=-1).to(torch.float16)
+            z = (cent @ U_g).to(torch.float16)
+            return z, nrm
+        cent = vf - mu_g.unsqueeze(0)
+        nrm = torch.linalg.vector_norm(cent, dim=-1).to(torch.float16)
+        z = (cent @ U_g).to(torch.float16)
+        return z, nrm
 
     def _new_layer_state(self) -> Dict[str, Any]:
         return dict(
             sum_pool=None,          # GPU Tensor (cap, D) float32
             cnt_pool=None,          # GPU Tensor (cap,) int32
+            last_raw_pool=None,     # GPU Tensor (cap, D) float16 (only when compressor active, for exact tail merge)
             rid_to_slot={},         # rid -> slot_idx
             free_slots=[],          # LIFO reusable slot pool
             py_cnt={},              # CPU shadow count (avoids GPU->CPU sync on non-flush steps!)
-            chunks={},              # rid -> List[Tensor(D,) fp16 cpu]
-            beat0={},               # rid -> Tensor(D,) fp16 cpu (optional final prompt token)
+            chunks={},              # rid -> List[Tensor(D,) fp16 cpu] OR List[(z_gpu, n_gpu)] when compressor active
+            beat0={},               # rid -> Tensor(D,) fp16 cpu OR (z_gpu, n_gpu) when compressor active
             prefill_pos={},         # rid -> int (cursor across chunked prefill when capture_prefill_chunks=True)
             prefill_rem={},         # rid -> (sum_fp32_cpu (D,), cnt_int)
         )
@@ -1038,6 +1085,8 @@ class ConceptTap:
                 cap = max(self._init_cap, 1 << (max(need_slots, 1) - 1).bit_length())
                 st["sum_pool"] = torch.zeros((cap, D), device=device, dtype=torch.float32)
                 st["cnt_pool"] = torch.zeros((cap,), device=device, dtype=torch.int32)
+                if self._has_comp:
+                    st["last_raw_pool"] = torch.zeros((cap, D), device=device, dtype=torch.float16)
                 st["free_slots"] = list(range(cap - 1, -1, -1))
                 return
             cur_cap = int(st["sum_pool"].shape[0])
@@ -1052,6 +1101,11 @@ class ConceptTap:
             new_cnt[:cur_cap].copy_(st["cnt_pool"])
             st["sum_pool"] = new_sum
             st["cnt_pool"] = new_cnt
+            if self._has_comp:
+                new_last = torch.zeros((new_cap, D), device=st["sum_pool"].device, dtype=torch.float16)
+                if st["last_raw_pool"] is not None:
+                    new_last[:cur_cap].copy_(st["last_raw_pool"])
+                st["last_raw_pool"] = new_last
             st["free_slots"].extend(range(new_cap - 1, cur_cap - 1, -1))
 
     def record(self, meta: ColonyBatchMetadata, h_flat: torch.Tensor, *, layer_i: Optional[int] = None) -> None:
@@ -1137,9 +1191,15 @@ class ConceptTap:
                     b0_rids.append(rid)
             if b0_rows:
                 idx_t = torch.tensor(b0_rows, device=h_flat.device, dtype=torch.long)
-                vecs_cpu = h_flat.index_select(0, idx_t).detach().to(torch.float16).cpu()
-                for j, rid in enumerate(b0_rids):
-                    beat0_map[rid] = vecs_cpu[j]
+                b0_raw = h_flat.index_select(0, idx_t).detach()
+                if self._has_comp and li in (self._comp_cpu or {}):
+                    z0, n0 = self._project_gpu(li, b0_raw)
+                    for j, rid in enumerate(b0_rids):
+                        beat0_map[rid] = (z0[j], n0[j])
+                else:
+                    vecs_cpu = b0_raw.to(torch.float16).to("cpu", non_blocking=h_flat.is_cuda)
+                    for j, rid in enumerate(b0_rids):
+                        beat0_map[rid] = vecs_cpu[j]
 
         # 2. Gather active decode tokens (single pass in Python, zero GPU kernel launches inside loop!)
         rids = meta.token_req_ids
@@ -1190,24 +1250,45 @@ class ConceptTap:
         ready_vecs, _ = triton_concept_tap_accum(
             h_flat.detach(), row_t, slot_t, st["sum_pool"], st["cnt_pool"], cs
         )
-        # ZERO GPU->CPU sync on the `(chunk_size - 1) / chunk_size` steps where no chunk completes!
+        # ZERO GPU->CPU sync on decode steps!
+        #   - When `compressor` is active: project 1536d -> 96d on GPU and buffer compact `(z_gpu, n_gpu)` tensors.
+        #   - When `compressor` is None: enqueue non-blocking D2H copy (synced once in `_pop_layer`).
         if ready_pos:
             if len(ready_pos) == len(row_list):
-                flushed_cpu = ready_vecs.cpu()
+                rv_rdy = ready_vecs
+                rdy_slots = slot_list
             else:
                 rp_t = torch.tensor(ready_pos, device=h_flat.device, dtype=torch.long)
-                flushed_cpu = ready_vecs.index_select(0, rp_t).cpu()
-            for j, rid in enumerate(ready_rids):
-                chunks_map[rid].append(flushed_cpu[j])
+                rv_rdy = ready_vecs.index_select(0, rp_t)
+                rdy_slots = [slot_list[p] for p in ready_pos]
+            if self._has_comp and li in (self._comp_cpu or {}):
+                if st["last_raw_pool"] is not None:
+                    rs_t = torch.tensor(rdy_slots, device=h_flat.device, dtype=torch.long)
+                    with torch.inference_mode(False), torch.no_grad():
+                        st["last_raw_pool"].index_copy_(0, rs_t, rv_rdy.detach())
+                zr, nr = self._project_gpu(li, rv_rdy.detach())
+                for j, rid in enumerate(ready_rids):
+                    chunks_map[rid].append((zr[j], nr[j]))
+            else:
+                flushed_cpu = rv_rdy.to("cpu", non_blocking=h_flat.is_cuda)
+                for j, rid in enumerate(ready_rids):
+                    chunks_map[rid].append(flushed_cpu[j])
 
-    def _pop_layer(self, st: Dict[str, Any], rids: Sequence[str]) -> Dict[str, Optional[torch.Tensor]]:
-        out: Dict[str, Optional[torch.Tensor]] = {}
+    def _pop_layer(self, st: Dict[str, Any], rids: Sequence[str]) -> Dict[str, Optional[Any]]:
+        out: Dict[str, Optional[Any]] = {}
         min_tail = max(2, self.chunk_size // 3)
         rid_to_slot = st["rid_to_slot"]
         py_cnt = st["py_cnt"]
         chunks_map = st["chunks"]
         beat0_map = st["beat0"]
         free_slots = st["free_slots"]
+        # Find exact layer_i for this state dict
+        li_self = self.layer_idx
+        for _li, _pst in self._pools.items():
+            if _pst is st:
+                li_self = _li
+                break
+        comp_active = self._has_comp and (li_self in (self._comp_cpu or {}))
 
         all_keys = set(chunks_map.keys()) | set(beat0_map.keys()) | set(st["prefill_rem"].keys())
         by_base: Dict[str, str] = {}
@@ -1216,7 +1297,7 @@ class ConceptTap:
             if "-" in k:
                 by_base[k.rsplit("-", 1)[0]] = k
 
-        # Batch-copy any remaining partial tail sums in ONE GPU->CPU transfer!
+        # Gather partial tail slots in ONE pass
         tail_rids: List[Tuple[str, str, int, int]] = []  # (r_str, full_k, slot, cnt)
         resolved: List[Tuple[str, Optional[str]]] = []
         for rid in rids:
@@ -1229,15 +1310,89 @@ class ConceptTap:
                 if c > 0:
                     tail_rids.append((r_str, full_k, sl, c))
 
+        if comp_active:
+            # GPU-compressed bulk pop: compress all partial tails on GPU + ONE single D2H transfer for Z & norms!
+            tail_z_map: Dict[str, Tuple[torch.Tensor, torch.Tensor, bool]] = {}  # full_k -> (z, n, replace_last)
+            if tail_rids and st["sum_pool"] is not None:
+                dev = st["sum_pool"].device
+                sl_t = torch.tensor([x[2] for x in tail_rids], device=dev, dtype=torch.long)
+                with torch.inference_mode(False), torch.no_grad():
+                    tail_sums = st["sum_pool"].index_select(0, sl_t).float()
+                    last_raws = st["last_raw_pool"].index_select(0, sl_t).float() if st["last_raw_pool"] is not None else None
+                    st["sum_pool"].index_fill_(0, sl_t, 0.0)
+                    st["cnt_pool"].index_fill_(0, sl_t, 0)
+                w_prev = float(self.chunk_size)
+                raw_vecs = []
+                replace_flags = []
+                for j, (_, full_k, _, cnt_j) in enumerate(tail_rids):
+                    has_prev = bool(chunks_map.get(full_k))
+                    if cnt_j < min_tail and has_prev and last_raws is not None:
+                        raw_vecs.append((last_raws[j] * w_prev + tail_sums[j]) / (w_prev + float(cnt_j)))
+                        replace_flags.append(True)
+                    else:
+                        raw_vecs.append(tail_sums[j] / float(cnt_j))
+                        replace_flags.append(False)
+                raw_mat = torch.stack(raw_vecs, dim=0)
+                tz, tn = self._project_gpu(li_self, raw_mat)
+                for j, (_, full_k, _, _) in enumerate(tail_rids):
+                    tail_z_map[full_k] = (tz[j], tn[j], replace_flags[j])
+
+            z_seqs: List[torch.Tensor] = []
+            n_seqs: List[torch.Tensor] = []
+            seq_meta: List[Tuple[str, int]] = []  # (r_str, K)
+            for r_str, full_k in resolved:
+                if full_k is None:
+                    out[r_str] = None
+                    continue
+                sl = rid_to_slot.pop(full_k, None)
+                cnt = py_cnt.pop(full_k, 0)
+                chunks = chunks_map.pop(full_k, [])
+                b0 = beat0_map.pop(full_k, None)
+                st["prefill_pos"].pop(full_k, None)
+                st["prefill_rem"].pop(full_k, None)
+                if sl is not None:
+                    free_slots.append(sl)
+                if cnt > 0 and full_k in tail_z_map:
+                    tz_j, tn_j, repl = tail_z_map[full_k]
+                    if repl and chunks:
+                        chunks[-1] = (tz_j, tn_j)
+                    else:
+                        chunks.append((tz_j, tn_j))
+                if b0 is not None:
+                    chunks.insert(0, b0)
+                if chunks:
+                    z_seq = torch.stack([p[0] for p in chunks], dim=0)
+                    n_seq = torch.stack([p[1] for p in chunks], dim=0)
+                    z_seqs.append(z_seq)
+                    n_seqs.append(n_seq)
+                    seq_meta.append((r_str, int(z_seq.shape[0])))
+                else:
+                    out[r_str] = None
+
+            if z_seqs:
+                z_all_cpu = torch.cat(z_seqs, dim=0).cpu()
+                n_all_cpu = torch.cat(n_seqs, dim=0).cpu()
+                off = 0
+                for r_str, k_len in seq_meta:
+                    out[r_str] = (z_all_cpu[off:off + k_len].contiguous(), n_all_cpu[off:off + k_len].contiguous())
+                    off += k_len
+            return out
+
+        # Raw 1536d backward-compatible pop path: ONE cuda sync before reading non_blocking CPU tensors!
         tail_cpu_map: Dict[str, torch.Tensor] = {}
         if tail_rids and st["sum_pool"] is not None:
             sl_list = [x[2] for x in tail_rids]
             sl_t = torch.tensor(sl_list, device=st["sum_pool"].device, dtype=torch.long)
-            tails_cpu = st["sum_pool"].index_select(0, sl_t).cpu()
-            st["sum_pool"].index_fill_(0, sl_t, 0.0)
-            st["cnt_pool"].index_fill_(0, sl_t, 0)
+            tails_cpu = st["sum_pool"].index_select(0, sl_t).to("cpu", non_blocking=False)
+            with torch.inference_mode(False), torch.no_grad():
+                st["sum_pool"].index_fill_(0, sl_t, 0.0)
+                st["cnt_pool"].index_fill_(0, sl_t, 0)
             for j, (_, full_k, _, _) in enumerate(tail_rids):
                 tail_cpu_map[full_k] = tails_cpu[j]
+        elif st["sum_pool"] is not None and st["sum_pool"].is_cuda:
+            torch.cuda.synchronize(st["sum_pool"].device)
+        elif beat0_map and torch.cuda.is_available():
+            torch.cuda.synchronize()
 
         for r_str, full_k in resolved:
             if full_k is None:
@@ -1258,9 +1413,6 @@ class ConceptTap:
                     else:
                         chunks.append((p_sum.float() / float(p_cnt)).to(torch.float16))
             if sl is not None:
-                if cnt == 0 and st["sum_pool"] is not None:
-                    # Slot already zeroed on last flush
-                    pass
                 free_slots.append(sl)
             if cnt > 0 and full_k in tail_cpu_map:
                 s_cpu = tail_cpu_map[full_k].float()
