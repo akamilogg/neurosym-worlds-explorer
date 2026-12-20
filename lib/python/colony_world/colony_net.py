@@ -58,6 +58,7 @@ class ColonyConfig:
     channel_mode: str = "live"      # "live" | "cut" | "shuffle" | "no_credit"
     step_credit: float = 0.0        # >0 (e.g. 0.3): bounded partial-step shaping on still-failing multi-token qs
     prefix_credit: bool = False     # if True: causal prefix-gated partial credit (only up to 1st failing step k*)
+    prefix_credit_legacy: bool = False  # rule of every run before ed874f2: credit up to the step BEFORE the 2nd failure
     margin_tau: float = 0.0         # >0 (e.g. 1.0): smooth sigmoid boundary shaping for scale-invariant ignition on large H!
     partial_mode: str = "sigmoid"   # "sigmoid" (legacy) | "tanh_fail" (non-vanishing progress on failing bifurcations)
     kappa: float = 120.0            # energy per rescue/damage
@@ -657,8 +658,11 @@ class ColonyNet:
                     # Causal prefix gate: on a still-failing sequence, only credit/penalize steps up to the
                     # FIRST originally failing step k* (repairs reasoning bifurcations in autoregressive order!).
                     fail = ((mk <= 0) & ok_w).int()
-                    previous_failures = fail.cumsum(dim=2) - fail
-                    partial = partial * (previous_failures == 0).float()
+                    if cfg.prefix_credit_legacy:
+                        partial = partial * (fail.cumsum(dim=2) <= 1).float()
+                    else:
+                        previous_failures = fail.cumsum(dim=2) - fail
+                        partial = partial * (previous_failures == 0).float()
             if pay_mask is not None:
                 partial = partial * pay_mask.unsqueeze(2)
             if nr_w is not None:

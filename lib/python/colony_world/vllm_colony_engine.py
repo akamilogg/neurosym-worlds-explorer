@@ -79,7 +79,8 @@ def _rpc_pop_concepts(worker, rids):
 class ColonyVLLMEngine:
     def __init__(self, model, dev, tok, model_path, beta, stack_budget="shared", stack_cap_max=2.5, log=None,
                  max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None,
-                 enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16):
+                 enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16,
+                 quantization: str = None, trust_remote_code: bool = False):
         self.model, self.dev, self.tok = model, dev, tok
         self.model_path = str(model_path)
         self.beta, self.budget, self.cap = float(beta), str(stack_budget), float(stack_cap_max)
@@ -89,6 +90,8 @@ class ColonyVLLMEngine:
         self.enable_lora = bool(enable_lora)
         self.max_loras = int(max_loras)
         self.max_lora_rank = int(max_lora_rank)
+        self.quantization = quantization
+        self.trust_remote_code = bool(trust_remote_code)
         gc_cfg = getattr(model, "generation_config", None)
         self.top_k = int(top_k if top_k is not None else (getattr(gc_cfg, "top_k", None) or -1))
         self.llm = None
@@ -118,6 +121,12 @@ class ColonyVLLMEngine:
             extra = {} if self.enable_prefix_caching is None else dict(enable_prefix_caching=bool(self.enable_prefix_caching))
             if self.enable_lora:
                 extra.update(enable_lora=True, max_loras=self.max_loras, max_lora_rank=self.max_lora_rank)
+            if self.quantization:
+                extra["quantization"] = str(self.quantization)
+                if str(self.quantization) == "bitsandbytes":
+                    extra["load_format"] = "bitsandbytes"
+            if self.trust_remote_code:
+                extra["trust_remote_code"] = True
             self.llm = LLM(model=self.model_path, dtype="bfloat16", enforce_eager=True, generation_config="vllm",
                            max_model_len=self.max_model_len, max_num_seqs=self.max_num_seqs,
                            gpu_memory_utilization=util, seed=0, **extra)

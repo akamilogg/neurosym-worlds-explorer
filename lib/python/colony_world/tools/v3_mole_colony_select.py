@@ -233,18 +233,26 @@ def phase_evolve(args, out: Path) -> None:
         log[f"s{seed}"] = dict(history=hist, pruned3_gate=g3, pruned3_score=s3)
         if best is None or s3 > best[0]:
             best = (s3, seed, p3)
+        if args.export_all:
+            _export(args, out, t, doms, seed, p3, g3, out / f"select_s{seed}.colony")
+    if args.export_all:
+        (out / "evolve_log_all.json").write_text(json.dumps(log, default=str, indent=1), encoding="utf-8")
+        return
     _, seed, p3 = best
     print(f"exporting seed {seed} (best pruned3 gate score)", flush=True)
+    _export(args, out, t, doms, seed, p3, log[f"s{seed}"]["pruned3_gate"], out / ("select_smoke.colony" if args.limit else "select.colony"))
+    (out / ("evolve_log_smoke.json" if args.limit else "evolve_log.json")).write_text(json.dumps(log, default=str, indent=1), encoding="utf-8")
+
+
+def _export(args, out: Path, t, doms, seed, p3, g3, bdir: Path) -> None:
     from colony_serving import TwoOrganSymbiontBundle
     from colony_world.v3 import ContrastiveSensoryRetina
-    bdir = out / ("select_smoke.colony" if args.limit else "select.colony")
     TwoOrganSymbiontBundle.export(
         bdir, f"mole_select_s{seed}_pruned3", p3, L=28, H=8960, d_model=1536, chunk_size=6,
         capture_prompt_end=True, use_birth_seed=True, delib_short_max_tokens=24, delib_max_tokens=256,
         k_alt=N_EXP + N_SAMP, temp=TEMP, compressor=_compressor(Path(args.runs_dir), out),
         retina=ContrastiveSensoryRetina(LAYERS_7, t["manifold"], t["retina"]), domain_tags=doms,
-        metrics=dict(seed=seed, gate=log[f"s{seed}"]["pruned3_gate"]["net"]))
-    (out / ("evolve_log_smoke.json" if args.limit else "evolve_log.json")).write_text(json.dumps(log, default=str, indent=1), encoding="utf-8")
+        metrics=dict(seed=seed, gate=g3["net"]))
 
 
 def phase_eval(args, out: Path) -> None:
@@ -259,22 +267,46 @@ def phase_eval(args, out: Path) -> None:
     runs = Path(args.runs_dir)
     fe.RUNS = runs
     fresh = fe.build_fresh(args.limit)
-    rec = out / ("records_smoke" if args.limit else "records")
+    rec = out / ("records_smoke" if args.limit else (f"records_rep{args.rep}" if args.rep else "records"))
     rec.mkdir(parents=True, exist_ok=True)
     lreq = {k: LoRARequest(f"exp{k}", k + 1, p) for k, p in _experts(runs).items()}
     tok = AutoTokenizer.from_pretrained(MODEL)
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     eng = ColonyVLLMEngine(_Dummy(), "cuda", tok, MODEL, beta=0.05, max_model_len=MAX_MODEL_LEN, max_num_seqs=128, top_k=20,
                            enable_lora=True, max_loras=4, max_lora_rank=16)
-    sel = TwoOrganAdaptiveEngine(eng, TwoOrganSymbiontBundle.load(out / ("select_smoke.colony" if args.limit else "select.colony")), device="cuda")
+    if args.rep:
+        sels = {f"select_s{s}": TwoOrganAdaptiveEngine(eng, TwoOrganSymbiontBundle.load(out / f"select_s{s}.colony"), device="cuda")
+                for s in args.seeds}
+    else:
+        sels = {"select": TwoOrganAdaptiveEngine(eng, TwoOrganSymbiontBundle.load(out / ("select_smoke.colony" if args.limit else "select.colony")), device="cuda")}
+    eval_seed = 41 + args.rep if args.rep else 42
     e1 = TwoOrganAdaptiveEngine(eng, TwoOrganSymbiontBundle.load(runs / "v3-e1-retina" / "symbiont_e1_univ7_pruned3.colony"), device="cuda")
     orig = eng.generate_routed
     mode = {"experts": False}
+    picks: List[int] = []
+    s1_capture: Dict[str, Any] = {"active": False, "outs": None}
+
+    def _spy(critic):
+        """Records the candidate index each flagged question gets (0 draft, 1-4 experts, 5-7 host samples); no behaviour change."""
+        f = critic.select_candidate
+
+        def wrapped(*a, **k):
+            r = f(*a, **k)
+            picks.extend(int(x) for x in r[1].flatten().tolist())
+            return r
+        critic.select_candidate = wrapped
+
+    for _e in [*sels.values(), e1]:
+        _spy(_e.bundle.critic)
 
     def routed(prompts, routes, n=1, temperature=0.0, **k):
         """Stage 2 of the selector: of each group of 7 alternatives, 0-3 come from the experts, 4-6 are host samples."""
         if not (mode["experts"] and float(temperature) > 0.0):
-            return orig(prompts, routes, n=n, temperature=temperature, **k)
+            res = orig(prompts, routes, n=n, temperature=temperature, **k)
+            if s1_capture["active"] and float(temperature) == 0.0:
+                s1_capture["outs"] = res[0] if isinstance(res, tuple) else res
+                s1_capture["active"] = False
+            return res
         K = N_EXP + N_SAMP
         assert len(prompts) % K == 0
         G = len(prompts) // K
@@ -306,21 +338,75 @@ def phase_eval(args, out: Path) -> None:
             prompts, golds, ver = [x["prompt"] for x in items], [x["answer"] for x in items], str(items[0]["verifier"])
             mts = [int(x["max_new_tokens"]) for x in items]
             res: Dict[str, Any] = dict(ids=[x["id"] for x in items], arms={})
-            for a in ["host_a", "select", "e1_plain", "host_b"]:
-                mode["experts"] = a == "select"
-                eng_a = sel if a == "select" else e1
+            for a in ["host_a", *sels, "e1_plain", "host_b"]:
+                mode["experts"] = a in sels
+                eng_a = sels.get(a, e1)
                 if a.startswith("host"):
-                    o, tel = e1.generate_chat_adaptive(prompts, max_tokens=mts, eos_id=im_end, seed=42, tau_override=1e9)
+                    o, tel = e1.generate_chat_adaptive(prompts, max_tokens=mts, eos_id=im_end, seed=eval_seed, tau_override=1e9)
                     extra: Dict[str, Any] = {}
                 else:
-                    o, tel = eng_a.generate_chat_adaptive(prompts, max_tokens=mts, eos_id=im_end, seed=42, use_deliberation=False)
-                    extra = dict(triggered=[bool(x) for x in tel["triggered"]], overrides=int(tel["overrides"]))
+                    picks.clear()
+                    s1_capture["outs"] = None
+                    s1_capture["active"] = True
+                    try:
+                        o, tel = eng_a.generate_chat_adaptive(prompts, max_tokens=mts, eos_id=im_end, seed=eval_seed, use_deliberation=False)
+                    finally:
+                        s1_capture["active"] = False
+                    trig = [bool(x) for x in tel["triggered"]]
+                    extra = dict(triggered=trig, overrides=int(tel["overrides"]))
+                    if len(picks) == sum(trig):
+                        it = iter(picks)
+                        extra["choice"] = [next(it) if t else -1 for t in trig]
+                    if s1_capture["outs"] is not None:
+                        s1_o = [x[0] for x in s1_capture["outs"]]
+                        extra["draft_ok"] = [bool(x) for x in verify_answers_batch([x[2] for x in s1_o], golds, ver)]
+                        extra["draft_n"] = [len(x[0]) for x in s1_o]
                 res["arms"][a] = dict(ok=[bool(x) for x in verify_answers_batch([x[2] for x in o], golds, ver)], n=[len(x[0]) for x in o], **extra)
             f.write_text(json.dumps(res), encoding="utf-8")
             print(f"[{d}] n={len(items)} " + " ".join(f"{a}={sum(r['ok'])}" for a, r in res["arms"].items())
-                  + f" | trig select {sum(res['arms']['select']['triggered'])} e1 {sum(res['arms']['e1_plain']['triggered'])} | {time.time() - t0:.0f}s", flush=True)
+                  + " | trig " + " ".join(f"{a} {sum(res['arms'][a]['triggered'])}" for a in [*sels, "e1_plain"]) + f" | {time.time() - t0:.0f}s", flush=True)
     finally:
         eng.release()
+
+
+def _own_draft_stats(recs: Dict[str, Any], a: str, doms: Sequence[str]) -> Dict[str, Any]:
+    from colony_world.tools.v3_e3_onpolicy_consolidation import mcnemar_p
+    rescues = damages = kept_ok = kept_bad = changed_ok = changed_bad = alarms = 0
+    has_choice = bool(doms) and all("choice" in recs[d]["arms"][a] for d in doms)
+    has_trig = bool(doms) and all("triggered" in recs[d]["arms"][a] for d in doms)
+    for d in doms:
+        r = recs[d]["arms"][a]
+        d_oks, f_oks = r["draft_ok"], r["ok"]
+        trigs = r["triggered"] if has_trig else [False] * len(f_oks)
+        choices = r["choice"] if has_choice else [None] * len(f_oks)
+        for d_ok, f_ok, tr, c in zip(d_oks, f_oks, trigs, choices):
+            d_ok, f_ok = bool(d_ok), bool(f_ok)
+            if f_ok and not d_ok:
+                rescues += 1
+            elif d_ok and not f_ok:
+                damages += 1
+            if tr:
+                alarms += 1
+            if has_choice and c is not None and int(c) >= 0:
+                if int(c) == 0:
+                    kept_ok += int(d_ok)
+                    kept_bad += int(not d_ok)
+                else:
+                    changed_ok += int(f_ok)
+                    changed_bad += int(not f_ok)
+    return dict(
+        rescues=rescues,
+        damages=damages,
+        net=rescues - damages,
+        ratio=rescues / max(1, damages),
+        p=mcnemar_p(rescues, damages),
+        alarms=alarms,
+        has_choice=has_choice,
+        kept_draft_ok=kept_ok,
+        kept_draft_bad=kept_bad,
+        changed_ok=changed_ok,
+        changed_bad=changed_bad,
+    )
 
 
 def phase_report(args, out: Path) -> None:
@@ -328,10 +414,17 @@ def phase_report(args, out: Path) -> None:
     recs = {f.stem: json.loads(f.read_text(encoding="utf-8")) for f in sorted((out / ("records_smoke" if args.limit else "records")).glob("*.json"))}
     arms = list(next(iter(recs.values()))["arms"])
     real = [d for d in recs if d != "C"]
-    print(f"{'':18s}{'n':>6s}" + "".join(f"{a:>10s}" for a in arms) + "   alarm select/e1")
+    sel_key = "select" if "select" in arms else next((k for k in arms if k.startswith("select")), None)
+    e1_key = "e1_plain" if "e1_plain" in arms else None
+    hdr_alarm = f"   alarm {sel_key or 'select'}/e1" if (sel_key or e1_key) else ""
+    print(f"{'':18s}{'n':>6s}" + "".join(f"{a:>10s}" for a in arms) + hdr_alarm)
     for d, r in recs.items():
-        print(f"{d:18s}{len(r['ids']):6d}" + "".join(f"{sum(r['arms'][a]['ok']):10d}" for a in arms)
-              + f"   {sum(r['arms']['select']['triggered'])}/{sum(r['arms']['e1_plain']['triggered'])}")
+        al_str = ""
+        if sel_key and e1_key:
+            al_str = f"   {sum(r['arms'][sel_key].get('triggered', []))}/{sum(r['arms'][e1_key].get('triggered', []))}"
+        elif sel_key:
+            al_str = f"   {sum(r['arms'][sel_key].get('triggered', []))}/-"
+        print(f"{d:18s}{len(r['ids']):6d}" + "".join(f"{sum(r['arms'][a]['ok']):10d}" for a in arms) + al_str)
 
     def pair(a, b, doms):
         g = sum(y and not x for d in doms for x, y in zip(recs[d]["arms"][a]["ok"], recs[d]["arms"][b]["ok"]))
@@ -339,14 +432,101 @@ def phase_report(args, out: Path) -> None:
         return g, l, f"+{g}/-{l} net {g - l:+d} ratio {g / max(1, l):.2f} p={mcnemar_p(g, l):.4f}"
 
     for a in arms[1:]:
-        print(f"{a:9s} vs host_a: {pair('host_a', a, real)[2]} | C {pair('host_a', a, ['C'])[2] if 'C' in recs else ''}")
-        print("          per domain " + " ".join(f"{d}:+{pair('host_a', a, [d])[0]}/-{pair('host_a', a, [d])[1]}" for d in real))
-    print(f"select vs e1_plain: {pair('e1_plain', 'select', real)[2]}")
+        if "host_a" in arms:
+            print(f"{a:9s} vs host_a: {pair('host_a', a, real)[2]} | C {pair('host_a', a, ['C'])[2] if 'C' in recs else ''}")
+            print("          per domain " + " ".join(f"{d}:+{pair('host_a', a, [d])[0]}/-{pair('host_a', a, [d])[1]}" for d in real))
+        if real and all("draft_ok" in recs[d]["arms"][a] for d in real):
+            od = _own_draft_stats(recs, a, real)
+            od_c = _own_draft_stats(recs, a, ["C"]) if ("C" in recs and "draft_ok" in recs["C"]["arms"][a]) else None
+            c_str = f" | C +{od_c['rescues']}/-{od_c['damages']} net {od_c['net']:+d}" if od_c else ""
+            dec_str = (
+                f" | decisions kept_draft_ok={od['kept_draft_ok']} kept_draft_bad={od['kept_draft_bad']}"
+                f" changed_ok={od['changed_ok']} changed_bad={od['changed_bad']}"
+                if od["has_choice"] else ""
+            )
+            print(
+                f"          vs own draft_ok: +{od['rescues']}/-{od['damages']} net {od['net']:+d} "
+                f"ratio {od['ratio']:.2f} p={od['p']:.4f}{c_str}{dec_str}"
+            )
+            print("          own draft per domain " + " ".join(
+                f"{d}:+{_own_draft_stats(recs, a, [d])['rescues']}/-{_own_draft_stats(recs, a, [d])['damages']}" for d in real
+            ))
+    if sel_key and e1_key:
+        print(f"{sel_key} vs {e1_key}: {pair(e1_key, sel_key, real)[2]}")
+
+
+def phase_report_reps(args, out: Path) -> None:
+    """Every selector seed and E1 against both host passes of the same eval pass, per pass, then mean and spread."""
+    import statistics as st
+    from colony_world.tools.v3_e3_onpolicy_consolidation import mcnemar_p
+    cand_dirs = [("rep0 (records)", out / "records")] + [(f"rep{r}", out / f"records_rep{r}") for r in range(1, 10)]
+    dirs = [(name, dd) for name, dd in cand_dirs if dd.is_dir() and any(dd.glob("*.json"))]
+    summ: Dict[str, list] = {}
+    for name, dd in dirs:
+        recs = {f.stem: json.loads(f.read_text(encoding="utf-8")) for f in sorted(dd.glob("*.json"))}
+        real = [d for d in recs if d != "C"]
+        if not real:
+            continue
+        arms = list(recs[real[0]]["arms"])
+        print(f"== {name}: {len(real)} families, {sum(len(recs[d]['ids']) for d in real)} questions")
+        for a in arms:
+            if a == "host_a":
+                continue
+            for base in (["host_a", "host_b"] if a != "host_b" else ["host_a"]):
+                if base not in recs[real[0]]["arms"]:
+                    continue
+                g = sum(y and not x for d in real for x, y in zip(recs[d]["arms"][base]["ok"], recs[d]["arms"][a]["ok"]))
+                l = sum(x and not y for d in real for x, y in zip(recs[d]["arms"][base]["ok"], recs[d]["arms"][a]["ok"]))
+                c = sum(recs["C"]["arms"][a].get("triggered", [])) if "C" in recs else 0
+                print(f"  {a:13s} vs {base}: +{g}/-{l} net {g - l:+d} ratio {g / max(1, l):.2f} p={mcnemar_p(g, l):.4f}"
+                      + (f" C_alarms={c}" if "triggered" in recs[real[0]]["arms"][a] else ""))
+                key = ("select" if a.startswith("select") else a) + " vs " + base
+                summ.setdefault(key, []).append((f"{name}:{a}", g, l))
+            has_draft_ok = all("draft_ok" in recs[d]["arms"][a] for d in real)
+            if has_draft_ok:
+                od = _own_draft_stats(recs, a, real)
+                c_al = sum(recs["C"]["arms"][a].get("triggered", [])) if "C" in recs else 0
+                c_dmg = _own_draft_stats(recs, a, ["C"])["damages"] if ("C" in recs and "draft_ok" in recs["C"]["arms"][a]) else None
+                c_info = (f" C_alarms={c_al}" if "triggered" in recs[real[0]]["arms"][a] else "") + (f" C_damages={c_dmg}" if c_dmg is not None else "")
+                print(f"  {a:13s} vs draft_ok: +{od['rescues']}/-{od['damages']} net {od['net']:+d} "
+                      f"ratio {od['ratio']:.2f} p={od['p']:.4f}{c_info}")
+                if od["has_choice"]:
+                    print(f"      own-draft decisions: kept_draft_ok={od['kept_draft_ok']} kept_draft_bad={od['kept_draft_bad']} "
+                          f"changed_ok={od['changed_ok']} changed_bad={od['changed_bad']}")
+                key_own = ("select" if a.startswith("select") else a) + " vs draft_ok"
+                summ.setdefault(key_own, []).append((f"{name}:{a}", od["rescues"], od["damages"]))
+            if all("choice" in recs[d]["arms"][a] for d in real) and (has_draft_ok or "host_a" in recs[real[0]]["arms"]):
+                src = lambda c: "no alarm" if c < 0 else "draft" if c == 0 else "expert" if c <= N_EXP else "sample"
+                for what, cond in (("rescues", lambda x, y: y and not x), ("damages", lambda x, y: x and not y),
+                                   ("all alarms", lambda x, y: True)):
+                    cnt: Dict[str, int] = {}
+                    for d in real:
+                        r = recs[d]["arms"]
+                        ref_ok = r[a]["draft_ok"] if has_draft_ok else r["host_a"]["ok"]
+                        for x, y, c in zip(ref_ok, r[a]["ok"], r[a]["choice"]):
+                            if cond(x, y) and (what != "all alarms" or c >= 0):
+                                k = src(c) if a.startswith("select") or c <= 0 else "sample"
+                                cnt[k] = cnt.get(k, 0) + 1
+                    print(f"      {what:10s} by chosen candidate: " + " ".join(f"{k}={v}" for k, v in sorted(cnt.items())))
+            if "triggered" in recs[real[0]]["arms"][a]:
+                if "host_a" in recs[real[0]]["arms"]:
+                    print("      per domain " + " ".join(
+                        f"{d}:+{sum(y and not x for x, y in zip(recs[d]['arms']['host_a']['ok'], recs[d]['arms'][a]['ok']))}"
+                        f"/-{sum(x and not y for x, y in zip(recs[d]['arms']['host_a']['ok'], recs[d]['arms'][a]['ok']))}" for d in real))
+                if has_draft_ok:
+                    print("      per domain (own draft) " + " ".join(
+                        f"{d}:+{_own_draft_stats(recs, a, [d])['rescues']}/-{_own_draft_stats(recs, a, [d])['damages']}" for d in real))
+    print("== summary over every (pass, seed)")
+    for k, v in summ.items():
+        nets, rat = [g - l for _, g, l in v], [g / max(1, l) for _, g, l in v]
+        sd = lambda x: st.stdev(x) if len(x) > 1 else 0.0
+        print(f"  {k:22s} n={len(v)} net mean {st.mean(nets):+.1f} sd {sd(nets):.1f} min {min(nets):+d} max {max(nets):+d} | "
+              f"ratio mean {st.mean(rat):.2f} min {min(rat):.2f} max {max(rat):.2f}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--phase", choices=["harvest", "tensors", "evolve", "eval", "report"], required=True)
+    ap.add_argument("--phase", choices=["harvest", "tensors", "evolve", "eval", "report", "report_reps"], required=True)
     ap.add_argument("--runs-dir", default=str(ROOT / "runs"))
     ap.add_argument("--seed", type=int, default=1042, help="harvest: sampling seed")
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44], help="evolve: colony seeds")
@@ -354,6 +534,9 @@ def main() -> None:
     ap.add_argument("--gens", type=int, default=10)
     ap.add_argument("--gate-frac", type=float, default=0.20)
     ap.add_argument("--limit", type=int, default=0, help="smoke: first N questions per domain")
+    ap.add_argument("--export-all", action="store_true", help="evolve: export every seed as select_s{seed}.colony (log in evolve_log_all.json)")
+    ap.add_argument("--rep", type=int, default=0, help="eval: repeated pass N with select_s{seed}.colony for every --seeds, "
+                                                      "sampling seed 41+N, records in records_repN (0 = original single-colony eval)")
     args = ap.parse_args()
     out = Path(args.runs_dir) / "v3-mole-select"
     out.mkdir(parents=True, exist_ok=True)

@@ -1225,6 +1225,68 @@ def _unpack_from_host(x):
     return x[1].to(x[0]) if isinstance(x, tuple) else x
 
 
+class _WriteGrad(torch.autograd.Function):
+    """Identity on `x` whose backward also returns, per row, sum_p coef[p] * dloss/dx[p]: the gradient of the loss with
+    respect to one vector written at every position with weight `coef`. It is summed as it arrives, so the T x H gradient
+    of every layer is never stored. Later positions need no mask: the loss does not depend on them."""
+
+    @staticmethod
+    def forward(ctx, x, d, coef):
+        ctx.coef = coef
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        return (g if ctx.needs_input_grad[0] else None), torch.einsum("bt,bth->bh", ctx.coef, g.float()), None
+
+
+def _ref_margins(model, h, rt):
+    """Logit of each reference token minus the best other token, from the last hidden states."""
+    lg = model.lm_head(h).float()
+    right = lg.gather(1, rt[:, None]).squeeze(1)
+    return right - lg.scatter(1, rt[:, None], -float("inf")).max(dim=1).values
+
+
+TAIL = 12  # written tokens that settle the result: the end of the reasoning, without the end-of-text token
+DISTANCE_ROWS = 4  # states along the failed trace from which the colony is asked to close the distance
+
+
+def _tail(h):
+    """(K, D) states of the written tokens, end-of-text excluded -> (D,) mean of the last ones."""
+    return h[-TAIL:].float().mean(0)
+
+
+@torch.no_grad()
+def distance_day_items(model, plain, cands, cursor, n_keep, dev, metric, max_len=768):
+    """Signal 2 of the spec, without gold: questions the host fails, its own failed trace and the teacher's trace AS READ
+    BY THE CLEAN HOST. Distance = ColBERT-space distance between the ends of both reasonings after cancelling what varies
+    between right attempts (`metric["W"]`). Its margin is the position on the line from the failure (-1) to the teacher
+    (+1): linear in the states, so it has a gradient at the failure itself, where the cosine is flat.
+    Returns `[(task, failed trace)]` with that line in `task["_cb"]`, and the new cursor."""
+    out, seen, layer = [], 0, int(metric["layer"])
+    W = metric["W"].to(dev).float()
+
+    def read(pid, gen):
+        ids = torch.tensor([pid + gen[:-1]], device=dev)
+        h = model.model(input_ids=ids, output_hidden_states=True, use_cache=False).hidden_states[layer][0]
+        return _tail(h[len(pid):])
+
+    while len(out) < n_keep and seen < len(cands):
+        c = cands[(cursor + seen) % len(cands)]
+        seen += 1
+        neg, pos = list(c["neg"]), list(c["pos"])
+        if not (2 <= len(neg) <= max_len and 2 <= len(pos) <= max_len) or neg == pos:
+            continue
+        pid = plain.encode(c["prompt"])
+        n, t = read(pid, neg), read(pid, pos)
+        half = (t - n) @ W / 2
+        size = half.pow(2).sum()
+        if float(size) < 1e-6:
+            continue
+        out.append((dict(c, _cb=dict(mid=((t + n) / 2).cpu(), line=(W @ half / size).cpu(), layer=layer)), neg))
+    return out, (cursor + seen) % max(1, len(cands))
+
+
 def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members, layers, beta, pca_k=8,
                      trace_bs=None, stack_budget="shared", stack_cap_max=2.5, keep_all_neg=True):
     """Trace exact 24L+ bifurcations (m0, G, X, causal layer-input PCA-8 Z) AROUND `Qwen + stack`!
@@ -1259,9 +1321,9 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
     full_ids = [pids[qi] + train_items[qi][2][:-1] for qi in range(n_q)]
     group_idx = {}
     tot_raw, tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs = 0, 0, 0, 0, 0
-    for qi, (grp, _, ref, _, _) in enumerate(train_items):
+    for qi, (grp, t_q, ref, _, _) in enumerate(train_items):
         group_idx.setdefault(grp, []).append(qi)
-        if grp != "C":
+        if grp != "C" and "_cb" not in t_q:
             tot_raw += len(ref)
 
     per_q = [[] for _ in range(n_q)]
@@ -1292,7 +1354,7 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
         if cur:
             batches.append(cur)
 
-        def _trace_batch(b_i, b_idxs):
+        def _trace_batch(b_i, b_idxs, to_host=False):
             nonlocal tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs
             B = len(b_idxs)
             mx = max(len(full_ids[qi]) for qi in b_idxs)
@@ -1311,15 +1373,16 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
             pos_ids = attn.long().cumsum(dim=-1) - 1
             pos_ids.masked_fill_(attn == 0, 0)
 
-            deltas = [torch.zeros(B, mx, H, device=dev, dtype=m_dtype, requires_grad=True) for _ in layers]
-            norms, down_in, handles = [None] * L, [None] * L, []
+            deltas = [torch.zeros(B, H, device=dev, requires_grad=True) for _ in layers]
+            from_start = torch.arange(mx, device=dev)[None, :] >= st_row[:, None]
+            down_in, handles = [None] * L, []
             # Register our delta/capture hook AFTER stack_hook so down_in sees `h_l + D_stack`!
             for i, li in enumerate(layers):
                 def hook(module, inputs, i=i):
                     x = inputs[0]
-                    norms[i] = x.detach().float().norm(dim=2)
-                    down_in[i] = x.detach()
-                    return (x + deltas[i],)
+                    coef = beta * x.detach().float().norm(dim=2) * from_start
+                    down_in[i] = x.detach().cpu() if to_host else x.detach()
+                    return (_WriteGrad.apply(x, deltas[i], coef),)
                 handles.append(model.model.layers[li].mlp.down_proj.register_forward_pre_hook(hook))
 
             try:
@@ -1356,10 +1419,10 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                                 rep_td.append(buf)
                     stack_hook.arm(start=st_row, replay_td=rep_td)
 
-                # Long rows (standard-protocol CoT): the tensors autograd saves for backward live in host RAM and come
-                # back during each backward pass. Same values, so the same G; only memory and speed change.
+                # Rows that do not fit in the GPU: the tensors autograd saves for backward live in host RAM and come back
+                # during each backward pass. Same values, so the same G; only memory and speed change.
                 offload = (torch.autograd.graph.saved_tensors_hooks(_pack_to_host, _unpack_from_host)
-                           if mx > TRACE_ROW_TOKENS else contextlib.nullcontext())
+                           if to_host else contextlib.nullcontext())
                 with torch.enable_grad(), offload:
                     o = model.model(
                         input_ids=inp, attention_mask=attn, position_ids=pos_ids,
@@ -1370,13 +1433,21 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                         grp, _, ref, m_cut, max_s = train_items[qi]
                         K = len(ref)
                         p0 = pls[j] + len(pids[qi]) - 1
-                        lg = model.lm_head(o.last_hidden_state[j, p0:p0 + K]).float()
+                        cb = train_items[qi][1].get("_cb")
+                        if cb is not None:
+                            # One margin for the whole trace, asked from several of its states, so that the colony learns
+                            # to act along the reasoning and not only where it ends.
+                            m_cb = ((_tail(o.hidden_states[cb["layer"]][j, p0 + 1:p0 + K]) - cb["mid"].to(dev)) * cb["line"].to(dev)).sum()
+                            ks = sorted({max(0, K * r // DISTANCE_ROWS - 1) for r in range(1, DISTANCE_ROWS + 1)})
+                            ms_b.append({k: m_cb for k in ks})
+                            ms_cpu_b.append({k: float(m_cb.detach()) for k in ks})
+                            active_ks_b.append(ks)
+                            continue
                         rt = torch.tensor(ref, dtype=torch.long, device=dev)
-                        right_lg = lg.gather(1, rt[:, None]).squeeze(1)
-                        other_lg = lg.clone()
-                        other_lg.scatter_(1, rt[:, None], -float("inf"))
-                        ms = right_lg - other_lg.max(dim=1).values
-                        ms_cpu = ms.detach().cpu()
+                        h_row = o.last_hidden_state[j, p0:p0 + K]
+                        with torch.no_grad():
+                            ms_cpu = torch.cat([_ref_margins(model, h_row[a:a + 128], rt[a:a + 128])
+                                                for a in range(0, K, 128)]).cpu()
 
                         neg_ks = [k for k in range(K) if float(ms_cpu[k]) <= 0.0]
                         pos_cand = sorted(
@@ -1395,7 +1466,10 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                             tot_kept_bifs += len(neg_ks) if keep_all_neg else min(len(neg_ks), max_s)
                             if len(neg_ks) > max_neg_bifs:
                                 max_neg_bifs = len(neg_ks)
-                        ms_b.append(ms)
+                        # Only the steps that get a backward pass enter the graph: K x vocabulary logits took ~2 GB on
+                        # long traces and every backward pass went through all of them.
+                        ms = _ref_margins(model, h_row[active_ks], rt[active_ks])
+                        ms_b.append({k: ms[s_i] for s_i, k in enumerate(active_ks)})
                         ms_cpu_b.append(ms_cpu)
                         active_ks_b.append(active_ks)
 
@@ -1410,62 +1484,103 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
                                 torch.stack([o.hidden_states[li][j, p_idx].detach().half().cpu() for li in layers])
                                 for p_idx in p_idxs
                             ]
+                    X_b = [[torch.cat([down_in[i][j, pls[j] + len(pids[qi]) - 1 + k] for i in range(L)]).half().cpu()
+                            for k in active_ks_b[j]] for j, qi in enumerate(b_idxs)]
+                    down_in[:] = [None] * L
                     del o
 
                     max_ak = max(len(ak) for ak in active_ks_b)
                     for slot in range(max_ak):
                         terms = [ms_b[j][active_ks_b[j][slot]] for j in range(B) if slot < len(active_ks_b[j])]
                         loss_slot = torch.stack(terms).sum()
-                        g = torch.autograd.grad(loss_slot, deltas, retain_graph=(slot < max_ak - 1))
+                        # A distance read at an inner layer does not depend on the writes of the layers above it.
+                        g = torch.autograd.grad(loss_slot, deltas, retain_graph=(slot < max_ak - 1), allow_unused=True)
+                        g = torch.stack([torch.zeros_like(d) if gi is None else gi for gi, d in zip(g, deltas)], dim=1)
                         for j, qi in enumerate(b_idxs):
                             if slot >= len(active_ks_b[j]):
                                 continue
                             k = active_ks_b[j][slot]
-                            st_j = pls[j] + sts[qi]
-                            end_pos = pls[j] + len(pids[qi]) + k
-                            p_idx = pls[j] + len(pids[qi]) - 1 + k
-                            Gk = torch.stack([
-                                (beta * norms[i][j, st_j:end_pos, None] * g[i][j, st_j:end_pos].float()).sum(0)
-                                for i in range(L)
-                            ])
-                            X_vec = torch.cat([down_in[i][j, p_idx] for i in range(L)]).half().cpu()
+                            Gk = g[j]
+                            X_vec = X_b[j][slot]
                             R_vec = R_b[j][slot] if R_b is not None else None
-                            per_q[qi].append((k, float(ms_cpu_b[j][k]), Gk.half().cpu(), X_vec, R_vec))
+                            per_q[qi].append((k, float(ms_cpu_b[j][k]), (Gk if "_cb" in train_items[qi][1] else Gk.half()).cpu(), X_vec, R_vec))
             finally:
                 if stack_hook is not None:
                     stack_hook.disarm()
                 for h_ in handles:
                     h_.remove()
-                del deltas, norms, down_in
+                del deltas, down_in
                 if dev.type == "cuda" and ((b_i + 1) % 8 == 0 or mx > TRACE_ROW_TOKENS):
                     torch.cuda.empty_cache()
 
         # A batch that does not fit in the GPU is split in two and retried: rows never interact, so the traced
         # quantities are the same; only peak memory changes.
-        pending, b_i, n_splits = list(batches), 0, 0
+        pending, b_i, n_splits = [(b, False) for b in batches], 0, 0
+        n_host = 0
+        # transformers swaps `forward` on the layers to collect hidden states and does not put it back when the pass is
+        # cut short: the leftover wrapper keeps the whole failed graph alive and the next pass wraps it again.
+        forwards = [(mod, mod.__dict__.get("forward")) for mod in model.modules()]
+        if dev.type == "cuda":
+            # Cap the allocator below what is really free. Past that point WSL/WDDM either pages to shared memory (far slower
+            # than splitting the batch) or fails while mapping an expandable segment, which torch 2.9 does not recover from
+            # ("!handles_.at(i) INTERNAL ASSERT"). Hitting the cap is a clean out-of-memory, handled below.
+            gc.collect()
+            torch.cuda.empty_cache()
+            free, total = torch.cuda.mem_get_info()
+            cap = min(0.92, (torch.cuda.memory_reserved() + free - 0.5e9) / total)
+            print(f'    [Trace] GPU cap {cap * total / 1e9:.1f} GB (free {free / 1e9:.1f})', flush=True)
+            torch.cuda.set_per_process_memory_fraction(cap)
         while pending:
-            b_idxs = pending.pop(0)
+            b_idxs, to_host = pending.pop(0)
             snap = ([len(per_q[qi]) for qi in b_idxs], tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs)
+            oom = False
             try:
-                _trace_batch(b_i, b_idxs)
+                _trace_batch(b_i, b_idxs, to_host)
             except RuntimeError as e:
-                if 'out of memory' not in str(e).lower() or len(b_idxs) == 1:
+                if 'out of memory' not in str(e).lower() or (len(b_idxs) == 1 and to_host):
                     raise
                 for qi, n0 in zip(b_idxs, snap[0]):
                     del per_q[qi][n0:]
                 tot_kept, tot_bifs, tot_kept_bifs, max_neg_bifs = snap[1], snap[2], snap[3], snap[4]
                 h = len(b_idxs) // 2
-                pending[:0] = [b_idxs[:h], b_idxs[h:]]
-                n_splits += 1
+                pending[:0] = [(b_idxs[:h], False), (b_idxs[h:], False)] if h else [(b_idxs, True)]
+                n_splits += bool(h)
+                n_host += not h
+                oom = True
+            if oom:
+                # Outside the handler: while the exception lives, its frames keep the failed graph on the GPU.
+                for mod, f in forwards:
+                    if f is None:
+                        mod.__dict__.pop("forward", None)
+                    else:
+                        mod.forward = f
                 gc.collect()
                 torch.cuda.empty_cache()
+                if os.environ.get("COLONY_TRACE_DEBUG"):
+                    print(f"    [Trace] oom rows={[len(full_ids[q]) for q in b_idxs]} host={to_host} | still allocated "
+                          f"{torch.cuda.memory_allocated() / 1e9:.2f} GB", flush=True)
                 continue
             b_i += 1
-        if n_splits:
-            print(f'    [Trace] {n_splits} batch(es) split in two after CUDA OOM', flush=True)
+        if dev.type == "cuda":
+            torch.cuda.set_per_process_memory_fraction(1.0)
+        if n_splits or n_host:
+            print(f'    [Trace] after CUDA OOM: {n_splits} batch(es) split in two, {n_host} row(s) through host RAM', flush=True)
     finally:
         if stack_hook is not None:
             stack_hook.close()
+
+    # Distance rows run from -1 to +1 and token rows are logits: put both on one scale (median size of the failing margins), so
+    # that neither signal weighs more just because of its units.
+    cb_q = [qi for qi in range(n_q) if "_cb" in train_items[qi][1]]
+    cb_scale = 1.0
+    if cb_q:
+        is_cb = set(cb_q)
+        med = lambda v: sorted(v)[len(v) // 2] if v else 1.0
+        tok_m = med([-r[1] for qi in range(n_q) if qi not in is_cb and train_items[qi][0] != "C" for r in per_q[qi] if r[1] <= 0])
+        cb_m = med([-r[1] for qi in cb_q for r in per_q[qi] if r[1] <= 0])
+        cb_scale = tok_m / max(cb_m, 1e-3)
+        for qi in cb_q:
+            per_q[qi] = [(k, m * cb_scale, (G.float() * cb_scale).half(), X, R) for k, m, G, X, R in per_q[qi]]
 
     q_list, k_list, m_list, G_list, X_list, R_list = [], [], [], [], [], []
     for qi in range(n_q):
@@ -1519,6 +1634,8 @@ def trace_round_pool(model, tok, plain, im_end, dev, train_items, stack_members,
             raw_toks=tot_raw, kept_steps=tot_kept, neg_bifs=tot_bifs,
             kept_neg_bifs=tot_kept_bifs, clipped_neg_bifs=tot_bifs - tot_kept_bifs,
             max_neg_bifs=max_neg_bifs,
+            **(dict(distance_qs=len(cb_q), distance_rows=sum(len(per_q[qi]) for qi in cb_q), distance_scale=round(cb_scale, 3))
+               if cb_q else {}),
         ),
     )
 
@@ -1599,6 +1716,48 @@ def screen_top_worlds_surrogate(colony: ColonyNet, rpool: dict, active_groups: l
     scores = (score_w / max(n_g, 1)).cpu().tolist()
     ranked = sorted(range(W), key=lambda w: scores[w], reverse=True)
     return ranked[:max(1, min(top_k, W))], [round(x, 4) for x in scores]
+
+
+def stored_day_traces(model, tok, plain, cands, cursor, n_keep, im_end, dev, stack_members, beta, layers, *,
+                      max_bifs, max_bifs_per_100, min_margin, stack_budget, stack_cap_max, chunk=48, batch_size=8):
+    """Day without sampling (--day-traces): the next `n_keep` verified traces of `cands` that `Qwen + stack` can reach.
+
+    Same reachability filter as `sample_day_traces`, measured around the CURRENT stack; traces the stack already writes
+    by itself (0 bifurcations) are skipped. Reads `cands` circularly from `cursor`, at most once around.
+    Returns `(kept, stats, new_cursor)`."""
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else im_end
+    hook = (MultiColonySinglePassHook(model, stack_members, beta=beta, layers=layers, stack_budget=stack_budget,
+                                      stack_cap_max=stack_cap_max) if stack_members else None)
+    if hook is not None:
+        batch_size = 32  # token by token with a KV cache: the cost is the number of steps, not the width
+    kept, n_seen, n_unreach, n_own = [], 0, 0, 0
+    try:
+        while len(kept) < n_keep and n_seen < len(cands):
+            sub_c = [cands[(cursor + n_seen + j) % len(cands)] for j in range(min(chunk, len(cands) - n_seen))]
+            own = [(ci, list(ref)) for ci, c in enumerate(sub_c) for ref in (c.get("refs") or [c["ref"]])]
+            items = [(plain.encode(sub_c[ci]["prompt"]), ref, _start_of(plain, sub_c[ci]["prompt"])) for ci, ref in own]
+            ms_list = _token_margins_live_batch(model, items, pad_id, dev, hook=hook, batch_size=batch_size)
+            for ci, c in enumerate(sub_c):
+                if len(kept) >= n_keep:
+                    break
+                n_seen += 1
+                cs = [(int((ms <= 0).sum()), -float(ms.clamp_max(0).sum()), len(ref), float(ms.min()), ref)
+                      for (cj, ref), ms in zip(own, ms_list) if cj == ci]
+                if any(x[0] == 0 for x in cs):
+                    n_own += 1
+                    continue
+                cs = [x for x in cs if x[0] <= _bif_limit(max_bifs, max_bifs_per_100, x[2]) and x[3] >= min_margin]
+                if cs:
+                    kept.append((c, min(cs, key=lambda x: x[:3])[4]))
+                else:
+                    n_unreach += 1
+    finally:
+        if hook is not None:
+            hook.close()
+    n_t = sum(c.get("src") == "teacher" for c, _ in kept)
+    return kept, dict(total=n_seen, greedy_ok=n_own, newly_discovered=len(kept), kept=len(kept), teacher_proj=0,
+                      teacher_raw=n_t, dropped_trunc=0, dropped_unreach=n_unreach, dropped_lucky=0, teacher_unreach=0,
+                      teacher_bare=0), (cursor + n_seen) % max(1, len(cands))
 
 
 def fresh_life_bounds(n_avail: int, sl0: int, n: int):
@@ -1912,6 +2071,21 @@ def main():
     ap.add_argument("--gen-model-path", default="",
                     help="with --gen-backend vllm: path vLLM loads the host from (same weights as --host-model, "
                          "e.g. a copy on a faster filesystem); default --host-model")
+    ap.add_argument("--day-traces", default="",
+                    help="torch file dict(material={bench: [task + ref + src]}, holdout={bench: [task]}): the rounds "
+                         "dream on these verified traces instead of sampling, and the gate uses its holdout")
+    ap.add_argument("--prefix-credit-legacy", action="store_true",
+                    help="with --prefix-credit: the rule of every run before ed874f2 (credit up to the second failure)")
+    ap.add_argument("--day-anchors-per-round", type=int, default=0,
+                    help="answers the host already gets right (anchors={bench: [task + ref]} in --day-traces) dreamt with the "
+                         "rescues, as the sampling Day does; they make a world pay for breaking what works")
+    ap.add_argument("--day-traces-per-round", type=int, default=32, help="reachable traces per target and round")
+    ap.add_argument("--distance-per-round", type=int, default=0,
+                    help="questions per target and round whose ColBERT distance to the teacher (no gold) is added to the "
+                         "surrogate as a second signal; needs distance={bench: [task + neg + pos]} in --day-traces")
+    ap.add_argument("--distance-metric", default="", help="file with the distance space: layer and W (D x q)")
+    ap.add_argument("--save-all-rounds", action="store_true",
+                    help="also save the worlds of every round, accepted or not (round<r>_worlds.pt)")
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--pca-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
@@ -1957,6 +2131,13 @@ def main():
                 n_reserved=a.n_reserved,
                 holdout_offset=a.holdout_offset,
             )
+    day_traces, day_cursor, dist_cursor, anchor_cursor = None, {}, {}, {}
+    distance_metric = torch.load(a.distance_metric, map_location="cpu") if a.distance_per_round > 0 else None
+    if a.day_traces:
+        day_traces = torch.load(a.day_traces, map_location="cpu", weights_only=False)
+        for name, hold in day_traces["holdout"].items():
+            if name in bench_map:
+                bench_map[name]["holdout"] = list(hold)
     probe_map = {
         name: load_benchmark(name, n_life=0, n_holdout=0, n_reserved=a.n_reserved)
         for name in probe_list
@@ -2161,6 +2342,7 @@ def main():
 
         # ---------------- DAY r + TRACE r (with optional stack=0 disk cache for instant re-runs!) ----------------
         pool_cache_file = None
+        dist_by_target = {}
         if a.cache_pool and len(stack) == 0:
             key_dict = dict(
                 v=2, host=student_model_path.name, b=b_name, reh=seen_earlier, n_life=a.n_life, n_life_c=a.n_life_c,
@@ -2203,7 +2385,7 @@ def main():
             log(f"  [Pool cache hit] {pool_cache_file.name}: kept={day_stats['kept']}/{day_stats['total']}, "
                 f"{len(rpool['m0'])} steps, bifs={ts['neg_bifs']}")
         else:
-            kept_by_target = {}
+            kept_by_target, dist_by_target = {}, {}
             by_domain_stats = {}
             tot_day = dict(
                 total=0, greedy_ok=0, newly_discovered=0, kept=0,
@@ -2229,24 +2411,42 @@ def main():
                     day_hook_tag = f" [day hook: vector {a.cv_mode}, {len(cal_d)} q, {time.time() - hk0:.1f}s]"
             for ti, t_name in enumerate(day_targets):
                 dt0 = time.time()
-                kept_t, st_t = sample_day_traces_adaptive(
-                    model, tok, plain, life_by_target[t_name], im_end, dev,
-                    stack_members=stack, beta=a.beta, layers=layers,
-                    chunk_size=a.n_life, min_discoveries=a.min_discoveries,
-                    samples=a.samples, temperature=a.temperature,
-                    max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd + 37 * ti,
-                    max_bifs_per_100=a.max_bifs_per_100,
-                    teacher_rows=t_rows_by_target[t_name], teacher_mode=a.teacher_mode,
-                    proj_samples=a.proj_samples, proj_prompt=a.proj_prompt, day_backend=day_backend,
-                    teacher_max_bifs=a.teacher_max_bifs, teacher_min_margin=a.teacher_min_margin,
-                    drop_bare_teacher=a.drop_bare_teacher, drop_anchors=a.discovered_only,
-                    student_model_path=student_model_path, vllm_url=a.vllm_url,
-                    vllm_model=a.vllm_model, log=log,
-                    stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, day_hook=day_hook_obj,
-                    gen_engine=gen_engine,
-                )
+                if day_traces is not None:
+                    kept_t, st_t, day_cursor[t_name] = stored_day_traces(
+                        model, tok, plain, day_traces["material"].get(t_name, []), day_cursor.get(t_name, 0),
+                        a.day_traces_per_round, im_end, dev, stack, a.beta, layers, max_bifs=a.max_bifs,
+                        max_bifs_per_100=a.max_bifs_per_100, min_margin=a.min_margin,
+                        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                    )
+                    anc = day_traces.get("anchors", {}).get(t_name, [])
+                    for j in range(min(a.day_anchors_per_round, len(anc))):
+                        c = anc[(anchor_cursor.get(t_name, 0) + j) % len(anc)]
+                        kept_t.append((c, list(c["ref"])))
+                    anchor_cursor[t_name] = anchor_cursor.get(t_name, 0) + a.day_anchors_per_round
+                    st_t["kept"] = len(kept_t)
+                else:
+                    kept_t, st_t = sample_day_traces_adaptive(
+                        model, tok, plain, life_by_target[t_name], im_end, dev,
+                        stack_members=stack, beta=a.beta, layers=layers,
+                        chunk_size=a.n_life, min_discoveries=a.min_discoveries,
+                        samples=a.samples, temperature=a.temperature,
+                        max_bifs=a.max_bifs, min_margin=a.min_margin, seed=a.seed + 1000 * rnd + 37 * ti,
+                        max_bifs_per_100=a.max_bifs_per_100,
+                        teacher_rows=t_rows_by_target[t_name], teacher_mode=a.teacher_mode,
+                        proj_samples=a.proj_samples, proj_prompt=a.proj_prompt, day_backend=day_backend,
+                        teacher_max_bifs=a.teacher_max_bifs, teacher_min_margin=a.teacher_min_margin,
+                        drop_bare_teacher=a.drop_bare_teacher, drop_anchors=a.discovered_only,
+                        student_model_path=student_model_path, vllm_url=a.vllm_url,
+                        vllm_model=a.vllm_model, log=log,
+                        stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max, day_hook=day_hook_obj,
+                        gen_engine=gen_engine,
+                    )
                 kept_by_target[t_name] = kept_t
                 rehearsal_bank[t_name] = kept_t
+                if a.distance_per_round > 0:
+                    dist_by_target[t_name], dist_cursor[t_name] = distance_day_items(
+                        model, plain, day_traces.get("distance", {}).get(t_name, []), dist_cursor.get(t_name, 0),
+                        a.distance_per_round, dev, distance_metric)
                 by_domain_stats[t_name] = st_t
                 for k_st in tot_day:
                     tot_day[k_st] += int(st_t[k_st])
@@ -2269,6 +2469,8 @@ def main():
             for t_name in day_targets:
                 for t, ref in kept_by_target[t_name]:
                     train_items.append((t_name, t, ref, a.margin_cutoff, a.max_steps))
+                for t, neg in dist_by_target.get(t_name, []):
+                    train_items.append((t_name, t, neg, a.margin_cutoff, a.max_steps))
             for g in seen_earlier:
                 items_g = rehearsal_bank.get(g, [])
                 if g == "C":
@@ -2290,6 +2492,8 @@ def main():
             maxb_tag = f", max_bifs={ts.get('max_neg_bifs', 0)}" if ts.get("max_neg_bifs", 0) > a.max_steps else ""
             log(f"  Trace {rnd} around Qwen+stack ({time.time()-tt0:.1f}s): {len(train_items)} qs, "
                 f"{len(rpool['m0'])} steps (pruned {pruned_pct:.1f}%, bifs={ts['neg_bifs']}{clip_tag}{maxb_tag})")
+            if ts.get("distance_qs"):
+                log(f"    [distance] {ts['distance_qs']} qs, {ts['distance_rows']} rows, scale x{ts['distance_scale']}")
             if pool_cache_file is not None:
                 torch.save(dict(kept_by_target=kept_by_target, day_stats=day_stats, rpool=rpool), pool_cache_file)
 
@@ -2329,7 +2533,7 @@ def main():
             layer_cap=1.0, global_cap=1.0, gate_bias=1.5,
             channel_credit=a.channel_credit, channel_mode=a.mode, kappa=120.0,
             damage_mult=a.damage_mult,
-            step_credit=a.step_credit, prefix_credit=a.prefix_credit, margin_tau=a.margin_tau,
+            step_credit=a.step_credit, prefix_credit=a.prefix_credit, prefix_credit_legacy=a.prefix_credit_legacy, margin_tau=a.margin_tau,
             partial_mode=a.partial_mode,
             margin_noise=a.margin_noise, prio_temp=a.prio_temp, learn_mode=a.learn,
         )
@@ -2507,6 +2711,14 @@ def main():
                 stack_vector=(vector_to_cpu(cv_by_cand[(best_w, best_s)])
                               if (best_w, best_s) in cv_by_cand else None),
             ), out / f"round{rnd}_champion.pt")
+        if a.save_all_rounds:
+            torch.save(dict(
+                round=rnd, benchmarks=list(day_targets), accepted=accepted, champion_w=best_w, champion_s=best_s,
+                sur_scores=sur_scores, stack_budget=a.stack_budget, stack_cap_max=a.stack_cap_max,
+                colony_state=colony.state_dict(), mu_x=rpool["mu_x"], sd_x=rpool["sd_x"], pca_bases=rpool["pca_bases"],
+                start=len(plain.prefix()), used=({t: [c["key"] for c, _ in kept_by_target[t] + dist_by_target.get(t, [])] for t in day_targets}
+                      if day_traces is not None else None),
+            ), out / f"round{rnd}_worlds.pt")
         tgt_after = sum(best_h_detail[t]["pct"] for t in day_targets) / len(day_targets)
         joint_detail = (
             " [" + ", ".join(f"{t}:{rnd_hold_scores[t]['pct']:.1f}->{best_h_detail[t]['pct']:.1f}%" for t in day_targets) + "]"

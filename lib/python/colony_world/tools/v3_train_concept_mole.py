@@ -169,6 +169,7 @@ def phase_prep_data(args, out_dir: Path) -> None:
     eng = ColonyVLLMEngine(
         _Dummy(), "cuda", tok, args.model, beta=0.05,
         max_model_len=int(args.max_model_len), max_num_seqs=int(args.vllm_max_seqs), top_k=20,
+        quantization=args.vllm_quantization, trust_remote_code=args.trust_remote_code,
     )
     eng.acquire()
     eng.enable_concept_tap(tap_layers, chunk_size=CHUNK_SIZE, capture_prompt_end=True)
@@ -455,6 +456,8 @@ def phase_train_mole(args, out_dir: Path) -> None:
     rt_step = 0
     exp_steps = [0] * E
     exp_acc = [0] * E
+    # DeepSeek-V3 auxiliary-loss-free EMA usage tracker (keeps ALL E experts alive WITHOUT flattening p_cond!)
+    ema_u = torch.full((E,), 1.0 / float(E), device=dev, dtype=torch.float32)
     opt_router.zero_grad(set_to_none=True)
     for oe in opt_exps:
         oe.zero_grad(set_to_none=True)
@@ -553,13 +556,12 @@ def phase_train_mole(args, out_dir: Path) -> None:
                         p.grad.mul_(inv_r)
 
                 # Router-only fast auxiliary step (< 1 ms, 0 Transformer passes!):
-                #   1) Switch load balancing across `RESCUED` + conditional entropy sharpening after prog > 0.30
+                #   1) Mild Switch load balancing + conditional entropy sharpening after prog > 0.35
                 #   2) Balanced symmetric log-space Null-Expert BCE (`-log g_0` at T=1.0) on PASSING + C + UNRESCUED
-                #      (weights 0.35 / 0.65 / 0.35 place tau_null=0.50 right on the +47/+51 C=0% sweet spot!)
                 X_sr = x_resc[step_resc_idxs].to(dev)
                 _, p_sr = router(X_sr, temperature=t_cur, gumbel_noise=0.0)
                 l_bal = float(args.lam_bal) * mole_load_balance_loss(p_sr)
-                if prog_global > 0.30:
+                if prog_global > 0.35:
                     p_cond = p_sr[:, 1:] / p_sr[:, 1:].sum(dim=-1, keepdim=True).clamp(min=1e-6)
                     ent_cond = -(p_cond * torch.log(p_cond.clamp(min=1e-6))).sum(dim=-1).mean()
                     l_bal = l_bal + 0.12 * ent_cond
@@ -579,6 +581,14 @@ def phase_train_mole(args, out_dir: Path) -> None:
                     + float(args.lam_imp) * 0.35 * F.softplus(m_unr).mean()
                 )
                 (l_bal + l_null).backward()
+
+                # Update DeepSeek-V3 aux-free EMA usage from the batch's hard expert choices
+                with torch.no_grad():
+                    k_batch = p_sr[:, 1:].argmax(dim=-1)
+                    f_batch = torch.zeros(E, device=dev, dtype=torch.float32)
+                    for ke in range(E):
+                        f_batch[ke] = (k_batch == ke).float().mean()
+                    ema_u.mul_(0.85).add_(f_batch, alpha=0.15)
                 step_resc_idxs.clear()
 
                 rt_step += 1
@@ -593,6 +603,18 @@ def phase_train_mole(args, out_dir: Path) -> None:
                 torch.nn.utils.clip_grad_norm_(router.parameters(), 1.0)
                 opt_router.step()
                 opt_router.zero_grad(set_to_none=True)
+
+                # DeepSeek-V3 auxiliary-loss-free bias balancing directly on `router.head.bias[1:]`:
+                # Prevents ANY expert from dying (e.g. e1=2% dumping math500+mbpp into e3!) with ZERO extra
+                # inference parameters and WITHOUT flattening per-example `p_cond`!
+                if float(args.bal_bias_gamma) > 0.0 and prog_global < 0.65:
+                    gamma_cur = float(args.bal_bias_gamma) * max(0.0, 1.0 - prog_global / 0.65)
+                    with torch.no_grad():
+                        err = (1.0 / float(E)) - ema_u
+                        # Only nudge experts outside a +/-3% deadband so natural cluster sizes settle smoothly!
+                        nudge = torch.where(err.abs() > 0.03, torch.sign(err) * gamma_cur, torch.zeros_like(err))
+                        router.head.bias.data[1:].add_(nudge)
+                        router.head.bias.data[1:].sub_(router.head.bias.data[1:].mean())
 
             if (k_it + 1) % 300 == 0:
                 peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
@@ -698,6 +720,7 @@ def phase_eval_live(args, out_dir: Path) -> None:
         max_model_len=int(args.max_model_len), max_num_seqs=int(args.vllm_max_seqs), top_k=20,
         enable_prefix_caching=True, enable_lora=True,
         max_loras=bundle.num_experts, max_lora_rank=bundle.lora_r,
+        quantization=args.vllm_quantization, trust_remote_code=args.trust_remote_code,
     )
     moe_eng = NullExpertMoEEngine(eng, bundle, device="cuda")
     moe_eng.prepare()
@@ -804,14 +827,15 @@ def main():
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--lr-router", type=float, default=5e-4)
-    ap.add_argument("--lr-lora", type=float, default=5e-5)
+    ap.add_argument("--lr-lora", type=float, default=5.5e-5)
     ap.add_argument("--router-hidden", type=int, default=64)
     ap.add_argument("--router-dropout", type=float, default=0.25)
     ap.add_argument("--beta", type=float, default=0.12)
     ap.add_argument("--lam-nll", type=float, default=0.60)
     ap.add_argument("--lam-dpop", type=float, default=0.50)
     ap.add_argument("--lam-open", type=float, default=1.00)
-    ap.add_argument("--lam-bal", type=float, default=0.20)
+    ap.add_argument("--lam-bal", type=float, default=0.05)
+    ap.add_argument("--bal-bias-gamma", type=float, default=0.04)
     ap.add_argument("--lam-null", type=float, default=1.00)
     ap.add_argument("--lam-imp", type=float, default=1.00)
     ap.add_argument("--tau-null", type=float, default=0.50)
@@ -819,6 +843,7 @@ def main():
     ap.add_argument("--max-seq-len", type=int, default=1152)
     ap.add_argument("--max-model-len", type=int, default=MAX_MODEL_LEN)
     ap.add_argument("--vllm-max-seqs", type=int, default=128)
+    ap.add_argument("--vllm-quantization", default=None)
     ap.add_argument("--load-in-4bit", action="store_true")
     ap.add_argument("--trust-remote-code", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
