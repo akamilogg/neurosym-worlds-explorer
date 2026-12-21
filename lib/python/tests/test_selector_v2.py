@@ -22,6 +22,7 @@ from colony_world.v3.selector_v2 import (  # noqa: E402
     fit_proprio_type_stats,
     load_selector_v2,
     save_selector_v2,
+    strip_eos_tail,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -396,6 +397,119 @@ class TestSelectorV2(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(adj).all().item()))
             self.assertTrue(bool(torch.isfinite(raw).all().item()))
             self.assertIn(cid, (0, 2), f"Corrupted candidate 1 ({bad_val}) must never be selected")
+
+    def test_07_tail_token_consensus_equivariance_idf_and_compat(self):
+        """Verify Selector v2.1 IDF tail-token consensus: equivariance, boilerplate rejection, edge cases, roundtrip."""
+        s1, s2 = _make_synthetic_harvest(seed=131)
+        evo_idx = {d: list(range(6)) for d in s1}
+        man = fit_evo_passing_manifold(s1, s2, evo_idx, layers=LAYERS_7, concept_dim=64, include_s2_passing=True)
+        pts = fit_proprio_type_stats(s1, s2, evo_idx)
+        props, comp_by_l, ntoks = _make_query_inputs(seed=132, m_cands=8)
+        cand_ids = list(range(8))
+
+        # Strip EOS trailing helper
+        self.assertEqual(strip_eos_tail([1, 2, 3, 99, 99], eos_id=99, max_len=32), [1, 2, 3])
+        self.assertEqual(strip_eos_tail(list(range(50)), eos_id=99, max_len=8), list(range(42, 50)))
+
+        # 1. Within-question IDF boilerplate rejection: 5 candidates [10,20,30,42] vs 3 candidates [10,20,30,99]
+        tail_maj = [[10, 20, 30, 42]] * 5 + [[10, 20, 30, 99]] * 3
+        f0 = extract_selector_v2_features(
+            props, comp_by_l, LAYERS_7, man, cand_ids,
+            ntoks=ntoks, max_tokens=256, proprio_type_stats=pts, tail_ids=tail_maj,
+        )
+        self.assertEqual(f0["cand_feats"].shape, (8, feature_dim_for_layers(len(LAYERS_7), use_tail_consensus=True)))
+        self.assertEqual(f0["cand_feats"].shape[-1], 284)
+        self.assertEqual(f0["pair_sims"].shape, (8, 8, 12))
+
+        S_idf6 = f0["pair_sims"][:, :, 8]
+        self.assertGreater(float(S_idf6[0, 1].item()), 0.99)
+        self.assertGreater(float(S_idf6[5, 6].item()), 0.99)
+        self.assertLess(float(S_idf6[0, 5].item()), 0.05)
+        # Majority cluster gets strictly higher z_mean_sim (tail_feat col 3 -> cand_feat col 260 + 3 = 263)
+        self.assertGreater(float(f0["cand_feats"][0, 263].item()), float(f0["cand_feats"][5, 263].item()))
+
+        # 2. Permutation equivariance with pair_sim_dim=12
+        torch.manual_seed(133)
+        model = CrossAttnSelectorV2(284, len(DEFAULT_EMB_LAYERS), d_model=64, n_heads=4, n_blocks=2, pair_sim_dim=12)
+        model.set_norm_stats(torch.zeros(284), torch.ones(284))
+        model.eval()
+        bundle = SelectorV2Bundle(
+            model=model, manifold=man, proprio_type_stats=pts,
+            layers=list(LAYERS_7), emb_layers=list(DEFAULT_EMB_LAYERS),
+            delta_m8=0.1, delta_m3=0.2, metadata=dict(v="2.1"), use_tail_consensus=True,
+        )
+        perm = [6, 2, 7, 0, 4, 1, 5, 3]
+        props_p = [props[i] for i in perm]
+        comp_p = {li: [comp_by_l[li][i] for i in perm] for li in LAYERS_7}
+        ntoks_p = [ntoks[i] for i in perm]
+        cids_p = [cand_ids[i] for i in perm]
+        tail_p = [tail_maj[i] for i in perm]
+        fp = extract_selector_v2_features(
+            props_p, comp_p, LAYERS_7, man, cids_p,
+            ntoks=ntoks_p, max_tokens=256, proprio_type_stats=pts, tail_ids=tail_p,
+        )
+        self.assertLess(float((fp["cand_feats"] - f0["cand_feats"][perm]).abs().max().item()), 1e-5)
+        self.assertLess(float((fp["pair_sims"] - f0["pair_sims"][perm][:, perm]).abs().max().item()), 1e-5)
+        pos0, cid0, adj0, raw0 = bundle.predict(props, comp_by_l, cand_ids, ntoks=ntoks, max_tokens=256, tail_ids=tail_maj)
+        posp, cidp, adjp, rawp = bundle.predict(props_p, comp_p, cids_p, ntoks=ntoks_p, max_tokens=256, tail_ids=tail_p)
+        self.assertLess(float((rawp - raw0[perm]).abs().max().item()), 1e-5)
+        self.assertLess(float((adjp - adj0[perm]).abs().max().item()), 1e-5)
+        self.assertEqual(cidp, cid0)
+        self.assertEqual(cids_p[posp], cand_ids[pos0])
+
+        # 3. Unanimous agreement (8/8 identical) & None/empty tail_ids -> finite, S_idf6 == 1.0
+        tail_unan = [[5, 6, 7, 8]] * 8
+        fu = extract_selector_v2_features(
+            props, comp_by_l, LAYERS_7, man, cand_ids,
+            ntoks=ntoks, max_tokens=256, proprio_type_stats=pts, tail_ids=tail_unan,
+        )
+        self.assertTrue(bool(torch.isfinite(fu["cand_feats"]).all().item()))
+        self.assertTrue(bool(torch.isfinite(fu["pair_sims"]).all().item()))
+        self.assertAlmostEqual(float(fu["pair_sims"][:, :, 8].min().item()), 1.0, places=5)
+
+        tail_empty = [None, [], [1, 2], None, [], [], [1, 2, 3], []]
+        fe_ = extract_selector_v2_features(
+            props, comp_by_l, LAYERS_7, man, cand_ids,
+            ntoks=ntoks, max_tokens=256, proprio_type_stats=pts, tail_ids=tail_empty,
+        )
+        self.assertTrue(bool(torch.isfinite(fe_["cand_feats"]).all().item()))
+        self.assertTrue(bool(torch.isfinite(fe_["pair_sims"]).all().item()))
+
+        # 4. Save/load roundtrip with use_tail_consensus=True AND legacy load without new keys
+        with tempfile.TemporaryDirectory() as td:
+            p_v21 = Path(td) / "sel_v21.pt"
+            save_selector_v2(
+                p_v21, model, manifold=man, proprio_type_stats=pts,
+                layers=LAYERS_7, emb_layers=DEFAULT_EMB_LAYERS,
+                delta_m8=0.1, delta_m3=0.2, metadata=dict(v="2.1"),
+                use_tail_consensus=True,
+            )
+            ld = load_selector_v2(p_v21, device="cpu")
+            self.assertTrue(ld.use_tail_consensus)
+            self.assertEqual(ld.model.pair_sim_dim, 12)
+            p0, c0, a0, r0 = bundle.predict(props, comp_by_l, cand_ids, ntoks=ntoks, max_tokens=256, tail_ids=tail_maj)
+            p1, c1, a1, r1 = ld.predict(props, comp_by_l, cand_ids, ntoks=ntoks, max_tokens=256, tail_ids=tail_maj)
+            self.assertEqual((p0, c0), (p1, c1))
+            self.assertLess(float((a0 - a1).abs().max().item()), 1e-6)
+            self.assertLess(float((r0 - r1).abs().max().item()), 1e-6)
+
+            # Simulate legacy checkpoint missing use_tail_consensus and pair_sim_dim
+            b_leg = _build_synthetic_bundle(seed=134)
+            p_leg = Path(td) / "sel_legacy.pt"
+            save_selector_v2(
+                p_leg, b_leg.model, manifold=b_leg.manifold, proprio_type_stats=b_leg.proprio_type_stats,
+                layers=b_leg.layers, emb_layers=b_leg.emb_layers, delta_m8=0.0, delta_m3=0.0,
+            )
+            ck = torch.load(p_leg, map_location="cpu", weights_only=False)
+            ck.pop("use_tail_consensus", None)
+            ck["model_cfg"].pop("pair_sim_dim", None)
+            torch.save(ck, p_leg)
+            ld_leg = load_selector_v2(p_leg, device="cpu")
+            self.assertFalse(ld_leg.use_tail_consensus)
+            self.assertEqual(ld_leg.model.pair_sim_dim, 8)
+            _, _, al, rl = ld_leg.predict(props, comp_by_l, cand_ids, ntoks=ntoks, max_tokens=256)
+            self.assertTrue(bool(torch.isfinite(al).all().item()))
+            self.assertTrue(bool(torch.isfinite(rl).all().item()))
 
 
 if __name__ == "__main__":

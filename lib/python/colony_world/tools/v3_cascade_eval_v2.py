@@ -46,6 +46,7 @@ from colony_world.v3.selector_v2 import (
     SelectorV2Bundle,
     apply_draft_margin,
     load_selector_v2,
+    strip_eos_tail,
 )
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -880,7 +881,8 @@ def _run_cascade_or_hybrid_arm(
         prs = [cand_bank[qi][c][2] for c in cids]
         cl = {int(li): [cand_bank[qi][c][1].get(int(li)) for c in cids] for li in LAYERS_7}
         ntk = [len(cand_bank[qi][c][0][0]) for c in cids]
-        _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi])
+        tids = [strip_eos_tail(cand_bank[qi][c][0][0], eos_id=im_end) for c in cids] if sel_bundle.use_tail_consensus else None
+        _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi], tail_ids=tids)
         cascade_state[qi] = CASCADE_GREEN
         extra_gens[qi] = 1
         triggered[qi] = True
@@ -898,7 +900,8 @@ def _run_cascade_or_hybrid_arm(
             prs = [cand_bank[qi][c][2] for c in cids]
             cl = {int(li): [cand_bank[qi][c][1].get(int(li)) for c in cids] for li in LAYERS_7}
             ntk = [len(cand_bank[qi][c][0][0]) for c in cids]
-            _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi])
+            tids = [strip_eos_tail(cand_bank[qi][c][0][0], eos_id=im_end) for c in cids] if sel_bundle.use_tail_consensus else None
+            _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi], tail_ids=tids)
             cascade_state[qi] = CASCADE_YELLOW_COMMIT
             extra_gens[qi] = 2
             triggered[qi] = True
@@ -965,7 +968,8 @@ def _run_cascade_or_hybrid_arm(
         prs = [cand_bank[qi][c][2] for c in cids]
         cl = {int(li): [cand_bank[qi][c][1].get(int(li)) for c in cids] for li in LAYERS_7}
         ntk = [len(cand_bank[qi][c][0][0]) for c in cids]
-        _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi])
+        tids = [strip_eos_tail(cand_bank[qi][c][0][0], eos_id=im_end) for c in cids] if sel_bundle.use_tail_consensus else None
+        _, chosen_cid, _, _ = sel_bundle.predict(prs, cl, cids, ntoks=ntk, max_tokens=mts[qi], tail_ids=tids)
         cascade_state[qi] = cs_code
         extra_gens[qi] = 7
         triggered[qi] = True

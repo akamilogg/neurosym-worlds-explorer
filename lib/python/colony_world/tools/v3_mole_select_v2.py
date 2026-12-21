@@ -121,6 +121,7 @@ def _extract_v2_dataset(
     manifold: Dict[int, Dict[str, Any]],
     pts: Dict[str, Dict[str, torch.Tensor]],
     cids_fn: Callable[[int], List[int]],
+    use_tail_consensus: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     fl, ell, eml, psl, cidl, vml, yokl = [], [], [], [], [], [], []
     q_idx = 0
@@ -136,9 +137,15 @@ def _extract_v2_dataset(
                 int(li): [s1["comp_by_l"][int(li)][i] if c == 0 else d2["comp_by_l"][int(li)][c - 1] for c in cids]
                 for li in LAYERS_7
             }
+            tids = (
+                [s1["tail_ids"][i] if c == 0 else d2["tail_ids"][c - 1] for c in cids]
+                if use_tail_consensus
+                else None
+            )
             f = extract_selector_v2_features(
                 prs, cl, LAYERS_7, manifold, cids,
                 ntoks=ntk, max_tokens=mt, proprio_type_stats=pts, emb_layers=DEFAULT_EMB_LAYERS,
+                tail_ids=tids,
             )
             fl.append(f["cand_feats"])
             ell.append(f["emb_last"])
@@ -233,10 +240,12 @@ def _train_eval_crossattn(
     Q = int(X8_evo[0].shape[0])
     feat_dim = int(X8_evo[0].shape[-1])
     n_emb = int(X8_evo[1].shape[2]) if use_embeddings and X8_evo[1] is not None else 0
+    pair_sim_dim = int(X8_evo[3].shape[-1]) if use_embeddings and X8_evo[3] is not None else 0
 
     def _make_model() -> CrossAttnSelectorV2:
         m = CrossAttnSelectorV2(
-            feat_dim, n_emb, d_model=d_model, n_heads=4, n_blocks=2, dropout=dropout, use_embeddings=use_embeddings,
+            feat_dim, n_emb, d_model=d_model, n_heads=4, n_blocks=2, dropout=dropout,
+            use_embeddings=use_embeddings, pair_sim_dim=pair_sim_dim,
         )
         if zero_id_emb:
             with torch.no_grad():

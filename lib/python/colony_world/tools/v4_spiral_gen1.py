@@ -307,16 +307,39 @@ def phase_shadow_train(args: argparse.Namespace, out_dir: Path) -> None:
         return
 
     ds_path = Path(args.dataset)
-    ds = torch.load(ds_path, map_location="cpu", weights_only=False)
-    dpo_pairs = list(ds["dpo_pairs"])
-    sft_anchors = list(ds["sft_anchors"])
+    if ds_path.is_dir():
+        dpo_pairs = []
+        sft_anchors = []
+        for pf in sorted(ds_path.glob("*.pt")):
+            cd = torch.load(pf, map_location="cpu", weights_only=False)
+            dpo_pairs.extend(cd.get("dpo_pairs", []))
+            sft_anchors.extend(cd.get("passing_items", []))
+        print(f"  Loaded prep_cache dir {ds_path.name}: pairs={len(dpo_pairs)}, anchors={len(sft_anchors)}", flush=True)
+    else:
+        ds = torch.load(ds_path, map_location="cpu", weights_only=False)
+        dpo_pairs = list(ds["dpo_pairs"])
+        sft_anchors = list(ds["sft_anchors"])
+
+    extra_p = Path(args.extra_pairs) if getattr(args, "extra_pairs", "") else None
+    n_extra_raw = 0
+    if extra_p is not None and extra_p.exists():
+        ep_obj = torch.load(extra_p, map_location="cpu", weights_only=False)
+        ep_list = list(ep_obj["pairs"] if isinstance(ep_obj, dict) and "pairs" in ep_obj else ep_obj)
+        n_extra_raw = len(ep_list)
+        mult = max(1, int(getattr(args, "extra_pairs_mult", 1)))
+        for _ in range(mult):
+            dpo_pairs.extend(ep_list)
+        print(f"  Added extra_pairs from {extra_p.name}: {n_extra_raw} x {mult} = {n_extra_raw * mult}", flush=True)
+
     if args.limit_pairs > 0:
         dpo_pairs = dpo_pairs[: args.limit_pairs]
 
-    # Repeat C anchors `c_oversample` times for extra safeguard stability
+    # Repeat C anchors `c_oversample` times & math500 anchors `math_oversample` times for KL stability
+    math_os = max(1, int(getattr(args, "math_oversample", 1)))
     anchor_pool: List[Dict[str, Any]] = []
     for a in sft_anchors:
-        reps = int(args.c_oversample) if str(a.get("domain", "")) == "C" else 1
+        dom_a = str(a.get("domain", ""))
+        reps = int(args.c_oversample) if dom_a == "C" else (math_os if dom_a == "math500" else 1)
         for _ in range(max(1, reps)):
             anchor_pool.append(a)
 
@@ -835,14 +858,16 @@ def phase_crucible_sweep(args: argparse.Namespace, out_dir: Path) -> None:
                 pass
 
     # ---- Crucible Rollback Gate ----
+    g_min_p = float(getattr(args, "gate_min_p", 0.01))
+    g_min_r = float(getattr(args, "gate_min_ratio", 1.35))
     w_ratio_ok = (w_p7["lost"] == 0 and w_p7["gained"] > 0) or (
-        float(w_p7["gained"]) / float(max(1, w_p7["lost"])) >= 1.35
+        float(w_p7["gained"]) / float(max(1, w_p7["lost"])) >= g_min_r
     )
     gate_checks = dict(
         c_no_damage=(w_c["arm_ok"] >= w_c["base_ok"]),
         net_positive=(w_p7["net"] > 0),
-        p_lt_001=(w_p7["p_mcn"] < 0.01),
-        ratio_ge_135=bool(w_ratio_ok),
+        p_lt_thresh=(w_p7["p_mcn"] < g_min_p),
+        ratio_ge_thresh=bool(w_ratio_ok),
     )
     gate_pass = all(gate_checks.values())
 
@@ -1053,6 +1078,9 @@ def phase_crucible_refine(args: argparse.Namespace, out_dir: Path) -> None:
         full_arm_names = [k for k in all_full_ok.keys() if k != "base"]
         full_stats = {n: _pooled_7_metrics(full_base, all_full_ok[n]) for n in full_arm_names}
 
+        g_min_p = float(getattr(args, "gate_min_p", 0.01))
+        g_min_r = float(getattr(args, "gate_min_ratio", 1.35))
+
         def _gate_of(name: str) -> Tuple[bool, Dict[str, bool], float]:
             p7 = full_stats[name]["pooled_7dom"]
             pc = full_stats[name]["C"]
@@ -1060,8 +1088,8 @@ def phase_crucible_refine(args: argparse.Namespace, out_dir: Path) -> None:
             checks = dict(
                 c_no_damage=(pc["arm_ok"] >= pc["base_ok"]),
                 net_positive=(p7["net"] > 0),
-                p_lt_001=(p7["p_mcn"] < 0.01),
-                ratio_ge_135=(ratio_f >= 1.35),
+                p_lt_thresh=(p7["p_mcn"] < g_min_p),
+                ratio_ge_thresh=(ratio_f >= g_min_r),
             )
             return all(checks.values()), checks, ratio_f
 
@@ -1070,7 +1098,7 @@ def phase_crucible_refine(args: argparse.Namespace, out_dir: Path) -> None:
             key=lambda n: (
                 1 if _gate_of(n)[1]["c_no_damage"] else 0,
                 1 if _gate_of(n)[0] else 0,
-                1 if _gate_of(n)[1]["ratio_ge_135"] else 0,
+                1 if _gate_of(n)[1]["ratio_ge_thresh"] else 0,
                 full_stats[n]["pooled_7dom"]["net"],
                 _gate_of(n)[2],
             ),
@@ -1252,8 +1280,12 @@ def phase_fresh_floor(args: argparse.Namespace, out_dir: Path) -> None:
     pool = ThreadPoolExecutor(max_workers=2)
     t0 = time.time()
     ok_by_host: Dict[str, Dict[str, List[bool]]] = {}
+    eval_hosts = [("host_0", str(args.model)), ("host_1", str(host1_dir))]
+    base_ref = str(getattr(args, "base_ref_model", "") or "")
+    if base_ref and base_ref != str(args.model):
+        eval_hosts.insert(0, ("host_ref", base_ref))
     try:
-        for hkey, hmodel in [("host_0", str(args.model)), ("host_1", str(host1_dir))]:
+        for hkey, hmodel in eval_hosts:
             print(f"=== [Fresh Floor · 4,391+249] Evaluating {hkey} ({hmodel}) eager={bool(args.eager)} ===", flush=True)
             eng = ColonyVLLMEngine(
                 _Dummy(), "cuda", tok, hmodel, beta=0.05, max_model_len=MAX_MODEL_LEN,
@@ -1295,12 +1327,17 @@ def phase_fresh_floor(args: argparse.Namespace, out_dir: Path) -> None:
     summary = dict(
         host_0=str(args.model),
         host_1=str(host1_dir),
+        base_ref_model=(base_ref or None),
         used_eager=bool(args.eager),
         pooled_7dom=pooled_7,
         C=per_dom["C"],
         domains=per_dom,
         elapsed_s=round(time.time() - t0, 1),
     )
+    if "host_ref" in ok_by_host:
+        b0 = [o for d in doms_real for o in ok_by_host["host_ref"][d]]
+        summary["vs_base_ref"] = _pair_metrics(b0, a_real)
+        summary["vs_base_ref_C"] = _pair_metrics(ok_by_host["host_ref"]["C"], ok_by_host["host_1"]["C"])
     (out_dir / "fresh_floor_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     lines = [
@@ -1342,6 +1379,12 @@ def main() -> None:
     ap.add_argument("--w-prefix", type=float, default=0.5)
     ap.add_argument("--w-suffix", type=float, default=1.5)
     ap.add_argument("--c-oversample", type=int, default=2)
+    ap.add_argument("--math-oversample", type=int, default=1)
+    ap.add_argument("--extra-pairs", default="")
+    ap.add_argument("--extra-pairs-mult", type=int, default=1)
+    ap.add_argument("--gate-min-p", type=float, default=0.01)
+    ap.add_argument("--gate-min-ratio", type=float, default=1.35)
+    ap.add_argument("--base-ref-model", default="")
     ap.add_argument("--max-seq-len", type=int, default=1152)
     ap.add_argument("--chunk-size", type=int, default=128)
     ap.add_argument("--limit-pairs", type=int, default=0)

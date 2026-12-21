@@ -41,10 +41,189 @@ PROPRIO_TYPE_NORM_INDICES: Tuple[int, ...] = (0, 1, 2, 8, 9, 12, 13, 17)
 D_CAND_GLOB: int = 58
 D_PER_LAYER: int = 27
 D_CONFLICT: int = 13
+D_TAIL_CONS: int = 24
+TAIL_PAIR_CHANS: int = 4
+DEFAULT_TAIL_LEN: int = 32
 
 
-def feature_dim_for_layers(n_layers: int) -> int:
-    return D_CAND_GLOB + int(n_layers) * D_PER_LAYER + D_CONFLICT
+def feature_dim_for_layers(n_layers: int, *, use_tail_consensus: bool = False) -> int:
+    base = D_CAND_GLOB + int(n_layers) * D_PER_LAYER + D_CONFLICT
+    return base + (D_TAIL_CONS if use_tail_consensus else 0)
+
+
+def strip_eos_tail(
+    ids: Optional[Sequence[int]],
+    eos_id: Optional[int] = None,
+    max_len: int = DEFAULT_TAIL_LEN,
+) -> List[int]:
+    """Convert token sequence to ints, strip trailing `eos_id`, and keep last `max_len` tokens."""
+    if ids is None:
+        return []
+    out = [int(t) for t in ids]
+    if eos_id is not None:
+        eid = int(eos_id)
+        while out and out[-1] == eid:
+            out.pop()
+    if max_len > 0 and len(out) > max_len:
+        out = out[-max_len:]
+    return out
+
+
+def _longest_common_contiguous_subarray(a: Sequence[int], b: Sequence[int]) -> int:
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return 0
+    prev = [0] * (lb + 1)
+    best = 0
+    for i in range(la):
+        ai = a[i]
+        cur = [0] * (lb + 1)
+        for j in range(lb):
+            if ai == b[j]:
+                v = prev[j] + 1
+                cur[j + 1] = v
+                if v > best:
+                    best = v
+        prev = cur
+    return best
+
+
+def _common_suffix_len(a: Sequence[int], b: Sequence[int]) -> int:
+    k = 0
+    lim = min(len(a), len(b))
+    while k < lim and a[-1 - k] == b[-1 - k]:
+        k += 1
+    return k
+
+
+def _compute_tail_token_consensus(
+    tail_ids: Sequence[Optional[Sequence[int]]],
+    is_greedy: torch.Tensor,
+    is_sample: torch.Tensor,
+    draft_pos: int,
+    k_top: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Permutation-equivariant, parser-free within-question IDF tail-token consensus.
+
+    Returns:
+      - `tail_feats`: `(M, 24)` float32
+      - `tail_pair_sims`: `(M, M, 4)` float32 (`[S_idf6, S_idf16, S_raw6, S_lcs8]`)
+    """
+    M = len(tail_ids)
+    seqs: List[List[int]] = [
+        [int(t) for t in s] if s is not None else []
+        for s in tail_ids
+    ]
+    tail_valid = torch.tensor([len(s) > 0 for s in seqs], dtype=torch.bool)
+    n_valid = int(tail_valid.sum().item())
+
+    def _idf_cosine_mat(win: int) -> torch.Tensor:
+        S = torch.zeros(M, M, dtype=torch.float32)
+        if n_valid == 0:
+            return S
+        sets = [set(seqs[m][-win:]) if bool(tail_valid[m].item()) else set() for m in range(M)]
+        df: Dict[int, int] = {}
+        for m in range(M):
+            if not bool(tail_valid[m].item()):
+                continue
+            for t in sets[m]:
+                df[t] = df.get(t, 0) + 1
+        w_sq: Dict[int, float] = {}
+        for t, c in df.items():
+            if c < n_valid:
+                wt = math.log((float(n_valid) + 1.0) / (float(c) + 0.5))
+                w_sq[t] = wt * wt
+            else:
+                w_sq[t] = 0.0
+        norms = [math.sqrt(sum(w_sq[t] for t in sets[m])) if bool(tail_valid[m].item()) else 0.0 for m in range(M)]
+        for i in range(M):
+            if not bool(tail_valid[i].item()):
+                continue
+            S[i, i] = 1.0
+            si = sets[i]
+            ni = norms[i]
+            for j in range(i + 1, M):
+                if not bool(tail_valid[j].item()):
+                    continue
+                sj = sets[j]
+                if si == sj:
+                    val = 1.0
+                else:
+                    nj = norms[j]
+                    if ni <= 1e-8 or nj <= 1e-8:
+                        val = 0.0
+                    else:
+                        inter_sq = sum(w_sq[t] for t in (si & sj))
+                        val = inter_sq / max(1e-8, ni * nj)
+                S[i, j] = val
+                S[j, i] = val
+        return S
+
+    S_idf6 = _idf_cosine_mat(6)
+    S_idf16 = _idf_cosine_mat(16)
+
+    S_raw6 = torch.zeros(M, M, dtype=torch.float32)
+    S_lcs8 = torch.zeros(M, M, dtype=torch.float32)
+    sets6 = [set(seqs[m][-6:]) if bool(tail_valid[m].item()) else set() for m in range(M)]
+    seq8 = [seqs[m][-8:] if bool(tail_valid[m].item()) else [] for m in range(M)]
+    for i in range(M):
+        if not bool(tail_valid[i].item()):
+            continue
+        S_raw6[i, i] = 1.0
+        S_lcs8[i, i] = 1.0
+        for j in range(i + 1, M):
+            if not bool(tail_valid[j].item()):
+                continue
+            un = len(sets6[i] | sets6[j])
+            jac = (float(len(sets6[i] & sets6[j])) / float(un)) if un > 0 else 0.0
+            S_raw6[i, j] = jac
+            S_raw6[j, i] = jac
+            den = float(max(len(seq8[i]), len(seq8[j])))
+            if den > 0.0:
+                cs = _common_suffix_len(seq8[i], seq8[j])
+                lc = _longest_common_contiguous_subarray(seq8[i], seq8[j])
+                lcs_v = 0.5 * (float(cs) / den) + 0.5 * (float(lc) / den)
+            else:
+                lcs_v = 0.0
+            S_lcs8[i, j] = lcs_v
+            S_lcs8[j, i] = lcs_v
+
+    tail_feats = torch.zeros(M, D_TAIL_CONS, dtype=torch.float32)
+    mats = (S_idf6, S_idf16, S_raw6, S_lcs8)
+    for k_i, S in enumerate(mats):
+        l_max, l_top, l_mean = _agg_pairwise_sim(S, tail_valid, k_top)
+        z_mean = _safe_zscore(l_mean, tail_valid)
+        if draft_pos >= 0 and bool(tail_valid[draft_pos].item()):
+            draft_sim = torch.where(tail_valid, S[:, draft_pos], torch.zeros(M))
+            draft_sim[draft_pos] = 1.0
+        else:
+            draft_sim = torch.zeros(M, dtype=torch.float32)
+        base_c = k_i * 5
+        tail_feats[:, base_c + 0] = l_mean
+        tail_feats[:, base_c + 1] = l_max
+        tail_feats[:, base_c + 2] = l_top
+        tail_feats[:, base_c + 3] = z_mean
+        tail_feats[:, base_c + 4] = draft_sim
+
+    if M > 1:
+        for i in range(M):
+            if not bool(tail_valid[i].item()):
+                continue
+            g_mask = tail_valid & is_greedy
+            g_mask[i] = False
+            if bool(g_mask.any().item()):
+                tail_feats[i, 20] = S_idf6[i, g_mask].mean()
+                tail_feats[i, 21] = S_idf16[i, g_mask].mean()
+            s_mask = tail_valid & is_sample
+            s_mask[i] = False
+            if bool(s_mask.any().item()):
+                tail_feats[i, 22] = S_idf6[i, s_mask].mean()
+                tail_feats[i, 23] = S_idf16[i, s_mask].mean()
+
+    tail_pair_sims = torch.stack([S_idf6, S_idf16, S_raw6, S_lcs8], dim=-1)
+    tail_feats = torch.nan_to_num(tail_feats, nan=0.0, posinf=6.0, neginf=-6.0)
+    tail_pair_sims = torch.nan_to_num(tail_pair_sims, nan=0.0, posinf=1.0, neginf=-1.0)
+    return tail_feats, tail_pair_sims
 
 
 def _safe_zscore(v: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -257,6 +436,7 @@ def extract_selector_v2_features(
     max_tokens: int = 640,
     proprio_type_stats: Optional[Dict[str, torch.Tensor]] = None,
     emb_layers: Sequence[int] = DEFAULT_EMB_LAYERS,
+    tail_ids: Optional[Sequence[Optional[Sequence[int]]]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Extract permutation-equivariant, identity-aware Selector v2 features for a query's candidate set.
 
@@ -578,6 +758,12 @@ def extract_selector_v2_features(
     conflict[:, 12] = _safe_zscore(conflict[:, 1], valid_by_l[l_fin])
 
     cand_feats = torch.cat([cand_glob, layer_feats.reshape(M, S * D_PER_LAYER), conflict], dim=-1)
+    if tail_ids is not None:
+        tail_feats, tail_pair_sims = _compute_tail_token_consensus(
+            tail_ids, is_greedy, is_sample, draft_pos, k_top,
+        )
+        cand_feats = torch.cat([cand_feats, tail_feats], dim=-1)
+        pair_sims = torch.cat([pair_sims, tail_pair_sims], dim=-1)
     cand_feats = torch.nan_to_num(cand_feats, nan=0.0, posinf=6.0, neginf=-6.0)
     emb_last = torch.nan_to_num(emb_last, nan=0.0, posinf=0.0, neginf=0.0)
     emb_mean = torch.nan_to_num(emb_mean, nan=0.0, posinf=0.0, neginf=0.0)
@@ -664,6 +850,7 @@ class CrossAttnSelectorV2(nn.Module):
         d_emb_proj: int = 16,
         dropout: float = 0.15,
         use_embeddings: bool = True,
+        pair_sim_dim: Optional[int] = None,
     ):
         super().__init__()
         self.feat_dim = int(feat_dim)
@@ -674,6 +861,11 @@ class CrossAttnSelectorV2(nn.Module):
         self.d_emb_proj = int(d_emb_proj)
         self.dropout = float(dropout)
         self.use_embeddings = bool(use_embeddings)
+        self.pair_sim_dim = (
+            int(pair_sim_dim)
+            if pair_sim_dim is not None
+            else (2 * self.n_emb_layers if (self.use_embeddings and self.n_emb_layers > 0) else 0)
+        )
 
         self.register_buffer("feat_mu", torch.zeros(self.feat_dim, dtype=torch.float32))
         self.register_buffer("feat_sd", torch.ones(self.feat_dim, dtype=torch.float32))
@@ -698,13 +890,12 @@ class CrossAttnSelectorV2(nn.Module):
                 nn.Dropout(self.dropout),
             )
             self.emb_gate = nn.Parameter(torch.tensor(0.25))
-            edge_dim = 2 * self.n_emb_layers + 4
         else:
             self.last_proj = None
             self.mean_proj = None
             self.emb_mix = None
             self.emb_gate = None
-            edge_dim = 4
+        edge_dim = self.pair_sim_dim + 4
 
         self.in_ln = nn.LayerNorm(self.d_model)
         self.blocks = nn.ModuleList([
@@ -766,15 +957,26 @@ class CrossAttnSelectorV2(nn.Module):
         one_draft = ((cids == 0).unsqueeze(2) | (cids == 0).unsqueeze(1)).float()
         eye = torch.eye(M, device=cand_feats.device, dtype=torch.float32).unsqueeze(0).expand(B, M, M)
         edge_parts = [is_same_cid, both_greedy, one_draft, eye]
-        if self.use_embeddings and self.n_emb_layers > 0:
+        if self.pair_sim_dim > 0:
             if pair_sims is not None:
-                edge_parts.append(pair_sims.float())
-            elif emb_last is not None and emb_mean is not None:
+                ps_f = pair_sims.float()
+                if ps_f.shape[-1] == self.pair_sim_dim:
+                    edge_parts.append(ps_f)
+                elif ps_f.shape[-1] < self.pair_sim_dim:
+                    pad = torch.zeros(B, M, M, self.pair_sim_dim - ps_f.shape[-1], device=cand_feats.device, dtype=ps_f.dtype)
+                    edge_parts.append(torch.cat([ps_f, pad], dim=-1))
+                else:
+                    edge_parts.append(ps_f[..., : self.pair_sim_dim])
+            elif self.use_embeddings and self.n_emb_layers > 0 and emb_last is not None and emb_mean is not None:
                 s_l = torch.einsum("bmld,bnld->bmnl", emb_last.float(), emb_last.float())
                 s_m = torch.einsum("bmld,bnld->bmnl", emb_mean.float(), emb_mean.float())
-                edge_parts.extend([s_l, s_m])
+                ps_emb = torch.cat([s_l, s_m], dim=-1)
+                if ps_emb.shape[-1] < self.pair_sim_dim:
+                    pad = torch.zeros(B, M, M, self.pair_sim_dim - ps_emb.shape[-1], device=cand_feats.device, dtype=ps_emb.dtype)
+                    ps_emb = torch.cat([ps_emb, pad], dim=-1)
+                edge_parts.append(ps_emb[..., : self.pair_sim_dim])
             else:
-                edge_parts.append(torch.zeros(B, M, M, 2 * self.n_emb_layers, device=cand_feats.device))
+                edge_parts.append(torch.zeros(B, M, M, self.pair_sim_dim, device=cand_feats.device))
         edge_feats = torch.cat(
             [p.unsqueeze(-1) if p.dim() == 3 else p for p in edge_parts], dim=-1
         )
@@ -824,6 +1026,7 @@ class SelectorV2Bundle:
     delta_m3: float
     metadata: Dict[str, Any]
     extra_models: Tuple[CrossAttnSelectorV2, ...] = ()
+    use_tail_consensus: bool = False
 
     def to(self, device: Union[str, torch.device]) -> "SelectorV2Bundle":
         self.model.to(device)
@@ -905,15 +1108,21 @@ class SelectorV2Bundle:
         max_tokens: int = 640,
         use_margin: bool = True,
         delta_override: Optional[float] = None,
+        tail_ids: Optional[Sequence[Optional[Sequence[int]]]] = None,
     ) -> Tuple[int, int, torch.Tensor, torch.Tensor]:
         """Select a candidate for a single query.
 
         Returns `(chosen_pos, chosen_cand_id, adjusted_scores (M,), raw_scores (M,))`.
         """
+        tids_arg = (
+            (tail_ids if tail_ids is not None else [None] * len(cand_ids))
+            if self.use_tail_consensus
+            else None
+        )
         feats = extract_selector_v2_features(
             proprios, comp_list_by_layer, self.layers, self.manifold, cand_ids,
             ntoks=ntoks, max_tokens=max_tokens, proprio_type_stats=self.proprio_type_stats,
-            emb_layers=self.emb_layers,
+            emb_layers=self.emb_layers, tail_ids=tids_arg,
         )
         raw_scores = self._raw_logits(
             feats["cand_feats"],
@@ -969,6 +1178,7 @@ def save_selector_v2(
     delta_m3: float = 0.0,
     metadata: Optional[Dict[str, Any]] = None,
     extra_models: Sequence[CrossAttnSelectorV2] = (),
+    use_tail_consensus: bool = False,
 ) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -993,6 +1203,7 @@ def save_selector_v2(
             d_emb_proj=int(model.d_emb_proj),
             dropout=float(model.dropout),
             use_embeddings=bool(model.use_embeddings),
+            pair_sim_dim=int(model.pair_sim_dim),
         ),
         model_state=state_cpu,
         extra_model_states=extra_states,
@@ -1002,6 +1213,7 @@ def save_selector_v2(
         emb_layers=[int(x) for x in emb_layers],
         delta_m8=float(delta_m8),
         delta_m3=float(delta_m3),
+        use_tail_consensus=bool(use_tail_consensus),
         metadata=dict(metadata or {}),
     )
     torch.save(payload, p)
@@ -1034,4 +1246,5 @@ def load_selector_v2(path: Union[str, Path], device: str = "cpu") -> SelectorV2B
         delta_m3=float(ck["delta_m3"]),
         metadata=dict(ck.get("metadata", {})),
         extra_models=tuple(extras),
+        use_tail_consensus=bool(ck.get("use_tail_consensus", False)),
     )

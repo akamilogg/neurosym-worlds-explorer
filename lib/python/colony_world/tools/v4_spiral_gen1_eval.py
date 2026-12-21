@@ -56,6 +56,7 @@ from colony_world.v3.selector_v2 import (
     fit_proprio_type_stats,
     load_selector_v2,
     save_selector_v2,
+    strip_eos_tail,
 )
 
 N_EXP, N_SAMP, TEMP = 4, 3, 0.75
@@ -134,6 +135,7 @@ def phase_harvest_pool(args: argparse.Namespace, out_dir: Path) -> None:
             ok1 = [bool(x) for x in s1_fut.result()]
             s1 = dict(
                 max_tok=mt, ok=ok1, ntok=[len(g_o[i][0][0]) for i in range(Q)],
+                tail_ids=[strip_eos_tail(g_o[i][0][0], eos_id=im_end) for i in range(Q)],
                 comp_by_l={int(li): [c1[i][int(li)] for i in range(Q)] for li in LAYERS_7},
                 proprio=[g_pr[i][0] for i in range(Q)], ids=[str(it.get("id", "")) for it in items],
             )
@@ -179,6 +181,7 @@ def phase_harvest_pool(args: argparse.Namespace, out_dir: Path) -> None:
                         s2[i] = dict(
                             ok=[bool(r[3]) for r in rows],
                             ntok=[len(r[0][0][0]) for r in rows],
+                            tail_ids=[strip_eos_tail(r[0][0][0], eos_id=im_end) for r in rows],
                             comp_by_l={int(li): [c[int(li)] for c in cl] for li in LAYERS_7},
                             proprio=[r[2][0] for r in rows],
                             delib=False,
@@ -281,44 +284,62 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
     # ------------------------------------------------------------------
     # B1: Selector v2 Gen 1 (evo 80% only!)
     # ------------------------------------------------------------------
-    man_evo = fit_evo_passing_manifold(
-        {d: h_all[d]["s1"] for d in doms},
-        {d: h_all[d]["s2"] for d in doms},
-        evo_idx, layers=LAYERS_7, concept_dim=64, ridge_lam=5.0, include_s2_passing=False,
-    )
-    pts_evo = fit_proprio_type_stats(
-        {d: h_all[d]["s1"] for d in doms},
-        {d: h_all[d]["s2"] for d in doms},
-        evo_idx,
-    )
-
-    X8_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: list(range(8)))
-    X8_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: list(range(8)))
-    pairs = list(itertools.combinations(range(4), 2))
-    X3_evo_list = [
-        mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q, p=p: [0, 1 + p[0], 1 + p[1]])
-        for p in pairs
-    ]
-
-    Xd_e, Yok_e, V27_e = ceval._extract_stage1_matrix(h_all, doms, evo_idx, man_evo, pts_evo)
-    Xd_g, Yok_g, V27_g = ceval._extract_stage1_matrix(h_all, doms, gate_idx, man_evo, pts_evo)
-    evo_susp_mask = _ridge_suspect_mask(Xd_e.float(), Yok_e, target_rate=0.35)
-
-    n_ep_sel = 12 if args.limit and args.limit <= 16 else 36
-    full_models, lg_full_g, _, dm8_full, dm3_full = mv2._train_eval_crossattn(
-        X8_e, X8_g, X3_evo_list=X3_evo_list,
-        use_embeddings=True, w_util=0.0, m3_w=0.20, d_model=96, n_seeds_per_fold=1,
-        dropout=0.20, weight_decay=3e-2, n_epochs=n_ep_sel, evo_suspect_mask=evo_susp_mask,
-    )
+    use_tc = bool(getattr(args, "use_tail_consensus", False))
+    n_spf = max(1, int(getattr(args, "n_seeds_per_fold", 1)))
     sel_path = out_dir / "selector_v2.pt"
-    save_selector_v2(
-        sel_path, full_models[0], extra_models=full_models[1:],
-        manifold=man_evo, proprio_type_stats=pts_evo,
-        layers=LAYERS_7, emb_layers=DEFAULT_EMB_LAYERS,
-        delta_m8=dm8_full, delta_m3=dm3_full,
-        metadata=dict(evo_questions=Q_e, gate_questions=Q_g, domains=doms, zero_leakage="evo_80pct_only", ensemble_size=len(full_models)),
-    )
-    sel_bundle = load_selector_v2(sel_path, device="cpu")
+    reuse_sel = bool(getattr(args, "reuse_selector", False)) and sel_path.exists()
+
+    if reuse_sel:
+        sel_bundle = load_selector_v2(sel_path, device="cpu")
+        man_evo = sel_bundle.manifold
+        pts_evo = sel_bundle.proprio_type_stats
+        dm8_full = float(sel_bundle.delta_m8)
+        dm3_full = float(sel_bundle.delta_m3)
+        use_tc = bool(sel_bundle.use_tail_consensus)
+        X8_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: list(range(8)), use_tail_consensus=use_tc)
+        X8_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: list(range(8)), use_tail_consensus=use_tc)
+        Xd_e, Yok_e, V27_e = ceval._extract_stage1_matrix(h_all, doms, evo_idx, man_evo, pts_evo)
+        Xd_g, Yok_g, V27_g = ceval._extract_stage1_matrix(h_all, doms, gate_idx, man_evo, pts_evo)
+        _, _, lg_full_g = sel_bundle.predict_batch(X8_g[0], X8_g[1], X8_g[2], X8_g[4], X8_g[5], X8_g[3], use_margin=False)
+        print(f"  [fit_offline] reused {sel_path.name} (use_tc={use_tc}, dm8={dm8_full:.2f}, dm3={dm3_full:.2f})", flush=True)
+    else:
+        man_evo = fit_evo_passing_manifold(
+            {d: h_all[d]["s1"] for d in doms},
+            {d: h_all[d]["s2"] for d in doms},
+            evo_idx, layers=LAYERS_7, concept_dim=64, ridge_lam=5.0, include_s2_passing=False,
+        )
+        pts_evo = fit_proprio_type_stats(
+            {d: h_all[d]["s1"] for d in doms},
+            {d: h_all[d]["s2"] for d in doms},
+            evo_idx,
+        )
+        X8_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: list(range(8)), use_tail_consensus=use_tc)
+        X8_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: list(range(8)), use_tail_consensus=use_tc)
+        pairs = list(itertools.combinations(range(4), 2))
+        X3_evo_list = [
+            mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q, p=p: [0, 1 + p[0], 1 + p[1]], use_tail_consensus=use_tc)
+            for p in pairs
+        ]
+
+        Xd_e, Yok_e, V27_e = ceval._extract_stage1_matrix(h_all, doms, evo_idx, man_evo, pts_evo)
+        Xd_g, Yok_g, V27_g = ceval._extract_stage1_matrix(h_all, doms, gate_idx, man_evo, pts_evo)
+        evo_susp_mask = _ridge_suspect_mask(Xd_e.float(), Yok_e, target_rate=0.35)
+
+        n_ep_sel = 12 if args.limit and args.limit <= 16 else 36
+        full_models, lg_full_g, _, dm8_full, dm3_full = mv2._train_eval_crossattn(
+            X8_e, X8_g, X3_evo_list=X3_evo_list,
+            use_embeddings=True, w_util=0.0, m3_w=0.20, d_model=96, n_seeds_per_fold=n_spf,
+            dropout=0.20, weight_decay=3e-2, n_epochs=n_ep_sel, evo_suspect_mask=evo_susp_mask,
+        )
+        save_selector_v2(
+            sel_path, full_models[0], extra_models=full_models[1:],
+            manifold=man_evo, proprio_type_stats=pts_evo,
+            layers=LAYERS_7, emb_layers=DEFAULT_EMB_LAYERS,
+            delta_m8=dm8_full, delta_m3=dm3_full,
+            use_tail_consensus=use_tc,
+            metadata=dict(evo_questions=Q_e, gate_questions=Q_g, domains=doms, zero_leakage="evo_80pct_only", ensemble_size=len(full_models), use_tail_consensus=use_tc, n_seeds_per_fold=n_spf),
+        )
+        sel_bundle = load_selector_v2(sel_path, device="cpu")
     res_sel_raw = mv2._eval_selection(lg_full_g, X8_g[6], X8_g[4], delta=0.0)
     res_sel_cal = mv2._eval_selection(lg_full_g, X8_g[6], X8_g[4], delta=dm8_full)
 
@@ -338,15 +359,19 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
     c1536_14_tr = h_all["C"]["X_mtp2"][c_tr_idx, 0:d_m].float()
     c1536_18_tr = h_all["C"]["X_mtp2"][c_tr_idx, 5 * d_m:6 * d_m].float()
 
-    guard = Ley18SilenceGuard.fit_from_vectors(
-        vecs_96_l14=c96_14_tr, vecs_96_l18=c96_18_tr,
-        vecs_1536_l14=c1536_14_tr, vecs_1536_l18=c1536_18_tr,
-        margin=DEFAULT_LEY18_MARGIN, use_eos_in_6=False,
-        source_bundle=str(args.mole_bundle),
-        metadata=dict(c_train_n=len(c_tr_idx), c_test_n=len(c_te_idx)),
-    )
     guard_path = out_dir / "ley18_guard.pt"
-    guard.save(guard_path)
+    if reuse_sel and guard_path.exists():
+        guard = Ley18SilenceGuard.load(guard_path)
+        print(f"  [fit_offline] reused {guard_path.name}", flush=True)
+    else:
+        guard = Ley18SilenceGuard.fit_from_vectors(
+            vecs_96_l14=c96_14_tr, vecs_96_l18=c96_18_tr,
+            vecs_1536_l14=c1536_14_tr, vecs_1536_l18=c1536_18_tr,
+            margin=DEFAULT_LEY18_MARGIN, use_eos_in_6=False,
+            source_bundle=str(args.mole_bundle),
+            metadata=dict(c_train_n=len(c_tr_idx), c_test_n=len(c_te_idx)),
+        )
+        guard.save(guard_path)
 
     c_te_sil_96 = sum(
         guard.check_compressed({14: h_all["C"]["s1"]["comp_by_l"][14][i], 18: h_all["C"]["s1"]["comp_by_l"][18][i]}, h_all["C"]["s1"]["proprio"][i])[0]
@@ -400,10 +425,10 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
     t2_g = torch.topk(Ph_g[:, 1:], k=2, dim=-1).indices
 
     # Extract M=3 & M=2 subsets for cascade calibration
-    X3_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_e[q, 0]), 1 + int(t2_e[q, 1])])
-    X3_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_g[q, 0]), 1 + int(t2_g[q, 1])])
-    X2_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_e[q, 0])])
-    X2_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_g[q, 0])])
+    X3_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_e[q, 0]), 1 + int(t2_e[q, 1])], use_tail_consensus=use_tc)
+    X3_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_g[q, 0]), 1 + int(t2_g[q, 1])], use_tail_consensus=use_tc)
+    X2_e = mv2._extract_v2_dataset(h_all, doms, evo_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_e[q, 0])], use_tail_consensus=use_tc)
+    X2_g = mv2._extract_v2_dataset(h_all, doms, gate_idx, man_evo, pts_evo, lambda q: [0, 1 + int(t2_g[q, 0])], use_tail_consensus=use_tc)
 
     # ------------------------------------------------------------------
     # B3: Organ 1A v2 + Cascade Retina v2 calibration (evo 80% only!)
@@ -417,18 +442,20 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
     organ1a_models, oof_risk_e = ceval._train_organ1a_cv(Xd_e, y_resc_e, y_fail_e, epochs=n_ep_1a, seed=42)
 
     sel_models = (sel_bundle.model, *sel_bundle.extra_models)
+    n_spf_eff = max(1, len(sel_models) // 5)
     oof_lg8 = torch.zeros(Q_e, 8)
     oof_lg3 = torch.zeros(Q_e, 3)
     oof_lg2 = torch.zeros(Q_e, 2)
     with torch.no_grad():
-        for fold, m in enumerate(sel_models):
+        for m_idx, m in enumerate(sel_models):
+            fold = m_idx // n_spf_eff
             m.eval()
             va_m = torch.tensor([(i % 5) == fold for i in range(Q_e)], dtype=torch.bool)
             if not bool(va_m.any().item()):
                 continue
-            oof_lg8[va_m] = m(X8_e[0][va_m], X8_e[1][va_m], X8_e[2][va_m], X8_e[4][va_m], X8_e[5][va_m], X8_e[3][va_m])
-            oof_lg3[va_m] = m(X3_e[0][va_m], X3_e[1][va_m], X3_e[2][va_m], X3_e[4][va_m], X3_e[5][va_m], X3_e[3][va_m])
-            oof_lg2[va_m] = m(X2_e[0][va_m], X2_e[1][va_m], X2_e[2][va_m], X2_e[4][va_m], X2_e[5][va_m], X2_e[3][va_m])
+            oof_lg8[va_m] += m(X8_e[0][va_m], X8_e[1][va_m], X8_e[2][va_m], X8_e[4][va_m], X8_e[5][va_m], X8_e[3][va_m]) / float(n_spf_eff)
+            oof_lg3[va_m] += m(X3_e[0][va_m], X3_e[1][va_m], X3_e[2][va_m], X3_e[4][va_m], X3_e[5][va_m], X3_e[3][va_m]) / float(n_spf_eff)
+            oof_lg2[va_m] += m(X2_e[0][va_m], X2_e[1][va_m], X2_e[2][va_m], X2_e[4][va_m], X2_e[5][va_m], X2_e[3][va_m]) / float(n_spf_eff)
 
     adj8_e = apply_draft_margin(oof_lg8, X8_e[4], delta_m8=sel_bundle.delta_m8, delta_m3=sel_bundle.delta_m3)
     adj3_e = apply_draft_margin(oof_lg3, X3_e[4], delta_m8=sel_bundle.delta_m8, delta_m3=sel_bundle.delta_m3)
@@ -441,17 +468,25 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
     cos12_e = (V27_e[torch.arange(Q_e), 1 + t2_e[:, 0]] * V27_e[torch.arange(Q_e), 1 + t2_e[:, 1]]).sum(dim=-1)
     cos12_g = (V27_g[torch.arange(Q_g), 1 + t2_g[:, 0]] * V27_g[torch.arange(Q_g), 1 + t2_g[:, 1]]).sum(dim=-1)
 
+    min_tag = float(getattr(args, "min_tau_agree", 0.85))
+    max_mg = float(getattr(args, "max_mean_gens", 3.6))
+    calib_obj = str(getattr(args, "calib_obj", "u3_net"))
+    tag_grid = tuple(x for x in (0.85, 0.90, 0.92, 0.95, 0.98) if x >= min_tag - 1e-6) or (0.95,)
     best_calib = None
-    for qg in (0.50, 0.55, 0.60, 0.65):
-        for qr in (0.80, 0.85, 0.90):
+    for qg in (0.45, 0.50, 0.55, 0.60, 0.65):
+        for qr in (0.75, 0.80, 0.85, 0.90):
             if qr <= qg:
                 continue
             tg = float(torch.quantile(oof_risk_e, qg).item())
             tr_ = float(torch.quantile(oof_risk_e, qr).item())
-            for tag in (0.85, 0.90, 0.95, 0.98):
+            for tag in tag_grid:
                 r_evo = ceval._sim_cascade(oof_risk_e, cos12_e, Yok_e, X3_e[6], adj8_e, adj3_e, tau_green=tg, tau_red=tr_, tau_agree=tag)
-                if r_evo["mean_gens"] <= 3.6:
-                    obj = float(r_evo["u3"]) + 0.5 * float(r_evo["net"])
+                if r_evo["mean_gens"] <= max_mg:
+                    obj = (
+                        float(r_evo["net"]) + 1e-3 * float(r_evo["u3"])
+                        if calib_obj == "net"
+                        else float(r_evo["u3"]) + 0.5 * float(r_evo["net"])
+                    )
                     if best_calib is None or obj > best_calib[0]:
                         best_calib = (obj, qg, qr, tag, tg, tr_, r_evo)
     assert best_calib is not None
@@ -462,7 +497,7 @@ def phase_fit_offline(args: argparse.Namespace, out_dir: Path) -> None:
         proprio_type_stats=sel_bundle.proprio_type_stats, layers=LAYERS_7,
         tau_green=tau_green, tau_red=tau_red, tau_agree=best_tau_agree,
         mu_27=sel_bundle.manifold[27]["mu"],
-        metadata=dict(evo_questions=Q_e, gate_questions=Q_g, calibration_quantiles=dict(qg=best_qg, qr=best_qr, tau_agree=best_tau_agree), zero_leakage="evo_80pct_only"),
+        metadata=dict(evo_questions=Q_e, gate_questions=Q_g, calibration_quantiles=dict(qg=best_qg, qr=best_qr, tau_agree=best_tau_agree, max_mean_gens=max_mg, calib_obj=calib_obj), zero_leakage="evo_80pct_only"),
     )
     casc_path = out_dir / "cascade_v2.pt"
     cascade.save(casc_path)
@@ -744,6 +779,12 @@ def main() -> None:
     ap.add_argument("--runs-dir", default=str(ROOT / "runs"))
     ap.add_argument("--out-dir", default=str(ROOT / "runs" / "v4-spiral-gen1" / "eval_opt1_460"))
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--min-tau-agree", type=float, default=0.85)
+    ap.add_argument("--max-mean-gens", type=float, default=3.6)
+    ap.add_argument("--calib-obj", choices=["u3_net", "net"], default="u3_net")
+    ap.add_argument("--reuse-selector", action="store_true")
+    ap.add_argument("--use-tail-consensus", action="store_true")
+    ap.add_argument("--n-seeds-per-fold", type=int, default=1)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()

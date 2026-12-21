@@ -365,6 +365,28 @@ def phase_prep_data(args, out_dir: Path) -> None:
                 unrescued_feats_l.extend(dom_unr_feats_l)
                 unrescued_doms.extend(dom_unr_doms)
                 print(f"    [Fresh {dname:14s}] Q={len(items):4d} | pass={len(pass_is):4d} | resc={n_r:3d} | unr={n_u:3d}", flush=True)
+
+            extra_rp = Path(args.extra_rescued_pt) if getattr(args, "extra_rescued_pt", "") else None
+            if extra_rp is not None and extra_rp.exists():
+                ep_obj = torch.load(extra_rp, map_location="cpu", weights_only=False)
+                ep_pairs = list(ep_obj["pairs"] if isinstance(ep_obj, dict) and "pairs" in ep_obj else ep_obj)
+                seen_p = {tuple(ex["prompt_ids"]) for ex in dpo_pairs}
+                new_ep = [ex for ex in ep_pairs if tuple(ex["prompt_ids"]) not in seen_p]
+                if new_ep:
+                    eng.enable_concept_tap(tap_layers, chunk_size=CHUNK_SIZE, capture_prompt_end=True)
+                    x_ep = _capture_mtp2_features_for_prompt_ids(
+                        eng, [ex["prompt_ids"] for ex in new_ep], tap_layers=tap_layers, d_model=d_model, eos_id=eos_id,
+                    )
+                    eng.disable_concept_tap()
+                    for j_ep, ex in enumerate(new_ep):
+                        dpo_pairs.append(dict(
+                            domain=ex["domain"], prompt_ids=ex["prompt_ids"],
+                            chosen_ids=ex["chosen_ids"], rejected_ids=ex["rejected_ids"],
+                            lcp=int(ex.get("lcp", _lcp_len(ex["chosen_ids"], ex["rejected_ids"]))),
+                        ))
+                        x_resc_l.append(x_ep[j_ep])
+                    print(f"    [Extra hinted rescues] added {len(new_ep)} / {len(ep_pairs)} from {extra_rp.name}", flush=True)
+
             x_resc = torch.stack(x_resc_l, dim=0).contiguous()
             x_pass = torch.stack(x_pass_l, dim=0).contiguous()
             x_unr = torch.stack(unrescued_feats_l, dim=0).contiguous()
@@ -897,6 +919,7 @@ def main():
     ap.add_argument("--vllm-max-seqs", type=int, default=128)
     ap.add_argument("--vllm-quantization", default=None)
     ap.add_argument("--use-scaled-specs", action="store_true", help="prep_data: use SCALED_TRAIN_SPECS for fresh harvest")
+    ap.add_argument("--extra-rescued-pt", default="", help="prep_data: optional hinted_rescues.pt merged into RESCUED")
     ap.add_argument("--gpu-mem-headroom-gb", type=float, default=0.35, help="vLLM WDDM headroom in GiB")
     ap.add_argument("--load-in-4bit", action="store_true")
     ap.add_argument("--trust-remote-code", action="store_true")
