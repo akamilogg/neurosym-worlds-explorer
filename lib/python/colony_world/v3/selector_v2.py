@@ -32,6 +32,27 @@ from .mobile_colony import fit_multilayer_passing_manifold
 
 LAYERS_7: List[int] = [4, 8, 12, 14, 18, 22, 27]
 DEFAULT_EMB_LAYERS: Tuple[int, ...] = (14, 18, 22, 27)
+
+
+def relative_layers_7(num_layers: int) -> List[int]:
+    """Map 7 canonical relative depth fractions to strictly increasing layer indices for any depth `L`."""
+    L = int(num_layers)
+    if L <= 0:
+        raise ValueError(f"num_layers must be > 0, got {num_layers}")
+    if L == 28:
+        return list(LAYERS_7)
+    if L <= 7:
+        return list(range(L))
+    fracs = (0.148, 0.296, 0.444, 0.519, 0.667, 0.815, 1.0)
+    last = L - 1
+    out: List[int] = []
+    for f in fracs:
+        idx = int(round(f * last))
+        idx = max(0, min(last, idx))
+        if out and idx <= out[-1]:
+            idx = min(last, out[-1] + 1)
+        out.append(idx)
+    return out
 NUM_CANONICAL_CANDIDATES: int = 8
 CAND_DRAFT: int = 0
 CAND_EXPERTS: Tuple[int, ...] = (1, 2, 3, 4)

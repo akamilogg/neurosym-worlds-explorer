@@ -340,27 +340,73 @@ def _locate_decoder_layers(model: nn.Module) -> nn.ModuleList:
 
 
 def infer_host_dimensions(model: nn.Module) -> Tuple[int, int, int]:
-    """Inspect `(L, H, d_model)` directly from any HF or vLLM decoder model."""
+    """Inspect `(L, H, d_model)` directly from any HF or vLLM decoder model (Dense, MoE, or Hybrid Mamba-2)."""
     layers = _locate_decoder_layers(model)
     L = len(layers)
-    mlp0 = layers[0].mlp
-    dp = mlp0.down_proj._inner if isinstance(mlp0.down_proj, ColonyDownProjWrapper) else mlp0.down_proj
-    if hasattr(dp, "in_features") and hasattr(dp, "out_features"):
-        H, d_model = int(dp.in_features), int(dp.out_features)
-    elif hasattr(dp, "input_size") and hasattr(dp, "output_size"):
-        # vLLM RowParallelLinear exposes global input_size / output_size!
-        H, d_model = int(dp.input_size), int(dp.output_size)
-    elif hasattr(dp, "weight"):
-        d_model, H = int(dp.weight.shape[0]), int(dp.weight.shape[1])
-    else:
+    l0 = layers[0]
+    mlp0 = getattr(l0, "mlp", None)
+    if mlp0 is not None and hasattr(mlp0, "down_proj"):
+        dp = mlp0.down_proj._inner if isinstance(mlp0.down_proj, ColonyDownProjWrapper) else mlp0.down_proj
+        if hasattr(dp, "in_features") and hasattr(dp, "out_features"):
+            return (L, int(dp.in_features), int(dp.out_features))
+        if hasattr(dp, "input_size") and hasattr(dp, "output_size"):
+            return (L, int(dp.input_size), int(dp.output_size))
+        if hasattr(dp, "weight"):
+            return (L, int(dp.weight.shape[1]), int(dp.weight.shape[0]))
         raise AttributeError(f"Cannot infer (H, d_model) from down_proj of type {type(dp).__name__}")
-    return (L, H, d_model)
+
+    # Fallback for MoE / Hybrid Mamba-2 layers (no dense `mlp.down_proj`)
+    d_model = None
+    H = None
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "hidden_size", None):
+        d_model = int(cfg.hidden_size)
+    if cfg is not None:
+        if getattr(cfg, "intermediate_size", None):
+            H = int(cfg.intermediate_size)
+        elif getattr(cfg, "shared_intermediate_size", None):
+            H = int(cfg.shared_intermediate_size)
+
+    for probe_layer in layers[:min(L, 8)]:
+        s_mlp = getattr(probe_layer, "shared_mlp", None)
+        if s_mlp is not None:
+            out_l = getattr(s_mlp, "output_linear", None)
+            if out_l is not None:
+                if hasattr(out_l, "input_size") and hasattr(out_l, "output_size"):
+                    H = H or int(out_l.input_size)
+                    d_model = d_model or int(out_l.output_size)
+                elif hasattr(out_l, "in_features") and hasattr(out_l, "out_features"):
+                    H = H or int(out_l.in_features)
+                    d_model = d_model or int(out_l.out_features)
+        moe = getattr(probe_layer, "block_sparse_moe", None)
+        if d_model is None and moe is not None and hasattr(moe, "gate"):
+            g = moe.gate
+            if hasattr(g, "input_size"):
+                d_model = int(g.input_size)
+            elif hasattr(g, "in_features"):
+                d_model = int(g.in_features)
+            elif hasattr(g, "weight"):
+                d_model = int(g.weight.shape[1])
+        mamba = getattr(probe_layer, "mamba", None)
+        if d_model is None and mamba is not None and hasattr(mamba, "out_proj"):
+            op = mamba.out_proj
+            if hasattr(op, "output_size"):
+                d_model = int(op.output_size)
+            elif hasattr(op, "out_features"):
+                d_model = int(op.out_features)
+        if d_model is not None and H is not None:
+            break
+
+    if d_model is None:
+        raise AttributeError(f"Cannot infer d_model from model of type {type(model).__name__}")
+    return (L, int(H or d_model), int(d_model))
 
 
 def patch_model_for_colonies(model: nn.Module) -> List[Any]:
-    """Idempotently wrap `mlp.down_proj` and register pre-layer PCA hooks on all decoder layers.
+    """Idempotently wrap `mlp.down_proj` (when present) and register pre-layer + optional Mamba/MoE tap hooks.
 
-    Safe to call on both HuggingFace models and vLLM models. Reversible via `unpatch_model_for_colonies(model)`.
+    Safe to call on HuggingFace models and vLLM Dense, MoE, or Hybrid Mamba-2+MoE models.
+    Reversible via `unpatch_model_for_colonies(model)`.
     """
     if getattr(model, "_colony_patched", False):
         return getattr(model, "_colony_pre_handles", [])
@@ -368,14 +414,15 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
     layers = _locate_decoder_layers(model)
     handles: List[Any] = []
     for li, layer in enumerate(layers):
-        if not isinstance(layer.mlp.down_proj, ColonyDownProjWrapper):
-            layer.mlp.down_proj = ColonyDownProjWrapper(layer.mlp.down_proj, li)
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and hasattr(mlp, "down_proj") and not isinstance(mlp.down_proj, ColonyDownProjWrapper):
+            mlp.down_proj = ColonyDownProjWrapper(mlp.down_proj, li)
 
-        def _pre_hook(module, inputs, layer_i=li):
+        def _pre_hook(module, inputs, kwargs, layer_i=li):
             ctx = get_active_colony_context()
             if ctx is None:
                 return None
-            h_in = _extract_layer_hidden(inputs)
+            h_in = _extract_layer_hidden(inputs, kwargs)
             if h_in is None:
                 return None
             if layer_i == 0:
@@ -383,8 +430,20 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
             tap = GLOBAL_VLLM_BRIDGE.concept_tap
             if tap is not None and layer_i in tap.layer_set and ctx.meta is not None:
                 tap.record(ctx.meta, h_in.reshape(-1, h_in.shape[-1]), layer_i=layer_i)
+            steerer = GLOBAL_VLLM_BRIDGE.concept_steerer
+            steered_ret = None
+            if steerer is not None and layer_i == steerer.layer_idx and ctx.meta is not None:
+                h_steered = steerer.maybe_steer(ctx.meta, h_in)
+                if h_steered is not None:
+                    h_in = h_steered
+                    if isinstance(kwargs, dict) and "hidden_states" in kwargs:
+                        nk = dict(kwargs)
+                        nk["hidden_states"] = h_steered
+                        steered_ret = (inputs, nk)
+                    elif inputs:
+                        steered_ret = ((h_steered,) + tuple(inputs[1:]), kwargs)
             if not ctx.colony_groups:
-                return None
+                return steered_ret
             h_flat = h_in.reshape(-1, h_in.shape[-1])
             sf = ctx._single_full_group
             if sf is not None:
@@ -406,7 +465,76 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
                     op.on_layer_pre(layer_i, h_sub, scratch)
             return None
 
-        handles.append(layer.register_forward_pre_hook(_pre_hook))
+        handles.append(layer.register_forward_pre_hook(_pre_hook, with_kwargs=True))
+
+        # Opt-in Mamba-2 live SSM state tap (zero-cost no-op when `mamba_tap` is None)
+        mamba_mod = getattr(layer, "mamba", None)
+        if mamba_mod is not None:
+            def _mamba_hook(module, _inputs, _outputs, layer_i=li):
+                mtap = GLOBAL_VLLM_BRIDGE.mamba_tap
+                if mtap is None or layer_i not in mtap.layer_set:
+                    return None
+                ctx = get_active_colony_context()
+                if ctx is None or ctx.meta is None:
+                    return None
+                try:
+                    kv_cache = getattr(module, "kv_cache", None)
+                    if kv_cache is None:
+                        return None
+                    try:
+                        from vllm.forward_context import get_forward_context
+                        fc = get_forward_context()
+                    except Exception:
+                        return None
+                    if fc is None or fc.attn_metadata is None:
+                        return None
+                    am_all = fc.attn_metadata
+                    prefix = getattr(module, "prefix", "")
+                    am = am_all.get(prefix) if isinstance(am_all, dict) else am_all
+                    if am is None:
+                        return None
+                    ve = getattr(fc, "virtual_engine", 0)
+                    cache_pair = kv_cache[ve] if isinstance(kv_cache, (list, tuple)) and len(kv_cache) > ve and isinstance(kv_cache[ve], (list, tuple)) else kv_cache
+                    if not isinstance(cache_pair, (list, tuple)) or len(cache_pair) < 2:
+                        return None
+                    ssm_state = cache_pair[1]
+                    if ssm_state is None or ssm_state.numel() == 0:
+                        return None
+                    state_indices = getattr(am, "state_indices_tensor", None)
+                    if state_indices is None or state_indices.numel() == 0:
+                        return None
+                    num_dec = int(getattr(am, "num_decode_tokens", 0))
+                    num_pf = int(getattr(am, "num_prefills", 0))
+                    mtap.record_step(
+                        ctx.meta, ssm_state, state_indices,
+                        num_decodes=num_dec, num_prefills=num_pf, layer_i=layer_i,
+                    )
+                except Exception as e:
+                    if not getattr(mtap, "_warned_err", False):
+                        mtap._warned_err = True
+                        log.warning("colony_serving: MambaStateTap hook error at L%d: %s", layer_i, e)
+                return None
+
+            handles.append(mamba_mod.register_forward_hook(_mamba_hook))
+
+        # Opt-in MoE router gate tap (zero-cost no-op when `moe_tap` is None)
+        moe_mod = getattr(layer, "block_sparse_moe", None)
+        gate_mod = getattr(moe_mod, "gate", None) if moe_mod is not None else None
+        if gate_mod is not None:
+            def _moe_gate_hook(_module, _inputs, outputs, layer_i=li):
+                rtap = GLOBAL_VLLM_BRIDGE.moe_tap
+                if rtap is None or layer_i not in rtap.layer_set:
+                    return None
+                ctx = get_active_colony_context()
+                if ctx is None or ctx.meta is None:
+                    return None
+                logits = outputs[0] if isinstance(outputs, tuple) else outputs
+                if logits is None or not torch.is_tensor(logits):
+                    return None
+                rtap.record(ctx.meta, logits, layer_i=layer_i)
+                return None
+
+            handles.append(gate_mod.register_forward_hook(_moe_gate_hook))
 
     model._colony_patched = True
     model._colony_pre_handles = handles
@@ -414,13 +542,14 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
 
 
 def unpatch_model_for_colonies(model: nn.Module) -> None:
-    """Restore original `mlp.down_proj` modules and remove pre-layer hooks cleanly."""
+    """Restore original `mlp.down_proj` modules and remove pre-layer/Mamba/MoE hooks cleanly."""
     if not getattr(model, "_colony_patched", False):
         return
     layers = _locate_decoder_layers(model)
     for layer in layers:
-        if isinstance(layer.mlp.down_proj, ColonyDownProjWrapper):
-            layer.mlp.down_proj = layer.mlp.down_proj._inner
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and isinstance(getattr(mlp, "down_proj", None), ColonyDownProjWrapper):
+            mlp.down_proj = mlp.down_proj._inner
     for h in getattr(model, "_colony_pre_handles", []):
         h.remove()
     model._colony_pre_handles = []
@@ -1443,6 +1572,494 @@ class ConceptTap:
         self._acc = self._pools[self.layer_idx]["chunks"]
 
 
+class MambaStateTap:
+    """Opt-in read-only tap capturing compact live Mamba-2 SSM state summaries (`S_t`) per request.
+
+    Disabled (`None`) by default (zero overhead). On each forward step of a hooked Mamba-2 layer,
+    reads `ssm_state[slot]` of shape `(H_m, d_head, d_state)` directly on GPU and extracts:
+      - `head_norms` `(H_m,)`: per-head Frobenius norm
+      - `state_chan` `(d_state,)`: unit-normalized mean over `(head, d_head)`
+      - `state_hdim` `(d_head,)`: unit-normalized mean over `(head, d_state)`
+      - `state_dyn` `(6,)`: `[log1p(total_norm), head_entropy, max_head_frac, delta_head_rel, cos_chan_prev, cos_hdim_prev]`
+    """
+
+    def __init__(self, layer_indices: Union[int, Sequence[int]], chunk_size: int = 6):
+        if isinstance(layer_indices, (list, tuple, set)):
+            self.layer_indices = [int(x) for x in layer_indices]
+        else:
+            self.layer_indices = [int(layer_indices)]
+        self.layer_set = set(self.layer_indices)
+        self.chunk_size = max(1, int(chunk_size))
+        self._warned_err = False
+        self._pools: Dict[int, Dict[str, Any]] = {li: self._new_state() for li in self.layer_indices}
+
+    def _new_state(self) -> Dict[str, Any]:
+        return dict(
+            prompt_end={},
+            prev={},
+            rem={},
+            chunks={},
+            final={},
+        )
+
+    @staticmethod
+    def _summarize_slots(ssm_state: torch.Tensor, slots: List[int]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized GPU summary over a list of slot indices -> CPU float32 tensors."""
+        if not slots:
+            return (
+                torch.zeros(0, 0),
+                torch.zeros(0, 0),
+                torch.zeros(0, 0),
+                torch.zeros(0, 3),
+            )
+        idx = torch.tensor(slots, dtype=torch.long, device=ssm_state.device)
+        S = ssm_state.index_select(0, idx).float()  # (B, H_m, d_head, d_state)
+        hnorm = torch.linalg.vector_norm(S, dim=(2, 3))  # (B, H_m)
+        s_chan = torch.nn.functional.normalize(S.mean(dim=(1, 2)), dim=-1)  # (B, d_state)
+        s_hdim = torch.nn.functional.normalize(S.mean(dim=(1, 3)), dim=-1)  # (B, d_head)
+        tot_n = torch.linalg.vector_norm(hnorm, dim=-1)  # (B,)
+        h_sum = hnorm.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        hp = (hnorm / h_sum).clamp_min(1e-12)
+        h_ent = -(hp * torch.log(hp)).sum(dim=-1)
+        h_max = hp.max(dim=-1).values
+        base3 = torch.stack([torch.log1p(tot_n.clamp_min(0.0)), h_ent, h_max], dim=-1)
+        return (
+            hnorm.detach().cpu(),
+            s_chan.detach().cpu(),
+            s_hdim.detach().cpu(),
+            base3.detach().cpu(),
+        )
+
+    @staticmethod
+    def _resolve_slot(state_indices: torch.Tensor, row_i: int) -> int:
+        if state_indices.dim() == 1:
+            return int(state_indices[row_i].item())
+        return int(state_indices[row_i, -1].item())
+
+    def record_step(
+        self,
+        meta: ColonyBatchMetadata,
+        ssm_state: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        num_decodes: int = 0,
+        num_prefills: int = 0,
+        layer_i: Optional[int] = None,
+    ) -> None:
+        li = self.layer_indices[0] if layer_i is None else int(layer_i)
+        st = self._pools.get(li)
+        if st is None or ssm_state.dim() != 4:
+            return
+        max_s = int(ssm_state.shape[0])
+        n_si = int(state_indices.shape[0])
+        rids = meta.token_req_ids
+
+        # Collect valid decode requests & slots
+        dec_rids: List[str] = []
+        dec_slots: List[int] = []
+        n_dec = min(int(num_decodes), len(rids), n_si)
+        for k in range(n_dec):
+            rid = rids[k]
+            if rid == "__pad__":
+                continue
+            sl = self._resolve_slot(state_indices, k)
+            if 0 <= sl < max_s:
+                dec_rids.append(rid)
+                dec_slots.append(sl)
+
+        # Collect valid prefill requests & slots (end-of-prompt snapshots)
+        pf_rids: List[str] = []
+        pf_slots: List[int] = []
+        if num_prefills > 0 and n_si > num_decodes:
+            seen_pf: List[str] = []
+            prev_r = None
+            for t in range(num_decodes, len(rids)):
+                r = rids[t]
+                if r == "__pad__":
+                    continue
+                if r != prev_r:
+                    seen_pf.append(r)
+                    prev_r = r
+            for p_i, rid in enumerate(seen_pf[: int(num_prefills)]):
+                si_row = num_decodes + p_i
+                if si_row >= n_si:
+                    break
+                sl = self._resolve_slot(state_indices, si_row)
+                if 0 <= sl < max_s:
+                    pf_rids.append(rid)
+                    pf_slots.append(sl)
+
+        all_slots = dec_slots + pf_slots
+        if not all_slots:
+            return
+        hn_all, sc_all, sh_all, b3_all = self._summarize_slots(ssm_state, all_slots)
+        n_d = len(dec_rids)
+
+        # Record prefill prompt-end snapshots
+        for j, rid in enumerate(pf_rids):
+            idx = n_d + j
+            hn, sc, sh, b3 = hn_all[idx], sc_all[idx], sh_all[idx], b3_all[idx]
+            dyn6 = torch.cat([b3, torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32)], dim=0)
+            st["prompt_end"][rid] = (hn.half(), sc.half(), sh.half(), dyn6.half())
+            st["prev"][rid] = (hn, sc, sh)
+
+        # Record decode steps + dynamic deltas + chunk pooling
+        cs = self.chunk_size
+        for j, rid in enumerate(dec_rids):
+            hn, sc, sh, b3 = hn_all[j], sc_all[j], sh_all[j], b3_all[j]
+            prev = st["prev"].get(rid)
+            if prev is not None:
+                p_hn, p_sc, p_sh = prev
+                d_rel = float(torch.linalg.vector_norm(hn - p_hn).item() / max(1e-6, float(torch.linalg.vector_norm(p_hn).item())))
+                c_sc = float((sc * p_sc).sum().item())
+                c_sh = float((sh * p_sh).sum().item())
+            else:
+                d_rel, c_sc, c_sh = 0.0, 1.0, 1.0
+            dyn6 = torch.cat([b3, torch.tensor([d_rel, c_sc, c_sh], dtype=torch.float32)], dim=0)
+            st["prev"][rid] = (hn, sc, sh)
+            st["final"][rid] = (hn.half(), sc.half(), sh.half(), dyn6.half())
+
+            rem = st["rem"].get(rid)
+            if rem is None:
+                st["rem"][rid] = [hn.clone(), sc.clone(), sh.clone(), dyn6.clone(), 1]
+            else:
+                rem[0].add_(hn)
+                rem[1].add_(sc)
+                rem[2].add_(sh)
+                rem[3].add_(dyn6)
+                rem[4] += 1
+            if st["rem"][rid][4] >= cs:
+                acc = st["rem"].pop(rid)
+                inv = 1.0 / float(acc[4])
+                c_hn = (acc[0] * inv).half()
+                c_sc = torch.nn.functional.normalize(acc[1] * inv, dim=-1).half()
+                c_sh = torch.nn.functional.normalize(acc[2] * inv, dim=-1).half()
+                c_dy = (acc[3] * inv).half()
+                st["chunks"].setdefault(rid, []).append((c_hn, c_sc, c_sh, c_dy))
+
+    def _pop_layer(self, st: Dict[str, Any], rids: Sequence[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
+        all_keys = (
+            set(st["prev"].keys())
+            | set(st["prompt_end"].keys())
+            | set(st["final"].keys())
+            | set(st["chunks"].keys())
+            | set(st["rem"].keys())
+        )
+        by_base: Dict[str, str] = {}
+        for k in all_keys:
+            by_base[k] = k
+            if "-" in k:
+                by_base[k.rsplit("-", 1)[0]] = k
+        for rid in rids:
+            r = str(rid)
+            fk = by_base.get(r, r)
+            st["prev"].pop(fk, None)
+            pe = st["prompt_end"].pop(fk, None)
+            fin = st["final"].pop(fk, None)
+            ch = st["chunks"].pop(fk, [])
+            rem = st["rem"].pop(fk, None)
+            if rem is not None and rem[4] > 0:
+                inv = 1.0 / float(rem[4])
+                c_hn = (rem[0] * inv).half()
+                c_sc = torch.nn.functional.normalize(rem[1] * inv, dim=-1).half()
+                c_sh = torch.nn.functional.normalize(rem[2] * inv, dim=-1).half()
+                c_dy = (rem[3] * inv).half()
+                ch.append((c_hn, c_sc, c_sh, c_dy))
+            if pe is None and fin is None and not ch:
+                out[r] = None
+                continue
+            entry: Dict[str, Any] = dict(prompt_end=pe, final=fin)
+            if ch:
+                entry["beat_head_norms"] = torch.stack([x[0] for x in ch], dim=0)
+                entry["beat_state_chan"] = torch.stack([x[1] for x in ch], dim=0)
+                entry["beat_state_hdim"] = torch.stack([x[2] for x in ch], dim=0)
+                entry["beat_dyn"] = torch.stack([x[3] for x in ch], dim=0)
+            else:
+                entry["beat_head_norms"] = None
+                entry["beat_state_chan"] = None
+                entry["beat_state_hdim"] = None
+                entry["beat_dyn"] = None
+            out[r] = entry
+        return out
+
+    def pop(self, rids: Sequence[str]) -> Dict[str, Dict[int, Optional[Dict[str, Any]]]]:
+        per_l = {li: self._pop_layer(self._pools[li], rids) for li in self.layer_indices}
+        return {
+            str(rid): {li: per_l[li][str(rid)] for li in self.layer_indices}
+            for rid in rids
+        }
+
+    def clear(self) -> None:
+        for li in self.layer_indices:
+            self._pools[li] = self._new_state()
+
+
+class MoERouterTap:
+    """Opt-in read-only tap capturing MoE gate distributions & routing entropy/drift per request."""
+
+    def __init__(self, layer_indices: Union[int, Sequence[int]], chunk_size: int = 6, top_k: int = 6):
+        if isinstance(layer_indices, (list, tuple, set)):
+            self.layer_indices = [int(x) for x in layer_indices]
+        else:
+            self.layer_indices = [int(layer_indices)]
+        self.layer_set = set(self.layer_indices)
+        self.chunk_size = max(1, int(chunk_size))
+        self.top_k = max(1, int(top_k))
+        self._pools: Dict[int, Dict[str, Any]] = {li: self._new_state() for li in self.layer_indices}
+
+    def _new_state(self) -> Dict[str, Any]:
+        return dict(prompt_end={}, prev={}, rem={}, chunks={}, sum_p={}, cnt_p={})
+
+    def record(self, meta: ColonyBatchMetadata, logits: torch.Tensor, *, layer_i: Optional[int] = None) -> None:
+        li = self.layer_indices[0] if layer_i is None else int(layer_i)
+        st = self._pools.get(li)
+        if st is None or logits.dim() < 2:
+            return
+        flat = logits.reshape(-1, logits.shape[-1])
+        n_rows = min(len(meta.token_req_ids), int(flat.shape[0]))
+        if n_rows <= 0:
+            return
+        probs_all = torch.softmax(flat[:n_rows].float(), dim=-1)  # (N, E)
+        E = int(probs_all.shape[-1])
+        k_eff = min(self.top_k, E)
+        ent_all = -(probs_all * torch.log(probs_all.clamp_min(1e-9))).sum(dim=-1)
+        top1_all = probs_all.max(dim=-1).values
+        topk_all = torch.topk(probs_all, k=k_eff, dim=-1).values.sum(dim=-1)
+
+        probs_cpu = probs_all.detach().cpu()
+        ent_cpu = ent_all.detach().cpu()
+        top1_cpu = top1_all.detach().cpu()
+        topk_cpu = topk_all.detach().cpu()
+        is_dec = meta.req_is_decode
+        rids = meta.token_req_ids
+        last_idx = meta.req_last_tok_idx
+
+        # Capture prompt-end routing snapshot
+        for rid, idx_end in last_idx.items():
+            if rid != "__pad__" and (not is_dec.get(rid, False)) and 0 <= idx_end < n_rows:
+                p_pe = probs_cpu[idx_end]
+                st["prompt_end"][rid] = p_pe.half()
+                st["prev"][rid] = torch.nn.functional.normalize(p_pe, dim=-1)
+
+        # Capture decode token routing stats + beat pooling
+        cs = self.chunk_size
+        for k in range(n_rows):
+            rid = rids[k]
+            if rid == "__pad__" or not is_dec.get(rid, False):
+                continue
+            p = probs_cpu[k]
+            p_unit = torch.nn.functional.normalize(p, dim=-1)
+            prev_u = st["prev"].get(rid)
+            drift = float(1.0 - (p_unit * prev_u).sum().item()) if prev_u is not None else 0.0
+            st["prev"][rid] = p_unit
+            dyn4 = torch.tensor([float(ent_cpu[k]), float(top1_cpu[k]), float(topk_cpu[k]), drift], dtype=torch.float32)
+
+            sp = st["sum_p"].get(rid)
+            if sp is None:
+                st["sum_p"][rid] = p.clone()
+                st["cnt_p"][rid] = 1
+            else:
+                sp.add_(p)
+                st["cnt_p"][rid] += 1
+
+            rem = st["rem"].get(rid)
+            if rem is None:
+                st["rem"][rid] = [p.clone(), dyn4.clone(), 1]
+            else:
+                rem[0].add_(p)
+                rem[1].add_(dyn4)
+                rem[2] += 1
+            if st["rem"][rid][2] >= cs:
+                acc = st["rem"].pop(rid)
+                inv = 1.0 / float(acc[2])
+                st["chunks"].setdefault(rid, []).append(((acc[0] * inv).half(), (acc[1] * inv).half()))
+
+    def _pop_layer(self, st: Dict[str, Any], rids: Sequence[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
+        all_keys = (
+            set(st["prev"].keys())
+            | set(st["prompt_end"].keys())
+            | set(st["chunks"].keys())
+            | set(st["rem"].keys())
+            | set(st["sum_p"].keys())
+        )
+        by_base: Dict[str, str] = {}
+        for k in all_keys:
+            by_base[k] = k
+            if "-" in k:
+                by_base[k.rsplit("-", 1)[0]] = k
+        for rid in rids:
+            r = str(rid)
+            fk = by_base.get(r, r)
+            st["prev"].pop(fk, None)
+            pe = st["prompt_end"].pop(fk, None)
+            ch = st["chunks"].pop(fk, [])
+            rem = st["rem"].pop(fk, None)
+            sp = st["sum_p"].pop(fk, None)
+            cp = st["cnt_p"].pop(fk, 0)
+            if rem is not None and rem[2] > 0:
+                inv = 1.0 / float(rem[2])
+                ch.append(((rem[0] * inv).half(), (rem[1] * inv).half()))
+            if pe is None and not ch and sp is None:
+                out[r] = None
+                continue
+            out[r] = dict(
+                prompt_end_probs=pe,
+                mean_probs=((sp / float(cp)).half() if (sp is not None and cp > 0) else None),
+                beat_probs=(torch.stack([x[0] for x in ch], dim=0) if ch else None),
+                beat_dyn=(torch.stack([x[1] for x in ch], dim=0) if ch else None),
+            )
+        return out
+
+    def pop(self, rids: Sequence[str]) -> Dict[str, Dict[int, Optional[Dict[str, Any]]]]:
+        per_l = {li: self._pop_layer(self._pools[li], rids) for li in self.layer_indices}
+        return {
+            str(rid): {li: per_l[li][str(rid)] for li in self.layer_indices}
+            for rid in rids
+        }
+
+    def clear(self) -> None:
+        for li in self.layer_indices:
+            self._pools[li] = self._new_state()
+
+
+class ConceptBlockSteerer:
+    """Opt-in live concept-block steering controller driven by ES-evolved `ESConceptColony` meta-policies.
+
+    Runs inside `patch_model_for_colonies`'s `_pre_hook` (`with_kwargs=True`):
+      - Zero overhead when `GLOBAL_VLLM_BRIDGE.concept_steerer is None`.
+      - When `beta <= 0.0`, strictly returns `None` (bit-identical host outputs!).
+      - In decode mode, refreshes the bounded residual delta `||delta_h|| <= beta * rms(h)` once every
+        `chunk_size` tokens using the live `[h_t, latest_mamba_s_t, latest_moe_r_t]` state and holds it
+        coherent across the full concept block!
+    """
+
+    def __init__(
+        self,
+        colony_payloads: Dict[str, Dict[str, Any]],
+        layer_idx: int,
+        *,
+        chunk_size: int = 6,
+        beta: float = 0.06,
+        default_colony_key: Optional[str] = None,
+    ):
+        self.layer_idx = int(layer_idx)
+        self.chunk_size = max(1, int(chunk_size))
+        self.beta = float(beta)
+        self.payloads = {str(k): v for k, v in colony_payloads.items()}
+        self.default_key = default_colony_key if default_colony_key is not None else (next(iter(self.payloads), None))
+        # Cached per-device unpacked projections/thetas
+        self._dev_cache: Dict[Tuple[str, torch.device], Dict[str, Any]] = {}
+        # Per-request block state: rid -> (step_count, cached_delta_h)
+        self._req_state: Dict[str, Tuple[int, Optional[torch.Tensor]]] = {}
+        self.n_blocks_steered = 0
+
+    def _get_compiled(self, ckey: str, device: torch.device) -> Optional[Dict[str, Any]]:
+        pl = self.payloads.get(ckey)
+        if pl is None:
+            return None
+        ck = (ckey, device)
+        hit = self._dev_cache.get(ck)
+        if hit is not None:
+            return hit
+        proj = pl["surrogate_proj"]
+        d_z, d_hid, d_c = int(pl["d_z"]), int(pl["d_hid"]), int(pl["d_c"])
+        th = pl["theta"].to(device=device, dtype=torch.float32)
+        o = 0
+        s1 = d_z * d_hid
+        W1 = th[o : o + s1].reshape(d_z, d_hid); o += s1
+        b1 = th[o : o + d_hid]; o += d_hid
+        s2 = d_hid * d_c
+        W2 = th[o : o + s2].reshape(d_hid, d_c); o += s2
+        b2 = th[o : o + d_c]; o += d_c
+        wg = th[o : o + d_hid]; o += d_hid
+        bg = th[o]
+        comp = dict(
+            d_z=d_z, d_c=d_c, max_step=float(pl["max_step"]),
+            W1=W1, b1=b1, W2=W2, b2=b2, wg=wg, bg=bg,
+            mu_c=proj["mu_c"].to(device=device, dtype=torch.float32),
+            U_c=proj["U_c"].to(device=device, dtype=torch.float32),
+            scale_c=max(1e-4, float(proj["scale_c"])),
+        )
+        self._dev_cache[ck] = comp
+        return comp
+
+    def _resolve_key(self, meta: Any, rid: str, tok_idx: int) -> Optional[str]:
+        parsed = parse_colony_request_id(rid)
+        if parsed is not None and parsed[0] is not None:
+            cand = str(parsed[0])
+            if cand in self.payloads:
+                return cand
+        cids = getattr(meta, "token_colony_ids", None)
+        if cids is not None and tok_idx < len(cids) and cids[tok_idx] is not None:
+            cand = str(cids[tok_idx])
+            if cand in self.payloads:
+                return cand
+        base = rid.rsplit("-", 1)[0]
+        if base in self.payloads:
+            return base
+        return self.default_key
+
+    def maybe_steer(self, meta: Any, h_in: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.beta <= 0.0 or not self.payloads:
+            return None
+        rids = getattr(meta, "token_req_ids", None)
+        is_dec_map = getattr(meta, "req_is_decode", None)
+        if not rids or not is_dec_map:
+            return None
+        orig_shape = h_in.shape
+        h_flat = h_in.reshape(-1, orig_shape[-1])
+        N = min(len(rids), int(h_flat.shape[0]))
+        h_out = None
+        for i in range(N):
+            rid = rids[i]
+            if rid == "__pad__" or not is_dec_map.get(rid, False):
+                continue
+            ckey = self._resolve_key(meta, rid, i)
+            if ckey is None:
+                continue
+            comp = self._get_compiled(ckey, h_flat.device)
+            if comp is None:
+                continue
+            step, cached_dh = self._req_state.get(rid, (0, None))
+            if (step % self.chunk_size == 0) or cached_dh is None or cached_dh.device != h_flat.device:
+                with torch.no_grad():
+                    hv = h_flat[i].float()
+                    c = ((hv - comp["mu_c"]) @ comp["U_c"]) / comp["scale_c"]
+                    z = torch.zeros(comp["d_z"], device=h_flat.device, dtype=torch.float32)
+                    z[: comp["d_c"]] = c
+                    hid = torch.tanh(z @ comp["W1"] + comp["b1"])
+                    gt = torch.sigmoid((hid * comp["wg"]).sum() + comp["bg"])
+                    u = hid @ comp["W2"] + comp["b2"]
+                    un = torch.linalg.vector_norm(u).clamp_min(1e-6)
+                    u = u * torch.clamp(comp["max_step"] / un, max=1.0)
+                    du_c = gt * u
+                    dh = (du_c * comp["scale_c"]) @ comp["U_c"].T
+                    # Strict RMS-bounded steering cap
+                    h_rms = torch.linalg.vector_norm(hv).clamp_min(1e-6) / (float(max(1, int(hv.numel()))) ** 0.5)
+                    cap = float(self.beta) * h_rms
+                    dn = torch.linalg.vector_norm(dh).clamp_min(1e-6)
+                    if dn > cap:
+                        dh = dh * (cap / dn)
+                    cached_dh = dh.to(h_flat.dtype)
+                    self.n_blocks_steered += 1
+            self._req_state[rid] = (step + 1, cached_dh)
+            if h_out is None:
+                h_out = h_flat.clone()
+            h_out[i] = h_out[i] + cached_dh
+        if h_out is None:
+            return None
+        return h_out.reshape(orig_shape)
+
+    def release_request(self, req_id: str) -> None:
+        self._req_state.pop(str(req_id), None)
+
+    def clear(self) -> None:
+        self._req_state.clear()
+        self._dev_cache.clear()
+
+
 class ColonyVLLMBridge:
     """Process-global bridge holding the worker's `ColonyRegistry` and per-request colony routing map.
 
@@ -1477,6 +2094,9 @@ class ColonyVLLMBridge:
         self._warned_recompute: set = set()
         self.hooked_runners: List[str] = []
         self.concept_tap: Optional[ConceptTap] = None
+        self.mamba_tap: Optional[MambaStateTap] = None
+        self.moe_tap: Optional[MoERouterTap] = None
+        self.concept_steerer: Optional[ConceptBlockSteerer] = None
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
         """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
@@ -1527,6 +2147,8 @@ class ColonyVLLMBridge:
         self.req_routes.pop(rid, None)
         self.req_prompt_lens.pop(rid, None)
         self.req_computed_tokens.pop(rid, None)
+        if self.concept_steerer is not None:
+            self.concept_steerer.release_request(rid)
         if self.registry is not None:
             self.registry.free_request(rid)
 

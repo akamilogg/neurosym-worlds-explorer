@@ -421,6 +421,8 @@ class SeedCodeColonyConfig:
     migrate_frac: float = 0.25
     seed: int = 42
     d_slot: int = D_SLOT
+    d_glob_single: int = D_GLOB_SINGLE
+    d_glob_commit: int = D_GLOB_COMMIT
 
 
 class SeedCodeSymbiontColony:
@@ -437,23 +439,25 @@ class SeedCodeSymbiontColony:
         assert self.cfg.inheritance in INHERITANCE_MODES, self.cfg.inheritance
         S = len(self.layers)
         self.d_slot = int(self.cfg.d_slot)
+        self.d_glob_single = int(self.cfg.d_glob_single)
+        self.d_glob_commit = int(self.cfg.d_glob_commit)
         self.trigger_net = ProceduralSeedCodeOrgan(
-            S, D_GLOB_SINGLE, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
+            S, self.d_glob_single, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
             n_init_species=self.cfg.n_init_species, d_slot=self.d_slot, seed=self.cfg.seed,
         )
         self.commit_net = ProceduralSeedCodeOrgan(
-            S, D_GLOB_COMMIT, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
+            S, self.d_glob_commit, n_agents=self.cfg.n_agents, code_dim=self.cfg.code_dim,
             n_init_species=self.cfg.n_init_species, d_slot=self.d_slot, seed=self.cfg.seed + 100,
         )
         self.mu_xs_t = torch.zeros(S * T_BINS, self.d_slot)
         self.sd_xs_t = torch.ones(S * T_BINS, self.d_slot)
-        self.mu_xg_t = torch.zeros(D_GLOB_SINGLE)
-        self.sd_xg_t = torch.ones(D_GLOB_SINGLE)
+        self.mu_xg_t = torch.zeros(self.d_glob_single)
+        self.sd_xg_t = torch.ones(self.d_glob_single)
 
         self.mu_xs_c = torch.zeros(S * T_BINS, self.d_slot)
         self.sd_xs_c = torch.ones(S * T_BINS, self.d_slot)
-        self.mu_xg_c = torch.zeros(D_GLOB_COMMIT)
-        self.sd_xg_c = torch.ones(D_GLOB_COMMIT)
+        self.mu_xg_c = torch.zeros(self.d_glob_commit)
+        self.sd_xg_c = torch.ones(self.d_glob_commit)
 
         self.tau_trigger: float = 0.0
         self.delta_override: float = 0.0
@@ -608,7 +612,7 @@ class SeedCodeSymbiontColony:
             self.mu_xg_t = Xg_tr[tr_idx].float().mean(dim=0).cpu()
             self.sd_xg_t = Xg_tr[tr_idx].float().std(dim=0, unbiased=False).clamp_min(1e-3).cpu()
             flat_xsc = Xsc_tr[tr_cm_mask].reshape(-1, len(self.layers) * T_BINS, self.d_slot).float()
-            flat_xgc = Xgc_tr[tr_cm_mask].reshape(-1, D_GLOB_COMMIT).float()
+            flat_xgc = Xgc_tr[tr_cm_mask].reshape(-1, self.d_glob_commit).float()
             self.mu_xs_c = flat_xsc.mean(dim=0).cpu()
             self.sd_xs_c = flat_xsc.std(dim=0, unbiased=False).clamp_min(1e-3).cpu()
             self.mu_xg_c = flat_xgc.mean(dim=0).cpu()
@@ -644,7 +648,7 @@ class SeedCodeSymbiontColony:
         # Shared baseline proprioception skip (initialized identically across ALL 4 inheritance modes!)
         if not warm_start:
             y_tgt = yf_in.float() * 2.0 - 1.0
-            G_g = xg_in.T @ xg_in + 30.0 * torch.eye(D_GLOB_SINGLE, device=dev)
+            G_g = xg_in.T @ xg_in + 30.0 * torch.eye(self.d_glob_single, device=dev)
             w_init = torch.linalg.solve(G_g, xg_in.T @ y_tgt)
             self.trigger_net.w_lin = (w_init / w_init.norm().clamp_min(1e-6)) * 1.2
             self.trigger_net.w_lin_birth.copy_(self.trigger_net.w_lin)
@@ -766,21 +770,21 @@ class SeedCodeSymbiontColony:
         dok_in = yok_in[:, 0]
         Qs_in = int(xsc_in.shape[0])
         xsc_in_f = xsc_in.reshape(Qs_in * M, len(self.layers) * T_BINS, self.d_slot)
-        xgc_in_f = xgc_in.reshape(Qs_in * M, D_GLOB_COMMIT)
+        xgc_in_f = xgc_in.reshape(Qs_in * M, self.d_glob_commit)
 
         xsc_va, xgc_va = self._norm_c(Xsc_tr[cm_va_idx].to(dev), Xgc_tr[cm_va_idx].to(dev))
         yok_va = y_cand_ok_tr[cm_va_idx].bool().to(dev)
         dok_va = yok_va[:, 0]
         Qs_va = int(xsc_va.shape[0])
         xsc_va_f = xsc_va.reshape(Qs_va * M, len(self.layers) * T_BINS, self.d_slot)
-        xgc_va_f = xgc_va.reshape(Qs_va * M, D_GLOB_COMMIT)
+        xgc_va_f = xgc_va.reshape(Qs_va * M, self.d_glob_commit)
 
         if not warm_start:
             mixed_m = (yok_in.any(dim=1) & (~yok_in.all(dim=1)))
             if mixed_m.any():
-                xm = xgc_in[mixed_m].reshape(-1, D_GLOB_COMMIT)
+                xm = xgc_in[mixed_m].reshape(-1, self.d_glob_commit)
                 ym = yok_in[mixed_m].reshape(-1).float() * 2.0 - 1.0
-                G_c = xm.T @ xm + 40.0 * torch.eye(D_GLOB_COMMIT, device=dev)
+                G_c = xm.T @ xm + 40.0 * torch.eye(self.d_glob_commit, device=dev)
                 wc_i = torch.linalg.solve(G_c, xm.T @ ym)
                 self.commit_net.w_lin = (wc_i / wc_i.norm().clamp_min(1e-6)) * 1.2
                 self.commit_net.w_lin_birth.copy_(self.commit_net.w_lin)
@@ -906,7 +910,7 @@ class SeedCodeSymbiontColony:
         c_ov = self.commit_net.code_birth if use_birth_seed else None
         sc_f, dm, _ = self.commit_net.forward(
             xsc_n.reshape(Q * M, len(self.layers) * T_BINS, self.d_slot),
-            xgc_n.reshape(Q * M, D_GLOB_COMMIT),
+            xgc_n.reshape(Q * M, self.d_glob_commit),
             code_override=c_ov,
             M_set=M,
         )

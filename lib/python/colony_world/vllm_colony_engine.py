@@ -149,12 +149,77 @@ def _rpc_pop_concepts(worker, rids):
     return out
 
 
+def _rpc_set_concept_steerer(worker, payloads_bytes, layer_idx, chunk_size: int = 6, beta: float = 0.06):
+    import io
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptBlockSteerer
+    if payloads_bytes is None or layer_idx is None:
+        if GLOBAL_VLLM_BRIDGE.concept_steerer is not None:
+            GLOBAL_VLLM_BRIDGE.concept_steerer.clear()
+        GLOBAL_VLLM_BRIDGE.concept_steerer = None
+        return False
+    payloads = torch.load(io.BytesIO(bytes(payloads_bytes)), map_location="cpu", weights_only=False)
+    GLOBAL_VLLM_BRIDGE.concept_steerer = ConceptBlockSteerer(
+        payloads, int(layer_idx), chunk_size=int(chunk_size), beta=float(beta),
+    )
+    return True
+
+
+def _rpc_set_mamba_tap(worker, layer_indices, chunk_size: int = 6):
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, MambaStateTap
+    if layer_indices is None:
+        if GLOBAL_VLLM_BRIDGE.mamba_tap is not None:
+            GLOBAL_VLLM_BRIDGE.mamba_tap.clear()
+        GLOBAL_VLLM_BRIDGE.mamba_tap = None
+        return False
+    GLOBAL_VLLM_BRIDGE.mamba_tap = MambaStateTap(layer_indices, chunk_size=int(chunk_size))
+    return True
+
+
+def _rpc_pop_mamba_taps(worker, rids):
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
+    tap = GLOBAL_VLLM_BRIDGE.mamba_tap
+    if tap is None:
+        return {}
+    out = tap.pop(rids)
+    if out:
+        import io
+        buf = io.BytesIO()
+        torch.save(out, buf)
+        return buf.getvalue()
+    return out
+
+
+def _rpc_set_moe_tap(worker, layer_indices, chunk_size: int = 6, top_k: int = 6):
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, MoERouterTap
+    if layer_indices is None:
+        if GLOBAL_VLLM_BRIDGE.moe_tap is not None:
+            GLOBAL_VLLM_BRIDGE.moe_tap.clear()
+        GLOBAL_VLLM_BRIDGE.moe_tap = None
+        return False
+    GLOBAL_VLLM_BRIDGE.moe_tap = MoERouterTap(layer_indices, chunk_size=int(chunk_size), top_k=int(top_k))
+    return True
+
+
+def _rpc_pop_moe_taps(worker, rids):
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
+    tap = GLOBAL_VLLM_BRIDGE.moe_tap
+    if tap is None:
+        return {}
+    out = tap.pop(rids)
+    if out:
+        import io
+        buf = io.BytesIO()
+        torch.save(out, buf)
+        return buf.getvalue()
+    return out
+
+
 class ColonyVLLMEngine:
     def __init__(self, model, dev, tok, model_path, beta, stack_budget="shared", stack_cap_max=2.5, log=None,
                  max_model_len=2048, max_num_seqs=64, top_k=None, enable_prefix_caching=None,
                  enable_lora: bool = False, max_loras: int = 4, max_lora_rank: int = 16,
                  quantization: str = None, trust_remote_code: bool = False, enforce_eager: bool = True,
-                 gpu_mem_headroom_gb: float = 0.35):
+                 gpu_mem_headroom_gb: float = 0.35, extra_vllm_kwargs=None):
         self.model, self.dev, self.tok = model, dev, tok
         self.model_path = str(model_path)
         self.beta, self.budget, self.cap = float(beta), str(stack_budget), float(stack_cap_max)
@@ -168,6 +233,8 @@ class ColonyVLLMEngine:
         self.trust_remote_code = bool(trust_remote_code)
         self.enforce_eager = bool(enforce_eager)
         self.gpu_mem_headroom_gb = float(gpu_mem_headroom_gb)
+        self.extra_vllm_kwargs = dict(extra_vllm_kwargs or {})
+        self.last_ordered_rids = []
         gc_cfg = getattr(model, "generation_config", None)
         self.top_k = int(top_k if top_k is not None else (getattr(gc_cfg, "top_k", None) or -1))
         self.llm = None
@@ -203,6 +270,8 @@ class ColonyVLLMEngine:
                     extra["load_format"] = "bitsandbytes"
             if self.trust_remote_code:
                 extra["trust_remote_code"] = True
+            if self.extra_vllm_kwargs:
+                extra.update(self.extra_vllm_kwargs)
             self.llm = LLM(model=self.model_path, dtype="bfloat16", enforce_eager=self.enforce_eager, generation_config="vllm",
                            max_model_len=self.max_model_len, max_num_seqs=self.max_num_seqs,
                            gpu_memory_utilization=util, seed=0, **extra)
@@ -320,6 +389,59 @@ class ColonyVLLMEngine:
             return False
         return self.llm.collective_rpc(_rpc_set_concept_tap, args=(None, 12, False))
 
+    def enable_mamba_tap(self, layer_indices, chunk_size: int = 6):
+        """Enable opt-in live Mamba-2 SSM state summary capture in the vLLM worker."""
+        self.acquire()
+        arg = [int(x) for x in layer_indices] if isinstance(layer_indices, (list, tuple, set)) else int(layer_indices)
+        return self.llm.collective_rpc(_rpc_set_mamba_tap, args=(arg, int(chunk_size)))
+
+    def disable_mamba_tap(self):
+        if self.llm is None:
+            return False
+        return self.llm.collective_rpc(_rpc_set_mamba_tap, args=(None, 6))
+
+    def enable_moe_tap(self, layer_indices, chunk_size: int = 6, top_k: int = 6):
+        """Enable opt-in MoE router gate telemetry capture in the vLLM worker."""
+        self.acquire()
+        arg = [int(x) for x in layer_indices] if isinstance(layer_indices, (list, tuple, set)) else int(layer_indices)
+        return self.llm.collective_rpc(_rpc_set_moe_tap, args=(arg, int(chunk_size), int(top_k)))
+
+    def enable_concept_steerer(self, colony_payloads: dict, layer_idx: int, chunk_size: int = 6, beta: float = 0.06):
+        """Enable opt-in live ES concept-block steering inside the vLLM worker."""
+        import io
+        self.acquire()
+        buf = io.BytesIO()
+        torch.save(colony_payloads, buf)
+        return self.llm.collective_rpc(
+            _rpc_set_concept_steerer, args=(buf.getvalue(), int(layer_idx), int(chunk_size), float(beta)),
+        )
+
+    def disable_concept_steerer(self):
+        if self.llm is None:
+            return False
+        return self.llm.collective_rpc(_rpc_set_concept_steerer, args=(None, None, 6, 0.0))
+
+    def disable_moe_tap(self):
+        if self.llm is None:
+            return False
+        return self.llm.collective_rpc(_rpc_set_moe_tap, args=(None, 6, 6))
+
+    def pop_mamba_and_moe_taps(self, rids=None):
+        """Pop buffered `(mamba_list, moe_list)` aligned to `rids` (defaults to `self.last_ordered_rids`)."""
+        import io
+        target_rids = list(self.last_ordered_rids if rids is None else rids)
+        if not target_rids or self.llm is None:
+            return [], []
+        m_raw = self.llm.collective_rpc(_rpc_pop_mamba_taps, args=(target_rids,))
+        m_map = m_raw[0] if isinstance(m_raw, list) and m_raw else (m_raw or {})
+        if isinstance(m_map, (bytes, bytearray)):
+            m_map = torch.load(io.BytesIO(bytes(m_map)), map_location="cpu", weights_only=False)
+        r_raw = self.llm.collective_rpc(_rpc_pop_moe_taps, args=(target_rids,))
+        r_map = r_raw[0] if isinstance(r_raw, list) and r_raw else (r_raw or {})
+        if isinstance(r_map, (bytes, bytearray)):
+            r_map = torch.load(io.BytesIO(bytes(r_map)), map_location="cpu", weights_only=False)
+        return [m_map.get(rid, None) for rid in target_rids], [r_map.get(rid, None) for rid in target_rids]
+
     def generate_routed(
         self, prompts, routes, n=1, temperature=0.0, top_p=1.0, max_tokens=128, seed=0, eos_id=None,
         return_concepts: bool = False,
@@ -385,6 +507,7 @@ class ColonyVLLMEngine:
                 if o.finished:
                     outs[rid2i[o.request_id]] = o.outputs
         self.stats["gen_s"] += time.time() - t0
+        self.last_ordered_rids = list(ordered_rids)
         res = []
         proprio_all = [] if return_proprio else None
         for comp_list in outs:

@@ -1,6 +1,12 @@
 """Colony Physics v3: Living SSM-Graph Symbiont on the Host Residual Stream (Mode 2)."""
 from .colony_v3 import ColonyNetV3, effective_rank, mean_pairwise_cosine
 from .concept_bridge_retina import ConceptBridgeRetina, D_SLOT_BRIDGE, cross_model_concept_metrics
+from .concept_mtp_decoder import (
+    ConceptBlockMTPDecoder,
+    ConceptMTPConfig,
+    extract_mtp_training_records,
+    train_concept_mtp_decoder,
+)
 from .concept_mole import (
     ConceptGatedRouter,
     MoLELinearWrapper,
@@ -54,7 +60,29 @@ from .dream_surrogate import (
     colbert_maxsim_batch,
     colbert_maxsim_single,
 )
+from .entropy_pivots import (
+    D_ENT_VAL,
+    build_compaction_prompt,
+    compute_token_entropy_from_logits,
+    compute_token_entropy_from_topk,
+    extract_backward_high_entropy_pivots,
+    extract_entropy_validation_features,
+    extract_pivot_snippets,
+)
 from .evodevo import EvoDevoConfig, EvoDevoDeveloper
+from .explorer_rem import (
+    DEFAULT_SSM_RHOS,
+    ROUND1_SCHEDULE,
+    ROUND2_SCHEDULE,
+    MobileExplorerConfig,
+    MobileSeedCodeExplorerOrgan,
+    MultiWorldREMConfig,
+    SharedProceduralBasis,
+    build_full_mobile_dream_pool,
+    evolve_multiworld_mobile_explorers_rem,
+    project_full_mobile_dream_pool,
+    recombine_worlds,
+)
 from .hook import ColonyV3ResidualHook, causal_ssm_scan, compute_proprio_from_logits
 from .mobile_colony import (
     D_GLOB_COMMIT,
@@ -87,6 +115,8 @@ __all__ = [
     "D_GLOB_COMMIT",
     "D_GLOB_SINGLE",
     "ConceptBridgeRetina",
+    "ConceptBlockMTPDecoder",
+    "ConceptMTPConfig",
     "ConceptGatedRouter",
     "ContrastiveSensoryRetina",
     "MoLELinearWrapper",
@@ -117,10 +147,30 @@ __all__ = [
     "DIM_PROPRIO",
     "DIM_SINGLE",
     "DIM_SSM",
+    "D_ENT_VAL",
+    "DEFAULT_SSM_RHOS",
+    "ROUND1_SCHEDULE",
+    "ROUND2_SCHEDULE",
     "DreamScoreWeights",
     "DreamSurrogateEvaluator",
     "EvoDevoConfig",
     "EvoDevoDeveloper",
+    "MobileExplorerConfig",
+    "MobileSeedCodeExplorerOrgan",
+    "MultiWorldREMConfig",
+    "SharedProceduralBasis",
+    "build_compaction_prompt",
+    "build_full_mobile_dream_pool",
+    "compute_token_entropy_from_logits",
+    "compute_token_entropy_from_topk",
+    "evolve_multiworld_mobile_explorers_rem",
+    "extract_backward_high_entropy_pivots",
+    "extract_entropy_validation_features",
+    "extract_mtp_training_records",
+    "extract_pivot_snippets",
+    "project_full_mobile_dream_pool",
+    "recombine_worlds",
+    "train_concept_mtp_decoder",
     "LivingCriticColony",
     "LivingSubOrganNet",
     "MobileColonyConfig",
