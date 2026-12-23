@@ -1752,8 +1752,16 @@ def run_phase5(gen_dir: Path, model_dir: str, *, gen_idx: int = 0, force: bool =
     mole_bundle = NullExpertMoEBundle.load(gen_dir / "concept_mole.moe_colony")
     c_meta = torch.load(gen_dir / "cascade_v6_meta.pt", map_location="cpu", weights_only=False)
 
-    r_base = _eval_blind_with_cascade_v6(model_dir, blind_specs)
+    # Per-question results are written after each pass, so an interrupted run keeps (and reuses) the finished one.
+    raw_base_p, raw_next_p = gen_dir / "phase5_raw_base.json", gen_dir / "phase5_raw_next.json"
+    if raw_base_p.exists() and not force:
+        print(f"[phase5] Reusing {raw_base_p}", flush=True)
+        r_base = json.loads(raw_base_p.read_text(encoding="utf-8"))
+    else:
+        r_base = _eval_blind_with_cascade_v6(model_dir, blind_specs)
+        raw_base_p.write_text(json.dumps(r_base), encoding="utf-8")
     r_next = _eval_blind_with_cascade_v6(host_next, blind_specs, col_base=col_base, col_ent=col_ent, mole_bundle=mole_bundle, cascade_meta=c_meta)
+    raw_next_p.write_text(json.dumps(r_next), encoding="utf-8")
 
     cf = _compare_ok_maps(r_base["ok_map"], r_next["ok_map"], dom_by_q)
     cm = _compare_ok_maps(r_base["ok_map"], r_next["ok_mole"], dom_by_q)
