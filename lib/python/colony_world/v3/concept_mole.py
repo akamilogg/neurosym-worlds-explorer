@@ -243,6 +243,8 @@ class MoLELinearWrapper(nn.Module):
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
         init_b_std: float = 1e-4,
+        in_mask: Optional[torch.Tensor] = None,
+        out_mask: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         self.base = base_linear
@@ -273,6 +275,20 @@ class MoLELinearWrapper(nn.Module):
             # Tiny non-zero init on B breaks symmetry between the E experts from step 1 so dL/dg_k != 0!
             nn.init.normal_(self.lora_B[k], mean=0.0, std=float(init_b_std))
 
+        # Optional per-neuron 0/1 masks (`1` = trainable, `0` = strictly frozen with exact ΔW = 0):
+        #   - `in_mask`:  (in_features,)  e.g. MLP `down_proj` columns
+        #   - `out_mask`: (out_features,) e.g. MLP `gate_proj` / `up_proj` rows
+        if in_mask is not None:
+            assert in_mask.shape == (self.in_features,), f"in_mask shape {in_mask.shape} != ({self.in_features},)"
+            self.register_buffer("in_mask", in_mask.to(device=dev, dtype=torch.float32).contiguous())
+        else:
+            self.register_buffer("in_mask", None)
+        if out_mask is not None:
+            assert out_mask.shape == (self.out_features,), f"out_mask shape {out_mask.shape} != ({self.out_features},)"
+            self.register_buffer("out_mask", out_mask.to(device=dev, dtype=torch.float32).contiguous())
+        else:
+            self.register_buffer("out_mask", None)
+
     def expert_parameters(self, k: int) -> List[nn.Parameter]:
         """Return trainable FP32 `(lora_A[k], lora_B[k])` for expert `k` only (zero cross-expert optimizer coupling)."""
         return [self.lora_A[int(k)], self.lora_B[int(k)]]
@@ -289,6 +305,10 @@ class MoLELinearWrapper(nn.Module):
         gf = g.to(device=xd.device, dtype=compute_dt)  # (E,)
         A_all = torch.stack(list(self.lora_A), dim=0).to(compute_dt)  # (E, r, in)
         B_all = torch.stack(list(self.lora_B), dim=0).to(compute_dt)  # (E, out, r)
+        if self.in_mask is not None:
+            A_all = A_all * self.in_mask.to(compute_dt)[None, None, :]
+        if self.out_mask is not None:
+            B_all = B_all * self.out_mask.to(compute_dt)[None, :, None]
         h = torch.einsum("...i,eri->...er", xd, A_all)
         view_shape = (1,) * (h.ndim - 2) + (self.num_experts, 1)
         h = h * gf.view(*view_shape)
@@ -305,9 +325,12 @@ def attach_concept_mole(
     lora_dropout: float = 0.05,
     target_modules: Optional[Sequence[str]] = None,
     init_b_std: float = 1e-4,
+    neuron_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[Dict[str, MoLELinearWrapper], List[str]]:
     """Freeze `model` and attach `MoLELinearWrapper` to every discovered attention/MLP linear projection!
 
+    If `neuron_mask` `(L, H)` (`1` = trainable MLP neuron, `0` = strictly frozen) is provided,
+    masks `down_proj` input columns (`in_mask`) and `gate_proj`/`up_proj` output rows (`out_mask`).
     Returns `(wrappers_by_full_module_path, target_leaf_names)`.
     """
     for p in model.parameters():
@@ -340,6 +363,14 @@ def attach_concept_mole(
             parent: nn.Module = layer
             for p_attr in parts[:-1]:
                 parent = getattr(parent, p_attr)
+            in_m = None
+            out_m = None
+            if neuron_mask is not None and li < neuron_mask.shape[0]:
+                H_m = int(neuron_mask.shape[1])
+                if leaf == "down_proj" and int(mod.in_features) == H_m:
+                    in_m = neuron_mask[li]
+                elif leaf in ("gate_proj", "up_proj") and int(mod.out_features) == H_m:
+                    out_m = neuron_mask[li]
             wrap = MoLELinearWrapper(
                 mod,
                 num_experts=num_experts,
@@ -347,6 +378,8 @@ def attach_concept_mole(
                 lora_alpha=lora_alpha,
                 lora_dropout=lora_dropout,
                 init_b_std=init_b_std,
+                in_mask=in_m,
+                out_mask=out_m,
             )
             setattr(parent, parts[-1], wrap)
             full_path = f"{layers_prefix}.{li}.{rel_name}" if layers_prefix else f"{li}.{rel_name}"
@@ -378,8 +411,14 @@ def export_lossless_mole_adapters(
         tensors: Dict[str, torch.Tensor] = {}
         for full_path, wrap in wrappers.items():
             prefix = f"base_model.model.{full_path}"
-            tensors[f"{prefix}.lora_A.weight"] = wrap.lora_A[k].detach().cpu().contiguous()
-            tensors[f"{prefix}.lora_B.weight"] = wrap.lora_B[k].detach().cpu().contiguous()
+            a_t = wrap.lora_A[k].detach()
+            b_t = wrap.lora_B[k].detach()
+            if wrap.in_mask is not None:
+                a_t = a_t * wrap.in_mask[None, :]
+            if wrap.out_mask is not None:
+                b_t = b_t * wrap.out_mask[:, None]
+            tensors[f"{prefix}.lora_A.weight"] = a_t.cpu().contiguous()
+            tensors[f"{prefix}.lora_B.weight"] = b_t.cpu().contiguous()
         save_file(tensors, str(ed / "adapter_model.safetensors"))
         cfg = dict(
             peft_type="LORA",

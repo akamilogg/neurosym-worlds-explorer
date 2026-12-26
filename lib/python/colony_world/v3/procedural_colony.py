@@ -44,24 +44,55 @@ def _toeplitz(rho: float, T: int, dev, dt) -> torch.Tensor:
 class ProceduralColony:
     def __init__(self, n: int, *, seed: int = 0, L: int = 28, D: int = 1536, H: int = 8960, last_layer: int = 25,
                  n_species: int = 0, bridge_frac: float = 0.5, beta: float = 0.06, rho_mod: float = 4.0,
-                 basis_seed: int = 42, device: str = "cuda"):
+                 basis_seed: int = 42, neuron_off: bool = False, blacklist: bool = False,
+                 sensory_off: bool = False, device: str = "cuda"):
         self.cfg = MobileExplorerConfig(n_agents=n, rho_mod=rho_mod, beta=beta)
         self.basis = SharedProceduralBasis(self.cfg, seed=basis_seed, device=device)
         self.n, self.L, self.D, self.H, self.last = n, L, D, H, last_layer
         self.nrp, self.nmp, self.beta, self.dev = D // self.cfg.P_r, H // self.cfg.P_m, beta, torch.device(device)
         self.bridge_frac = bridge_frac
+        self.blacklist = bool(blacklist)
+        self.sensory_off = bool(sensory_off)
+        self.neuron_off = bool(neuron_off or self.blacklist or self.sensory_off)
         g = torch.Generator().manual_seed(seed)
         ns = n_species or max(8, n // 16)
         ri = lambda hi, k=n: torch.randint(0, hi, (k,), generator=g)
         self.species = torch.randint(1, 2 ** 31 - 1, (ns,), generator=g)[torch.arange(n) % ns]
         self.birth = (torch.randn(n, self.cfg.code_dim, generator=g) * 0.25).clamp(-1, 1)
-        self.layer_r, self.res_patch, self.mlp_patch = ri(last_layer + 1), ri(self.nrp), ri(self.nmp)
-        self.layer_w, self.mlp_w = self.layer_r.clone(), self.mlp_patch.clone()
-        b = torch.rand(n, generator=g) < bridge_frac
-        self.layer_w[b] = (self.layer_r + 1 + (torch.rand(n, generator=g) * (last_layer - self.layer_r)).long())[b].clamp(max=last_layer)
-        self.mlp_w[b] = ri(self.nmp)[b]
+        if self.blacklist:
+            # Stratified initial placement over all `(last_layer + 1) * nmp` patches so 100% of patches
+            # have >= 1 agent at birth (when n >= n_patches) and no vital patch is permanently dead at step 0.
+            n_lay = last_layer + 1
+            n_tot = n_lay * self.nmp
+            reps = (n + n_tot - 1) // n_tot
+            flat = torch.arange(n_tot).repeat(reps)[torch.randperm(n_tot * reps, generator=g)[:n]]
+            self.layer_w = flat // self.nmp
+            self.mlp_w = flat % self.nmp
+            self.layer_r = self.layer_w.clone()
+            self.mlp_patch = self.mlp_w.clone()
+            self.res_patch = ri(self.nrp)
+            b = (torch.rand(n, generator=g) < bridge_frac) & (self.layer_w > 0)
+            if b.any():
+                self.layer_r[b] = (torch.rand(n, generator=g) * self.layer_w.float()).long()[b]
+                self.mlp_patch[b] = ri(self.nmp)[b]
+        else:
+            self.layer_r, self.res_patch, self.mlp_patch = ri(last_layer + 1), ri(self.nrp), ri(self.nmp)
+            self.layer_w, self.mlp_w = self.layer_r.clone(), self.mlp_patch.clone()
+            b = torch.rand(n, generator=g) < bridge_frac
+            self.layer_w[b] = (self.layer_r + 1 + (torch.rand(n, generator=g) * (last_layer - self.layer_r)).long())[b].clamp(max=last_layer)
+            self.mlp_w[b] = ri(self.nmp)[b]
         go = torch.Generator().manual_seed(basis_seed + 1)
         self.u_off = F.normalize(torch.randn(self.cfg.code_dim, generator=go), dim=0).to(device)
+        gv = torch.Generator().manual_seed(basis_seed + 2)
+        self.V_off = F.normalize(torch.randn(self.cfg.code_dim, self.cfg.P_m, generator=gv), dim=0).to(device)
+        # Host-agnostic, permutation-invariant sensory gating & in-life plasticity bases
+        gsc = torch.Generator().manual_seed(basis_seed + 3)
+        self.W_sens_code = F.normalize(torch.randn(self.cfg.code_dim, 6, generator=gsc), dim=0).to(device)
+        gsx = torch.Generator().manual_seed(basis_seed + 4)
+        self.W_sens_ctx = F.normalize(torch.randn(self.cfg.Dh + self.cfg.Dm, 6, generator=gsx), dim=0).to(device)
+        ge = torch.Generator().manual_seed(basis_seed + 5)
+        self.u_eta = F.normalize(torch.randn(self.cfg.code_dim, generator=ge), dim=0).to(device)
+        self._sens_b0 = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, -0.85], device=device, dtype=torch.float32)
         for k in ("species", "birth") + COORDS:
             setattr(self, k, getattr(self, k).to(device))
         self.code = self.birth.clone()
@@ -80,6 +111,8 @@ class ProceduralColony:
         self.s_in = signed_scale(self.species, 1, c.P_r + c.P_m + 1)
         self.s_h, self.s_out = signed_scale(self.species, 2, c.Dh), signed_scale(self.species, 3, c.R + 1)
         self.s_wr = signed_scale(self.species, 4, c.P_m)
+        self.s_off = signed_scale(self.species, 5, c.P_m)
+        self.s_sens = signed_scale(self.species, 6, 6)
         cnt = torch.bincount(self.layer_r, minlength=self.L).tolist()
         e = [0]
         for x in cnt:
@@ -112,12 +145,15 @@ class ProceduralColony:
     def state_dict(self) -> Dict[str, Any]:
         d = {k: getattr(self, k).detach().cpu() for k in ("species", "birth", "code") + COORDS}
         return dict(d, n=self.n, beta=self.beta, rho_mod=self.cfg.rho_mod, basis_seed=self.basis.seed,
-                    last=self.last, L=self.L, D=self.D, H=self.H, fast=self.fast)
+                    last=self.last, L=self.L, D=self.D, H=self.H, fast=self.fast,
+                    neuron_off=self.neuron_off, blacklist=self.blacklist, sensory_off=self.sensory_off)
 
     @classmethod
     def from_state(cls, s: Dict[str, Any], device: str = "cuda") -> "ProceduralColony":
         o = cls(s["n"], beta=s["beta"], rho_mod=s["rho_mod"], basis_seed=s["basis_seed"], last_layer=s["last"],
-                L=s.get("L",28), D=s.get("D",1536), H=s.get("H",8960), device=device)
+                L=s.get("L",28), D=s.get("D",1536), H=s.get("H",8960),
+                neuron_off=bool(s.get("neuron_off", False)), blacklist=bool(s.get("blacklist", False)),
+                sensory_off=bool(s.get("sensory_off", False)), device=device)
         o.fast = s.get("fast",True)
         for k in ("species", "birth", "code") + COORDS:
             setattr(o, k, s[k].to(device))
@@ -133,15 +169,21 @@ class ProceduralColony:
         """`on` (B, T): where it may write. `mask` (B, T): real tokens. `state`: carried between decoding steps.
         `act_last`: only the last position writes (prompt pass)."""
         self.ctx = dict(B=B, T=T, on=on.to(self.dt), mask=mask.to(self.dt), st=state, last=act_last, F=0., Z=0., du={}, off={},
-                        ratio=[])
+                        g_stat={}, ratio=[])
         if T > 1:
             self.ctx["toe"] = [_toeplitz(r, T, self.dev, self.dt) * (1 - r) for r in RHOS]
             self.ctx["toe_c"] = _toeplitz(self.cfg.comm_decay, T, self.dev, self.dt)
+            if self.sensory_off:
+                self.ctx["toe_life"] = _toeplitz(0.90, T, self.dev, torch.float32) * 0.10
+                self.ctx["toe_u"] = _toeplitz(0.85, T, self.dev, torch.float32) * 0.15
         if state is not None and "ema" not in state:
             c = self.cfg
             state["ema"] = torch.zeros(B, self.L, len(RHOS), self.D, device=self.dev, dtype=self.dt)
             state["A"] = torch.zeros(B, self.L, c.Dk, c.Dm, device=self.dev, dtype=self.dt)
             state["Az"] = torch.zeros(B, self.L, c.Dk, device=self.dev, dtype=self.dt)
+            if self.sensory_off:
+                state["life"] = torch.zeros(B, self.n, 6, device=self.dev, dtype=self.dt)
+                state["u_ema"] = torch.zeros(B, self.L, self.H, device=self.dev, dtype=self.dt)
 
         x = self.ctx
         x["fast"] = (kernels is not None and self.fast and T == 1 and state is not None and not torch.is_grad_enabled() and self.amp is None
@@ -149,8 +191,21 @@ class ProceduralColony:
         if x["fast"]:
             z = lambda *s, dt=torch.float32: torch.zeros(*s, device=self.dev, dtype=dt)
             if self._buf is None or self._buf["D"].shape[0] != B:
-                self._buf = dict(D=z(B, self.n, 32, dt=self.dt), O=z(B, self.n, dt=self.dt), W=z(B, self.H), G=z(B, self.nmp))
+                if self.sensory_off:
+                    self._buf = dict(
+                        D=z(B, self.n, 32, dt=self.dt), O=z(B, self.n, 6, dt=torch.float32),
+                        W=z(B, self.H), G=z(B, self.H), Un=z(B, self.H),
+                        G_lay=z(B, self.L, self.H, dt=self.dt),
+                    )
+                elif self.neuron_off:
+                    self._buf = dict(D=z(B, self.n, 32, dt=self.dt), O=z(B, self.n, 32, dt=self.dt), W=z(B, self.H), G=z(B, self.H))
+                else:
+                    self._buf = dict(D=z(B, self.n, 32, dt=self.dt), O=z(B, self.n, dt=self.dt), W=z(B, self.H), G=z(B, self.nmp))
+            if self.sensory_off:
+                self._buf["G_lay"].zero_()
             x.update(self._buf, F=z(B, 6, 8), Z=z(B, 6), mask32=mask.reshape(B).float())
+        elif self.sensory_off and not torch.is_grad_enabled():
+            x["G_lay"] = torch.zeros(B, self.L, self.H, device=self.dev, dtype=self.dt)
 
     @staticmethod
     def select(state: Dict, k: torch.Tensor) -> Dict:
@@ -185,13 +240,27 @@ class ProceduralColony:
             return self._cache[l]
         sc, dt = c.rho_mod / math.sqrt(c.code_dim), self.dt
         wr = bs.W0_write + sc * torch.einsum("rk,nk,kp->nrp", bs.U_write, code, bs.V_write)
+        if self.sensory_off:
+            p_code = (code.float() @ self.W_sens_code) * self.s_sens[a:b]
+            eta = 0.40 * torch.sigmoid(4.0 * (code.float() @ self.u_eta) - 1.5)
+            k = dict(code=(sc * code).to(dt), wr=(F.normalize(wr, dim=-1) * self.s_wr[a:b, None]).to(dt),
+                     p_code=p_code, eta=eta, off=p_code.to(dt),
+                     w=torch.softmax(bs.W0_ssm + sc * code.detach() @ bs.U_ssm.T, -1).to(dt))
+            if not torch.is_grad_enabled():
+                self._cache[l] = k
+            return k
+        if self.neuron_off:
+            bias_i = 4.0 * (code.float() @ self.u_off) - 3.5
+            off_val = torch.sigmoid(8.0 * ((code.float() @ self.V_off) * self.s_off[a:b]) + bias_i[:, None]).to(dt)
+        else:
+            off_val = torch.sigmoid(12 * (code @ self.u_off) - 5).to(dt)
         k = dict(code=(sc * code).to(dt), wr=(F.normalize(wr, dim=-1) * self.s_wr[a:b, None]).to(dt),
-                 off=torch.sigmoid(12 * (code @ self.u_off) - 5).to(dt), w=torch.softmax(bs.W0_ssm + sc * code.detach() @ bs.U_ssm.T, -1).to(dt))
+                 off=off_val, w=torch.softmax(bs.W0_ssm + sc * code.detach() @ bs.U_ssm.T, -1).to(dt))
         if not torch.is_grad_enabled():
             self._cache[l] = k
         return k
 
-    def _think(self, l, z0, zv, code, amp, F0, Z0, A0, Az0):
+    def _think(self, l, z0, zv, code, amp, F0, Z0, A0, Az0, L0=None):
         """One layer of individuals: sense, publish, read the field, decide. Pure function, so it can be rebuilt on the way back."""
         c, x, (a, b), dt, B = self.cfg, self.ctx, self.span[l], self.dt, self._b
         ap = lambda y, W0, U, V: y @ W0 + ((y @ V) * k["code"]) @ U
@@ -206,13 +275,46 @@ class ProceduralColony:
         else:
             A, Az = c.comm_decay * A0 + G, c.comm_decay * Az0 + Zl
         ts = slice(-1, None) if x["last"] else slice(None)
+        if self.sensory_off:
+            # Compute online in-life plasticity memory `h_life` across ALL tokens `0..T-1` so prefill & decode agree 100%!
+            Fi_all, Zi_all = (F0 + A - G), (Z0 + Az - Zl)
+            r_all = torch.einsum("btnk,btkm->btnm", q, Fi_all) / (torch.einsum("btnk,btk->btn", q, Zi_all).clamp_min(0) + 1)[..., None]
+            sr_all = torch.cat([s, r_all], -1)
+            ar_all = ap(sr_all, B["W0_act"], B["U_act"], B["V_act"]) * self.s_out[a:b].to(dt)
+            act_g_all = torch.sigmoid(ar_all[..., c.R].float() + c.gate_bias) * x["mask"].float()[..., None]
+            ctx_sig_all = torch.tanh(sr_all.float() @ self.W_sens_ctx)  # (B, T, n_l, 6)
+            upd = ctx_sig_all * act_g_all[..., None]
+            if x["T"] > 1:
+                h_life_all = torch.einsum("ts,bsnk->btnk", x["toe_life"], upd)
+            else:
+                h_life_all = 0.90 * L0.float() + 0.10 * upd
+            ar = ar_all[:, ts]
+            gate = torch.sigmoid(ar[..., c.R] + c.gate_bias) * x["on"][:, ts, None]
+            if amp is not None:
+                gate = gate * amp.to(dt)
+            p_eff = (
+                k["p_code"][None, None, :, :]
+                + 0.35 * ctx_sig_all[:, ts]
+                + k["eta"][None, None, :, None] * h_life_all[:, ts]
+                + self._sens_b0[None, None, None, :]
+            )
+            du = gate[..., None] * torch.einsum("btnr,nrp->btnp", torch.tanh(ar[..., :c.R]), k["wr"])
+            return du, p_eff, A, Az, h_life_all[:, -1].to(dt)
+
         q, s, Fi, Zi = q[:, ts], s[:, ts], (F0 + A - G)[:, ts], (Z0 + Az - Zl)[:, ts]
         r = torch.einsum("btnk,btkm->btnm", q, Fi) / (torch.einsum("btnk,btk->btn", q, Zi).clamp_min(0) + 1)[..., None]
         ar = ap(torch.cat([s, r], -1), B["W0_act"], B["U_act"], B["V_act"]) * self.s_out[a:b].to(dt)
         gate = torch.sigmoid(ar[..., c.R] + c.gate_bias) * x["on"][:, ts, None]
         if amp is not None:
             gate = gate * amp.to(dt)
-        return gate[..., None] * torch.einsum("btnr,nrp->btnp", torch.tanh(ar[..., :c.R]), k["wr"]), gate * k["off"], A, Az
+        if self.neuron_off:
+            off_mult = x["on"][:, ts, None, None]
+            if amp is not None:
+                off_mult = off_mult * amp.to(dt)[None, None, :, None]
+            off_out = off_mult * k["off"][None, None, :, :]
+        else:
+            off_out = gate * k["off"]
+        return gate[..., None] * torch.einsum("btnr,nrp->btnp", torch.tanh(ar[..., :c.R]), k["wr"]), off_out, A, Az, None
 
     def pre_down(self, l: int, u: torch.Tensor) -> torch.Tensor:
         """Input of `mlp.down_proj` at layer l: sense, talk, and write what was addressed to this layer."""
@@ -224,13 +326,17 @@ class ProceduralColony:
             v = u.contiguous()
             if b > a:
                 kernels.think(self, l, x["h"], v, x)
-            return kernels.write(self, l, v, x) if len(self.writers[l]) else u
+            if len(self.writers[l]):
+                return kernels.write(self, l, v, x)
+            if self.blacklist:
+                return (v.float() * (1.0 - x["on"][..., None].float())).to(v.dtype)
+            return u
         if b > a:
             code, amp = self.code[a:b], None if self.amp is None else self.amp[a:b]
             with torch.no_grad():
                 w = self._const(l, code)["w"]
                 un, Z0, ZV = u.detach(), [], []
-                step = max(1, 6000 // x["T"])                      # long prompts: a few rows at a time
+                step = max(1, 6000 // max(1, x["T"] * max(1, (b - a) // 160)))  # scale chunking with layer agent count
                 for i in range(0, x["B"], step):
                     ui = un[i:i + step]
                     e = x["e"][i:i + step].view(len(ui), x["T"], len(RHOS), self.nrp, c.P_r).index_select(3, self.res_patch[a:b])
@@ -243,20 +349,33 @@ class ProceduralColony:
                 z0, zv = (Z0[0], ZV[0]) if len(Z0) == 1 else (torch.cat(Z0), torch.cat(ZV))
             st = x["st"]
             A0, Az0 = (st["A"][:, l][:, None], st["Az"][:, l][:, None]) if x["T"] == 1 and st is not None else (None, None)
-            args = (l, z0, zv, code, amp, x["F"], x["Z"], A0, Az0)
-            du, off, A, Az = checkpoint(self._think, *args, use_reentrant=False) if grad else self._think(*args)
+            L0 = st["life"][:, a:b][:, None] if (self.sensory_off and x["T"] == 1 and st is not None) else None
+            args = (l, z0, zv, code, amp, x["F"], x["Z"], A0, Az0, L0)
+            du, off, A, Az, L_end = checkpoint(self._think, *args, use_reentrant=False) if grad else self._think(*args)
             if st is not None:
                 st["A"][:, l], st["Az"][:, l] = A[:, -1], Az[:, -1]
+                if self.sensory_off and L_end is not None:
+                    st["life"][:, a:b] = L_end
             x["F"], x["Z"] = x["F"] + A, x["Z"] + Az
             if grad:
                 x["du"][l], x["off"][l] = du, off
             else:                                    # one buffer for everybody: a layer picks its writers in one read
                 if "D" not in x:
                     x["D"] = torch.empty(x["B"], T_, self.n, c.P_m, device=self.dev, dtype=dt)
-                    x["O"] = torch.empty(x["B"], T_, self.n, device=self.dev, dtype=dt)
+                    if self.sensory_off:
+                        x["O"] = torch.empty(x["B"], T_, self.n, 6, device=self.dev, dtype=torch.float32)
+                    elif self.neuron_off:
+                        x["O"] = torch.empty(x["B"], T_, self.n, c.P_m, device=self.dev, dtype=dt)
+                    else:
+                        x["O"] = torch.empty(x["B"], T_, self.n, device=self.dev, dtype=dt)
                 x["D"][:, :, a:b], x["O"][:, :, a:b] = du, off
         if not self.pairs[l]:
-            return u
+            if not self.blacklist:
+                return u
+            ua = u[:, -1:] if x["last"] else u
+            onm = (x["on"][:, -1:] if x["last"] else x["on"]).float()[..., None]
+            y = (ua.float() * (1.0 - onm)).to(ua.dtype)
+            return torch.cat([u[:, :-1], y], 1) if x["last"] and u.shape[1] > 1 else y
         if grad:
             v = torch.cat([x["du"][r][:, :, k] for r, k in self.pairs[l]], 2)
             o = torch.cat([x["off"][r][:, :, k] for r, k in self.pairs[l]], 2)
@@ -265,20 +384,105 @@ class ProceduralColony:
             ids = self.writers[l]
             v, o = x["D"].index_select(2, ids), x["O"].index_select(2, ids)
         ua = u[:, -1:] if x["last"] else u
-        y = checkpoint(self._write, ua, v, o, ids, use_reentrant=False) if grad and v.requires_grad else self._write(ua, v, o, ids)
+        onm = x["on"][:, -1:] if x["last"] else x["on"]
+        if self.sensory_off:
+            # Causal per-neuron sensory features (`u_norm`, `u_ema`) at writing layer `l` (100% permutation-invariant!)
+            with torch.no_grad():
+                u_f = u.detach().float()
+                u_rms = u_f.pow(2).mean(-1, keepdim=True).sqrt() + 1e-6
+                u_norm_all = (u_f / u_rms) * x["mask"].float()[..., None]
+                st = x["st"]
+                if x["T"] > 1:
+                    u_ema_all = torch.einsum("ts,bsh->bth", x["toe_u"], u_norm_all.abs())
+                    if st is not None:
+                        st["u_ema"][:, l] = u_ema_all[:, -1].to(dt)
+                else:
+                    u_ema_all = 0.85 * st["u_ema"][:, l].float() + 0.15 * u_norm_all[:, 0].abs()
+                    st["u_ema"][:, l] = u_ema_all.to(dt)
+                    u_ema_all = u_ema_all[:, None]
+                un_a = u_norm_all[:, -1:] if x["last"] else u_norm_all
+                ue_a = u_ema_all[:, -1:] if x["last"] else u_ema_all
+            amp_w = None if self.amp is None else self.amp[ids]
+            frac_l = float(l) / float(max(1, self.L - 1))
+            if grad:
+                # Checkpoint `_write_sensory` and retain ONLY the two scalar layer stats (saves >3 GB VRAM!)
+                def _ws_ckpt(ua_, v_, o_, un_, ue_, onm_, aw_):
+                    y_, g_ = self._write_sensory(ua_, v_, o_, ids, onm_, un_, ue_, frac_l, aw_)
+                    g_eff = (1.0 - g_) if self.blacklist else g_
+                    on_f = onm_.float()
+                    on_s = on_f.sum().clamp_min(1.0)
+                    gm = (g_eff.mean(dim=-1) * on_f).sum() / on_s
+                    gr = ((g_eff * (1.0 - g_eff)).mean(dim=-1) * on_f).sum() / on_s
+                    return y_, gm, gr
+                y, gm_l, gr_l = checkpoint(_ws_ckpt, ua, v, o, un_a, ue_a, onm, amp_w, use_reentrant=False)
+                x["g_stat"][l] = (gm_l, gr_l)
+            else:
+                y, g_l = self._write_sensory(ua, v, o, ids, onm, un_a, ue_a, frac_l, amp_w)
+                if "G_lay" in x:
+                    x["G_lay"][:, l] = g_l[:, -1].to(dt)
+                if x.get("log") is not None:
+                    with torch.no_grad():
+                        x["log"].append(torch.stack([(((y - ua).float().norm(dim=-1) / ua.float().norm(dim=-1)) * onm).sum(), (g_l.mean(-1) * onm).sum(), onm.sum().float()]))
+            return torch.cat([u[:, :-1], y], 1) if x["last"] and u.shape[1] > 1 else y
+        y = checkpoint(self._write, ua, v, o, ids, onm, use_reentrant=False) if grad and v.requires_grad else self._write(ua, v, o, ids, onm)
         if x.get("log") is not None:
             with torch.no_grad():
-                onm, z = x["on"][:, -1:] if x["last"] else x["on"], torch.zeros(x["B"], T_, self.nmp, device=self.dev)
-                g = z.index_add(2, self.mlp_w[ids], o.float()).clamp(max=1.)
+                if self.neuron_off:
+                    z = torch.zeros(x["B"], T_, self.H, device=self.dev)
+                    g = z.index_add(2, self.neurons[ids].flatten(), o.flatten(2).float()).clamp(max=1.)
+                    if self.blacklist:
+                        g = 1.0 - g
+                else:
+                    z = torch.zeros(x["B"], T_, self.nmp, device=self.dev)
+                    g = z.index_add(2, self.mlp_w[ids], o.float()).clamp(max=1.)
                 x["log"].append(torch.stack([(((y - ua).float().norm(dim=-1) / ua.float().norm(dim=-1)) * onm).sum(), (g.mean(-1) * onm).sum(), onm.sum().float()]))
         return torch.cat([u[:, :-1], y], 1) if x["last"] and u.shape[1] > 1 else y
 
-    def _write(self, ua, v, o, ids):
+    def _write_sensory(self, ua, v, p_eff, ids, onm, un_a, ue_a, frac_l: float, amp_w=None):
+        """Permutation-invariant per-neuron sensory gating using live `(u_norm, |u_norm|, u_ema, spike, depth)`."""
         B, T_ = ua.shape[:2]
         W = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(2, self.neurons[ids].flatten(), v.flatten(2).float())
         cap = (self.cfg.layer_cap / (W.pow(2).sum(-1, keepdim=True) + 1e-12).sqrt()).clamp(max=1.)
-        g = torch.zeros(B, T_, self.nmp, device=self.dev, dtype=torch.float32).index_add(2, self.mlp_w[ids], o.float()).clamp(max=1.)
         nrm = ua.detach().float().norm(dim=-1, keepdim=True)
+
+        mw = self.mlp_w[ids]
+        un_w = un_a.view(B, T_, self.nmp, self.cfg.P_m).index_select(2, mw)  # (B, T_, n_w, 32)
+        ue_w = ue_a.view(B, T_, self.nmp, self.cfg.P_m).index_select(2, mw)
+        ua_w = un_w.abs()
+        pf = p_eff.float()
+        logit = (
+            pf[..., 0:1] * un_w
+            + pf[..., 1:2] * ua_w
+            + pf[..., 2:3] * ue_w
+            + pf[..., 3:4] * (ua_w - ue_w)
+            + pf[..., 4:5] * float(frac_l)
+            + pf[..., 5:6]
+        )
+        off_w = torch.sigmoid(6.0 * logit) * onm.float()[..., None, None]
+        if amp_w is not None:
+            off_w = off_w * amp_w.float()[None, None, :, None]
+        g = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(
+            2, self.neurons[ids].flatten(), off_w.flatten(2)
+        ).clamp(max=1.0)
+        mult = ((1.0 - onm.float()[..., None]) + onm.float()[..., None] * g) if self.blacklist else (1.0 - g)
+        return (ua.float() * mult + W * cap * self.beta * nrm).to(ua.dtype), g
+
+    def _write(self, ua, v, o, ids, onm=None):
+        B, T_ = ua.shape[:2]
+        W = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(2, self.neurons[ids].flatten(), v.flatten(2).float())
+        cap = (self.cfg.layer_cap / (W.pow(2).sum(-1, keepdim=True) + 1e-12).sqrt()).clamp(max=1.)
+        nrm = ua.detach().float().norm(dim=-1, keepdim=True)
+        if self.neuron_off:
+            g = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(2, self.neurons[ids].flatten(), o.flatten(2).float()).clamp(max=1.)
+            if self.blacklist:
+                # Blacklist mode: `g` is the learned activation mask `a in [0, 1]^H` on `on=1` tokens;
+                # `on=0` prompt positions stay intact (`1.0`) so Triton decode & PyTorch prefill agree 100%.
+                onf = onm.float()[..., None] if onm is not None else 1.0
+                mult = (1.0 - onf) + onf * g
+            else:
+                mult = 1.0 - g
+            return (ua.float() * mult + W * cap * self.beta * nrm).to(ua.dtype)
+        g = torch.zeros(B, T_, self.nmp, device=self.dev, dtype=torch.float32).index_add(2, self.mlp_w[ids], o.float()).clamp(max=1.)
         return (ua.float() * (1 - g).repeat_interleave(self.cfg.P_m, -1) + W * cap * self.beta * nrm).to(ua.dtype)
 
     # ------------------------------------------------------------------ evolution (V6 rules, plus the bridge coordinates)
@@ -322,11 +526,96 @@ class ProceduralColony:
 
     @classmethod
     @torch.no_grad()
+    def transplant(
+        cls,
+        src: "ProceduralColony",
+        *,
+        L: int,
+        D: int,
+        H: int,
+        last_layer: Optional[int] = None,
+        n_agents: Optional[int] = None,
+        seed: int = 0,
+        mut_std: float = 0.0,
+        from_germline: bool = False,
+        device: Optional[str] = None,
+    ) -> "ProceduralColony":
+        """Transplant an evolved colony genome (`species`, `birth`, `code`, `basis_seed`, `beta`,
+        `neuron_off`, `blacklist`, `sensory_off`, and relative bridge topology) onto a new host `(L, D, H)`.
+
+        When `from_germline=True`, initializes `ch.code` from `src.birth` (the Baldwin-assimilated
+        germline) rather than `src.code` (the previous host's adult phenotype)."""
+        dev = str(src.dev) if device is None else str(device)
+        last = (L - 1) if last_layer is None else int(last_layer)
+        n_tgt = int(src.n if n_agents is None else n_agents)
+        ch = cls(
+            n_tgt, seed=seed, L=L, D=D, H=H, last_layer=last,
+            beta=src.beta, rho_mod=src.cfg.rho_mod, basis_seed=src.basis.seed,
+            neuron_off=src.neuron_off, blacklist=src.blacklist,
+            sensory_off=src.sensory_off, device=dev,
+        )
+        ch.fast = src.fast
+        g = torch.Generator().manual_seed(int(seed))
+        tdev = ch.dev
+
+        # Evenly tile evolved individuals from `src` so every lineage is preserved proportionally
+        reps = (n_tgt + src.n - 1) // src.n
+        src_idx = torch.arange(src.n, device=src.dev).repeat(reps)[:n_tgt]
+        clone_k = (torch.arange(n_tgt, device=tdev) // src.n).long()
+
+        ch.species = src.species[src_idx].to(tdev).clone()
+        ch.birth = src.birth[src_idx].to(tdev).clone()
+        ch.code = (src.birth if from_germline else src.code)[src_idx].to(tdev).clone()
+        if float(mut_std) > 0.0:
+            noise = torch.randn(ch.birth.shape, generator=g).to(tdev) * float(mut_std)
+            # Keep first copy exact when mutating extra clones, or jitter all if seed > 0
+            ch.birth = (ch.birth + noise).clamp(-1.0, 1.0)
+            ch.code = ch.birth.clone()
+
+        # Map relative layer depth preserving local vs bridge topology
+        lr_s = src.layer_r[src_idx].to(tdev)
+        lw_s = src.layer_w[src_idx].to(tdev)
+        mp_s = src.mlp_patch[src_idx].to(tdev)
+        mw_s = src.mlp_w[src_idx].to(tdev)
+        rp_s = src.res_patch[src_idx].to(tdev)
+
+        denom = float(max(1, src.L - 1))
+        lr_n = torch.round(lr_s.float() / denom * float(last)).long().clamp(0, last)
+        lw_n = torch.round(lw_s.float() / denom * float(last)).long().clamp(0, last)
+        is_local = (lw_s == lr_s) & (mw_s == mp_s)
+        is_bridge = lw_s > lr_s
+        lw_n = torch.where(is_local, lr_n, torch.where(is_bridge, torch.maximum(lw_n, (lr_n + 1).clamp(max=last)), torch.maximum(lw_n, lr_n)))
+
+        # Spread clones across target patch buckets without stacking all copies on the same patch
+        def _map_patch(p_src: torch.Tensor, n_src: int, n_dst: int, salt: int) -> torch.Tensor:
+            if n_src == n_dst:
+                return p_src.clone()
+            # Bucket width in target patches; offset each clone `clone_k` deterministically across bucket
+            scale = float(n_dst) / float(max(1, n_src))
+            lo = torch.floor(p_src.float() * scale).long()
+            hi = torch.floor((p_src.float() + 1.0) * scale).long().clamp_min(lo + 1)
+            width = (hi - lo).clamp_min(1)
+            gs = torch.Generator().manual_seed(int(seed) + salt)
+            jitter = torch.randint(0, max(1, n_dst), (n_tgt,), generator=gs).to(tdev)
+            return (lo + (clone_k + jitter) % width).clamp(0, n_dst - 1)
+
+        rp_n = _map_patch(rp_s, src.nrp, ch.nrp, salt=17)
+        mw_n = _map_patch(mw_s, src.nmp, ch.nmp, salt=31)
+        mp_n = _map_patch(mp_s, src.nmp, ch.nmp, salt=53)
+        mp_n = torch.where(is_local, mw_n, mp_n)
+
+        ch.layer_r, ch.res_patch, ch.mlp_patch, ch.layer_w, ch.mlp_w = lr_n, rp_n, mp_n, lw_n, mw_n
+        ch.refresh()
+        return ch
+
+    @classmethod
+    @torch.no_grad()
     def recombine(cls, parents: Sequence[Tuple["ProceduralColony", torch.Tensor]], seed: int) -> "ProceduralColony":
         """Half of the child immigrates as is from the parents' elites; half crosses codes between two worlds."""
         a = parents[0][0]
         ch = cls(a.n, seed=seed, beta=a.beta, rho_mod=a.cfg.rho_mod, basis_seed=a.basis.seed, last_layer=a.last,
-                 L=a.L, D=a.D, H=a.H, device=str(a.dev))
+                 L=a.L, D=a.D, H=a.H, neuron_off=a.neuron_off, blacklist=a.blacklist,
+                 sensory_off=a.sensory_off, device=str(a.dev))
         g = torch.Generator().manual_seed(seed)
         rk = [(p, torch.argsort(cr.to(a.dev), descending=True)) for p, cr in parents]
         for i in range(ch.n):

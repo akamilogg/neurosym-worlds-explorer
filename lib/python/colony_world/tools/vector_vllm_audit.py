@@ -12,7 +12,7 @@ BASE = ROOT/'runs/spiral-graph/state_traffic_01/predictor/scale02'
 MODEL = ROOT/'runs/.models/qwen15'
 
 
-def engine(invariant,*,batch=16,cache_bytes=None):
+def engine(invariant,*,batch=16,cache_bytes=None,max_len=512):
     # Set before the first import. Keep vLLM's torch overrides local to this process.
     os.environ.update(VLLM_BATCH_INVARIANT=str(int(invariant)),
                       VLLM_ENABLE_V1_MULTIPROCESSING='0',VLLM_NO_USAGE_STATS='1',
@@ -22,7 +22,7 @@ def engine(invariant,*,batch=16,cache_bytes=None):
     assert vllm_is_batch_invariant()==invariant
     llm = vllm.LLM(model=str(MODEL),dtype='bfloat16',enforce_eager=True,
                    attention_config={'backend':'FLASH_ATTN'},seed=103,
-                   max_model_len=512,max_num_seqs=batch,max_num_batched_tokens=192*batch,
+                   max_model_len=max_len,max_num_seqs=batch,max_num_batched_tokens=192*batch,
                    kv_cache_memory_bytes=cache_bytes,
                    enable_prefix_caching=False,enable_chunked_prefill=True,
                    gpu_memory_utilization=.76,skip_tokenizer_init=True)

@@ -45,8 +45,9 @@ def _feat(x):
 
 
 @triton.jit
-def _think(H, U, Ema, A, Az, Fs, Zs, Mask, Bases, Species, Code, Rp, Mp, Dbuf, Obuf, Uoff,
-           base, n, layer, L, N, HD, frac, decay, bias, rho_mod_sc, R1, R2, R3, D: tl.constexpr, DP: tl.constexpr):
+def _think(H, U, Ema, A, Az, Fs, Zs, Mask, Bases, Species, Code, Rp, Mp, Dbuf, Obuf, Uoff, Life,
+           base, n, layer, L, N, HD, frac, decay, bias, rho_mod_sc, R1, R2, R3,
+           D: tl.constexpr, DP: tl.constexpr, NEURON_OFF: tl.constexpr, SENSORY_OFF: tl.constexpr):
     b = tl.program_id(0)
     col = tl.arange(0, 32)
     m_ = tl.load(Mask + b)
@@ -121,9 +122,31 @@ def _think(H, U, Ema, A, Az, Fs, Zs, Mask, Bases, Species, Code, Rp, Mp, Dbuf, O
         d = (c0 / tl.sqrt(tl.sum(d0 * d0, 1)))[:, None] * d0 + (c1 / tl.sqrt(tl.sum(d1 * d1, 1)))[:, None] * d1
         d = d * _frame(sp, 4, 0) * gate[:, None]
         tl.store(Dbuf + (b * N + base + t)[:, None] * 32 + col[None, :], d.to(Dbuf.dtype.element_ty), mask=ok[:, None])
-        uo = tl.load(Uoff + col, mask=col < 24, other=0.)
-        o = gate * tl.sigmoid(12. * tl.sum(c * uo[None, :], 1) - 5.)
-        tl.store(Obuf + b * N + base + t, o.to(Obuf.dtype.element_ty), mask=ok)
+        if SENSORY_OFF:
+            # Permutation-invariant 6-dim sensory directive + online in-life plasticity memory `Life`
+            ctx_sig = _tanh(_dot(ai, Bases, 19))
+            act_g = gate * m_
+            upd = ctx_sig * act_g[:, None]
+            life_m = ok[:, None] & (col[None, :] < 6)
+            h_prev = tl.load(Life + (b * N + base + t)[:, None] * 6 + col[None, :], mask=life_m, other=0.).to(tl.float32)
+            h_life = 0.90 * h_prev + 0.10 * upd
+            tl.store(Life + (b * N + base + t)[:, None] * 6 + col[None, :], h_life.to(Life.dtype.element_ty), mask=life_m)
+            ueta = tl.load(Bases + 15 * 1024 + 32 + col, mask=col < 24, other=0.)
+            eta = 0.40 * tl.sigmoid(4.0 * tl.sum(c * ueta[None, :], 1) - 1.5)
+            p_code = _dot(c, Bases, 18) * _frame(sp, 6, 0)
+            b0 = tl.where(col == 5, -0.85, 0.0)
+            p_eff = p_code + 0.35 * ctx_sig + eta[:, None] * h_life + b0[None, :]
+            tl.store(Obuf + (b * N + base + t)[:, None] * 6 + col[None, :], p_eff, mask=life_m)
+        elif NEURON_OFF:
+            uo = tl.load(Uoff + col, mask=col < 24, other=0.)
+            bo = 4.0 * tl.sum(c * uo[None, :], 1) - 3.5
+            vo = _dot(c, Bases, 17) * _frame(sp, 5, 0)
+            ov = tl.sigmoid(8.0 * vo + bo[:, None])
+            tl.store(Obuf + (b * N + base + t)[:, None] * 32 + col[None, :], ov.to(Obuf.dtype.element_ty), mask=ok[:, None])
+        else:
+            uo = tl.load(Uoff + col, mask=col < 24, other=0.)
+            o = gate * tl.sigmoid(12. * tl.sum(c * uo[None, :], 1) - 5.)
+            tl.store(Obuf + b * N + base + t, o.to(Obuf.dtype.element_ty), mask=ok)
     tl.debug_barrier()                       # everybody has read the old memory before it is overwritten
     hn = h * ih
     tl.store(ema + jd, hn.to(Ema.dtype.element_ty), mask=jd < D)
@@ -146,7 +169,32 @@ def _think(H, U, Ema, A, Az, Fs, Zs, Mask, Bases, Species, Code, Rp, Mp, Dbuf, O
 
 
 @triton.jit
-def _scatter(Dbuf, Obuf, Ids, Mw, W, Gn, n, N, HD, P):
+def _update_u_ema(U, Uema, Un, Mask, layer, L, HD):
+    """Compute normalized `Un = (u / rms(u)) * mask` and update causal `Uema[:, layer] = 0.85 * Uema + 0.15 * |Un|`."""
+    b = tl.program_id(0)
+    m_ = tl.load(Mask + b)
+    j = tl.arange(0, 1024)
+    ss = 0.
+    for i in range(0, HD, 1024):
+        ok = i + j < HD
+        u = tl.load(U + b * HD + i + j, mask=ok, other=0.).to(tl.float32)
+        ss += tl.sum(u * u, 0)
+    iu = m_ / (tl.sqrt(ss / HD) + 1e-6)
+    tl.debug_barrier()
+    ue_ptr = Uema + (b * L + layer) * HD
+    for i in range(0, HD, 1024):
+        ok = i + j < HD
+        u = tl.load(U + b * HD + i + j, mask=ok, other=0.).to(tl.float32)
+        un = u * iu
+        ue_prev = tl.load(ue_ptr + i + j, mask=ok, other=0.).to(tl.float32)
+        ue_new = 0.85 * ue_prev + 0.15 * tl.abs(un)
+        tl.store(Un + b * HD + i + j, un, mask=ok)
+        tl.store(ue_ptr + i + j, ue_new.to(Uema.dtype.element_ty), mask=ok)
+
+
+@triton.jit
+def _scatter_sens(Dbuf, Obuf, Ids, Mw, Un, Uema, W, Gn, n, N, layer, L, HD, frac):
+    """Scatter writes + permutation-invariant per-neuron sensory gate evaluated on live `(Un, |Un|, Uema, spike, frac)`."""
     b = tl.program_id(0)
     i = tl.program_id(1) * 32 + tl.arange(0, 32)
     ok, col = i < n, tl.arange(0, 32)
@@ -154,12 +202,43 @@ def _scatter(Dbuf, Obuf, Ids, Mw, W, Gn, n, N, HD, P):
     mw = tl.load(Mw + ids, mask=ok, other=0)
     d = tl.load(Dbuf + (b * N + ids)[:, None] * 32 + col[None, :], mask=ok[:, None], other=0.).to(tl.float32)
     tl.atomic_add(W + b * HD + mw[:, None] * 32 + col[None, :], d, mask=ok[:, None])
-    tl.atomic_add(Gn + b * P + mw, tl.load(Obuf + b * N + ids, mask=ok, other=0.).to(tl.float32), mask=ok)
+
+    p_base = Obuf + (b * N + ids) * 6
+    p0 = tl.load(p_base + 0, mask=ok, other=0.).to(tl.float32)[:, None]
+    p1 = tl.load(p_base + 1, mask=ok, other=0.).to(tl.float32)[:, None]
+    p2 = tl.load(p_base + 2, mask=ok, other=0.).to(tl.float32)[:, None]
+    p3 = tl.load(p_base + 3, mask=ok, other=0.).to(tl.float32)[:, None]
+    p4 = tl.load(p_base + 4, mask=ok, other=0.).to(tl.float32)[:, None]
+    p5 = tl.load(p_base + 5, mask=ok, other=0.).to(tl.float32)[:, None]
+
+    idx_n = mw[:, None] * 32 + col[None, :]
+    un = tl.load(Un + b * HD + idx_n, mask=ok[:, None], other=0.).to(tl.float32)
+    ue = tl.load(Uema + (b * L + layer) * HD + idx_n, mask=ok[:, None], other=0.).to(tl.float32)
+    ua = tl.abs(un)
+    logit = p0 * un + p1 * ua + p2 * ue + p3 * (ua - ue) + p4 * frac + p5
+    ov = tl.sigmoid(6.0 * logit)
+    tl.atomic_add(Gn + b * HD + idx_n, ov, mask=ok[:, None])
 
 
 @triton.jit
-def _apply(U, W, Gn, HD, P, beta, cap):
-    """u * (1 - silenced) + beta * |u| * write (norm capped), in place; leaves W and Gn at zero for the next layer."""
+def _scatter(Dbuf, Obuf, Ids, Mw, W, Gn, n, N, HD, P, NEURON_OFF: tl.constexpr):
+    b = tl.program_id(0)
+    i = tl.program_id(1) * 32 + tl.arange(0, 32)
+    ok, col = i < n, tl.arange(0, 32)
+    ids = tl.load(Ids + i, mask=ok, other=0)
+    mw = tl.load(Mw + ids, mask=ok, other=0)
+    d = tl.load(Dbuf + (b * N + ids)[:, None] * 32 + col[None, :], mask=ok[:, None], other=0.).to(tl.float32)
+    tl.atomic_add(W + b * HD + mw[:, None] * 32 + col[None, :], d, mask=ok[:, None])
+    if NEURON_OFF:
+        ov = tl.load(Obuf + (b * N + ids)[:, None] * 32 + col[None, :], mask=ok[:, None], other=0.).to(tl.float32)
+        tl.atomic_add(Gn + b * HD + mw[:, None] * 32 + col[None, :], ov, mask=ok[:, None])
+    else:
+        tl.atomic_add(Gn + b * P + mw, tl.load(Obuf + b * N + ids, mask=ok, other=0.).to(tl.float32), mask=ok)
+
+
+@triton.jit
+def _apply(U, W, Gn, Glay, layer, L, HD, P, beta, cap, NEURON_OFF: tl.constexpr, BLACKLIST: tl.constexpr, SAVE_GLAY: tl.constexpr):
+    """Apply per-neuron/patch gating (`u * g` if BLACKLIST else `u * (1 - g)`) + capped write, in place."""
     b = tl.program_id(0)
     j = tl.arange(0, 1024)
     su, sw = 0., 0.
@@ -170,21 +249,33 @@ def _apply(U, W, Gn, HD, P, beta, cap):
         su += tl.sum(u * u, 0)
         sw += tl.sum(w * w, 0)
     sc = beta * tl.sqrt(su) * tl.minimum(cap / tl.sqrt(sw + 1e-12), 1.)
+    tl.debug_barrier()
     for i in range(0, HD, 1024):
         ok = i + j < HD
         u = tl.load(U + b * HD + i + j, mask=ok, other=0.).to(tl.float32)
         w = tl.load(W + b * HD + i + j, mask=ok, other=0.)
-        g = tl.minimum(tl.load(Gn + b * P + (i + j) // 32, mask=ok, other=0.), 1.)
-        tl.store(U + b * HD + i + j, (u * (1. - g) + sc * w).to(U.dtype.element_ty), mask=ok)
-        tl.store(W + b * HD + i + j, tl.zeros((1024,), tl.float32), mask=ok)
+        if NEURON_OFF:
+            g = tl.minimum(tl.load(Gn + b * HD + i + j, mask=ok, other=0.), 1.)
+        else:
+            g = tl.minimum(tl.load(Gn + b * P + (i + j) // 32, mask=ok, other=0.), 1.)
+        if SAVE_GLAY:
+            tl.store(Glay + (b * L + layer) * HD + i + j, g.to(Glay.dtype.element_ty), mask=ok)
+        mult = g if BLACKLIST else (1. - g)
+        tl.store(U + b * HD + i + j, (u * mult + sc * w).to(U.dtype.element_ty), mask=ok)
     tl.debug_barrier()
-    q = tl.arange(0, 512)
-    tl.store(Gn + b * P + q, tl.zeros((512,), tl.float32), mask=q < P)
+    for i in range(0, HD, 1024):
+        ok = i + j < HD
+        tl.store(W + b * HD + i + j, tl.zeros((1024,), tl.float32), mask=ok)
+        if NEURON_OFF:
+            tl.store(Gn + b * HD + i + j, tl.zeros((1024,), tl.float32), mask=ok)
+    if not NEURON_OFF:
+        q = tl.arange(0, 512)
+        tl.store(Gn + b * P + q, tl.zeros((512,), tl.float32), mask=q < P)
 
 
 def pack(c) -> torch.Tensor:
-    """Shared bases as 32 x 32 blocks."""
-    s, K = c.basis, torch.zeros(17, 32, 32, device=c.dev)
+    """Shared bases as 32 x 32 blocks (block 17 = `V_off`, 18 = `W_sens_code`, 19 = `W_sens_ctx`)."""
+    s, K = c.basis, torch.zeros(20, 32, 32, device=c.dev)
 
     def put(i, m):
         K[i, :m.shape[0], :m.shape[1]] = m
@@ -193,7 +284,11 @@ def pack(c) -> torch.Tensor:
     put(6, s.W0_comm.T), put(7, s.V_comm.T), put(8, s.U_comm.T), put(9, s.W0_act.T), put(10, s.V_act.T), put(11, s.U_act.T)
     put(12, s.W0_write), put(13, s.U_write), put(14, s.V_write)
     K[15, 0, :4] = s.W0_ssm
+    K[15, 1, :24] = c.u_eta
     put(16, s.U_ssm)
+    put(17, c.V_off)
+    put(18, c.W_sens_code)
+    put(19, c.W_sens_ctx)
     return K.contiguous()
 
 
@@ -205,15 +300,27 @@ def supported(c) -> bool:
 def think(c, l, h, u, x):
     a, b = c.span[l]
     st, k = x["st"], c.cfg
+    life_buf = st["life"] if c.sensory_off else x["O"]
     _think[(x["B"],)](h, u, st["ema"], st["A"], st["Az"], x["F"], x["Z"], x["mask32"], c.packed, c.species, c.code, c.res_patch,
-                      c.mlp_patch, x["D"], x["O"], c.u_off, a, b - a, l, c.L, c.n, c.H, l / (c.L - 1), k.comm_decay, k.gate_bias,
-                      k.rho_mod / k.code_dim ** .5, .5, .85, .96, D=c.D, DP=2048)
+                      c.mlp_patch, x["D"], x["O"], c.u_off, life_buf, a, b - a, l, c.L, c.n, c.H, l / (c.L - 1), k.comm_decay, k.gate_bias,
+                      k.rho_mod / k.code_dim ** .5, .5, .85, .96, D=c.D, DP=2048, NEURON_OFF=c.neuron_off, SENSORY_OFF=c.sensory_off)
 
 
 def write(c, l, u, x):
     ids = c.writers[l]
-    _scatter[(x["B"], (len(ids) + 31) // 32)](x["D"], x["O"], ids, c.mlp_w, x["W"], x["G"], len(ids), c.n, c.H, c.nmp)
-    _apply[(x["B"],)](u, x["W"], x["G"], c.H, c.nmp, c.beta, c.cfg.layer_cap)
+    if c.sensory_off:
+        st = x["st"]
+        _update_u_ema[(x["B"],)](u, st["u_ema"], x["Un"], x["mask32"], l, c.L, c.H)
+        _scatter_sens[(x["B"], (len(ids) + 31) // 32)](
+            x["D"], x["O"], ids, c.mlp_w, x["Un"], st["u_ema"], x["W"], x["G"],
+            len(ids), c.n, l, c.L, c.H, float(l) / float(max(1, c.L - 1)),
+        )
+        _apply[(x["B"],)](u, x["W"], x["G"], x["G_lay"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
+                          NEURON_OFF=True, BLACKLIST=c.blacklist, SAVE_GLAY=True)
+        return u
+    _scatter[(x["B"], (len(ids) + 31) // 32)](x["D"], x["O"], ids, c.mlp_w, x["W"], x["G"], len(ids), c.n, c.H, c.nmp, NEURON_OFF=c.neuron_off)
+    _apply[(x["B"],)](u, x["W"], x["G"], x["G"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
+                      NEURON_OFF=c.neuron_off, BLACKLIST=c.blacklist, SAVE_GLAY=False)
     return u
 
 
