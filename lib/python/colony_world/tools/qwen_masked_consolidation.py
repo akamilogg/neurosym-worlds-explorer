@@ -273,6 +273,9 @@ def run_ab(args: argparse.Namespace) -> None:
         r_eq = min(48, max(int(args.lora_r), int(round(int(args.lora_r) * (D_m + H_m) / (D_m + max(1.0, sil_frac * H_m))))))
         if r_eq > int(args.lora_r):
             arm_defs.append((f"uso2_silenced_r{r_eq}", bin_mask, r_eq))
+    if args.arms != "all":
+        want = {x.strip() for x in args.arms.split(",") if x.strip()}
+        arm_defs = [x for x in arm_defs if x[0] in want]
 
     # 1. Train all arms sequentially (identical seed & example order)
     trained_dirs: Dict[str, Path] = {}
@@ -446,6 +449,7 @@ def main() -> None:
     ap.add_argument("--include-uso2-rank-matched", action="store_true")
     ap.add_argument("--pass4-n", type=int, default=100)
     ap.add_argument("--eager", action="store_true")
+    ap.add_argument("--arms", default="all")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()

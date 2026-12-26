@@ -345,8 +345,7 @@ def run_arm_calibration(
     history: List[Dict[str, Any]] = []
 
     # ---- g0: ZERO calibration evaluation on CAL_VAL! ----
-    m0 = evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[0], max_new=args.val_max_new, batch_size=args.batch_size)
-    m0.pop("neuron_off_map", None)
+    m0 = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[0], max_new=args.val_max_new, batch_size=args.batch_size))
     f0, acc0 = compute_transplant_fitness(m0, base_val, **fit_kw)
     g0_rec = dict(gen=0, fit=round(f0, 5), accepted=acc0, **m0)
     history.append(g0_rec)
@@ -386,8 +385,7 @@ def run_arm_calibration(
         gc.collect(); torch.cuda.empty_cache()
         evo_ms, evo_fs, evo_accs = [], [], []
         for col in pop:
-            m = evaluate_qwen_mode_b(host, tok, cur_evo, colony=col, max_new=args.max_new, batch_size=args.batch_size)
-            m.pop("neuron_off_map", None)
+            m = _strip_json(evaluate_qwen_mode_b(host, tok, cur_evo, colony=col, max_new=args.max_new, batch_size=args.batch_size))
             f, acc = compute_transplant_fitness(m, cur_base, **fit_kw)
             evo_ms.append(m); evo_fs.append(f); evo_accs.append(acc)
 
@@ -397,8 +395,7 @@ def run_arm_calibration(
         top_m = evo_ms[top_i]
 
         # Evaluate top-1 on CAL_VAL every round (short calibration: only 3 rounds!)
-        vm = evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[top_i], max_new=args.val_max_new, batch_size=args.batch_size)
-        vm.pop("neuron_off_map", None)
+        vm = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[top_i], max_new=args.val_max_new, batch_size=args.batch_size))
         vf, vacc = compute_transplant_fitness(vm, base_val, **fit_kw)
         val_rec = dict(gen=g + 1, world_idx=top_i, fit=round(vf, 5), accepted=vacc, evo_fit=round(evo_fs[top_i], 5), evo_accepted=evo_accs[top_i], seconds=round(time.time() - tg, 1), **vm)
         history.append(val_rec)
@@ -539,11 +536,16 @@ def main() -> None:
         ch = arm_out[arm]["champion"]
         m_c = evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=ch, max_new=args.val_max_new, batch_size=args.batch_size)
         nmap = m_c.pop("neuron_off_map")
+        amap = m_c.pop("neuron_always_off_frac", None)
         f_c, acc_c = compute_transplant_fitness(m_c, base_val, **fit_kw)
         final_table[f"arm_{arm}"] = dict(fit=round(f_c, 5), accepted=acc_c, **m_c)
         bmask = (nmap >= 0.50).float()
         torch.save(nmap, out_dir / f"m_qwen_{arm}_off_map.pt")
         torch.save(bmask, out_dir / f"m_qwen_{arm}_hard_bin.pt")
+        if amap is not None:
+            always_mask = (amap >= 0.85).float()
+            torch.save(amap, out_dir / f"m_qwen_{arm}_always_off_frac.pt")
+            torch.save(always_mask, out_dir / f"m_qwen_{arm}_always_off_bin.pt")
 
         if arm == "T":
             # Ablate writing (beta=0) to measure whether active writing (beta=0.06) helped on Qwen!
@@ -556,6 +558,33 @@ def main() -> None:
             m_hb = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=bmask, max_new=args.val_max_new, batch_size=args.batch_size))
             f_hb, acc_hb = compute_transplant_fitness(m_hb, base_val, **fit_kw)
             final_table["arm_T_hard_bin"] = dict(fit=round(f_hb, 5), accepted=acc_hb, **m_hb)
+
+            if amap is not None:
+                m_ao = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=always_mask, max_new=args.val_max_new, batch_size=args.batch_size))
+                f_ao, acc_ao = compute_transplant_fitness(m_ao, base_val, **fit_kw)
+                final_table["arm_T_always_off85"] = dict(fit=round(f_ao, 5), accepted=acc_ao, **m_ao)
+
+                rao_runs = []
+                for rs in range(801, 801 + args.n_ctrl_seeds):
+                    rm_a = make_random_neuron_within_layer_mask(always_mask, seed=rs)
+                    mr_a = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=rm_a, max_new=args.val_max_new, batch_size=args.batch_size))
+                    fr_a, accr_a = compute_transplant_fitness(mr_a, base_val, **fit_kw)
+                    mr_a["fit"] = round(fr_a, 5); mr_a["accepted"] = accr_a
+                    rao_runs.append(mr_a)
+                na = float(len(rao_runs))
+                final_table["rand_always85_withinL"] = dict(
+                    fit=round(sum(x["fit"] for x in rao_runs) / na, 5),
+                    accepted=all(x["accepted"] for x in rao_runs),
+                    c_ok=round(sum(x["c_ok"] for x in rao_runs) / na, 2), c_n=rao_runs[0]["c_n"],
+                    anc_ok=round(sum(x["anc_ok"] for x in rao_runs) / na, 2), anc_n=rao_runs[0]["anc_n"],
+                    anc_acc=round(sum(x["anc_acc"] for x in rao_runs) / na, 4),
+                    res_ok=round(sum(x["res_ok"] for x in rao_runs) / na, 2), res_n=rao_runs[0]["res_n"],
+                    res_acc=round(sum(x["res_acc"] for x in rao_runs) / na, 4),
+                    ended_rate=round(sum(x["ended_rate"] for x in rao_runs) / na, 4),
+                    patch_off=round(sum(x["patch_off"] for x in rao_runs) / na, 4),
+                    hard_off_80=round(sum(x["hard_off_80"] for x in rao_runs) / na, 4),
+                    grey_frac=0.0, seeds=rao_runs,
+                )
 
             rw_runs = []
             for rs in range(701, 701 + args.n_ctrl_seeds):

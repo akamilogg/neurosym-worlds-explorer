@@ -810,6 +810,7 @@ def hybrid_mode_a_lifetime_and_reproduce(
     life_delta = float((col.code.float() - col.birth.float()).norm(dim=-1).mean().item())
     if do_reproduce:
         col.reproduce(credit_acc, gen)
+    torch.cuda.empty_cache()
     return dict(loss=round(loss_last, 4), cos=round(cos_last, 4), off=round(off_last, 4),
                 life_delta=round(life_delta, 4), credit=credit_acc.detach().cpu())
 
@@ -994,6 +995,7 @@ def run_evolution_arm(
     blacklist: bool = False,
     sensory_off: bool = False,
     baldwin: bool = False,
+    seed_germlines: Optional[Sequence[str]] = None,
     tokenizer: Any = None,
 ) -> Dict[str, Any]:
     assert arm_name in ("mode_b", "hybrid")
@@ -1014,6 +1016,50 @@ def run_evolution_arm(
         min_cand_layers=min_cand_layers, max_cand_layers=max_cand_layers,
         neuron_off=neuron_off, blacklist=blacklist, sensory_off=sensory_off, device=str(host.dev),
     )
+    world_origins: List[str] = ["fresh_random"] * n_worlds
+    if seed_germlines:
+        # Closed-loop Gen-1 -> Gen-2 tournament: half evolved lineages (exact + back-transplanted +
+        # recombined + mutated/noisy) vs half fresh random founders!
+        loaded_srcs: List[ProceduralColony] = []
+        for sp_path in seed_germlines:
+            sd_s = torch.load(sp_path, map_location="cpu", weights_only=False)
+            c_s = ProceduralColony.from_state(sd_s, device="cpu")
+            c_tr = ProceduralColony.transplant(
+                c_s, L=L, D=D, H=H, n_agents=n_agents, seed=seed + 37 * len(loaded_srcs),
+                mut_std=0.0, from_germline=True, device=str(host.dev),
+            )
+            c_tr.fast = True
+            loaded_srcs.append(c_tr)
+        n_evo_slots = max(1, n_worlds // 2)
+        for slot in range(min(n_evo_slots, n_worlds)):
+            if slot < len(loaded_srcs):
+                pop[slot] = _clone_colony(loaded_srcs[slot])
+                world_origins[slot] = f"evolved_src{slot}"
+            elif len(loaded_srcs) >= 2 and slot == len(loaded_srcs):
+                # Recombine Gen-1 SmolLM2 + Gen-1 Qwen back-transplanted germlines + noise!
+                pa, pb = loaded_srcs[0], loaded_srcs[1]
+                ch_r = ProceduralColony.recombine(
+                    [(pa, torch.zeros(pa.n)), (pb, torch.zeros(pb.n))],
+                    seed=seed + 9001 + slot,
+                )
+                g_m = torch.Generator().manual_seed(seed + 9101 + slot)
+                with torch.no_grad():
+                    ch_r.birth.copy_((ch_r.birth + 0.06 * torch.randn(ch_r.birth.shape, generator=g_m).to(ch_r.dev)).clamp(-1.0, 1.0))
+                    ch_r.code.copy_(ch_r.birth)
+                ch_r.fast = True
+                ch_r.refresh()
+                pop[slot] = ch_r
+                world_origins[slot] = "evolved_recomb"
+            else:
+                src_k = loaded_srcs[slot % len(loaded_srcs)]
+                ch_m = ProceduralColony.transplant(
+                    src_k, L=L, D=D, H=H, n_agents=n_agents, seed=seed + 9201 + slot,
+                    mut_std=0.10, from_germline=True, device=str(host.dev),
+                )
+                ch_m.fast = True
+                pop[slot] = ch_m
+                world_origins[slot] = f"evolved_mut{slot}"
+        print(f"  [GEN-2 LINEAGE TOURNAMENT] World origins: {world_origins}", flush=True)
     best_col: Optional[ProceduralColony] = None
     best_val_fit = -1e18
     best_val_metrics: Optional[Dict[str, Any]] = None
@@ -1097,6 +1143,9 @@ def run_evolution_arm(
             top_evo_fit=round(evo_fits[top_i], 5),
             mean_evo_fit=round(sum(evo_fits) / len(evo_fits), 5),
             top_world_idx=int(top_i),
+            top_origin=world_origins[top_i],
+            pop_origins=list(world_origins),
+            pop_fits=[round(x, 4) for x in evo_fits],
             pop_h80_min=round(min(h80_all), 4),
             pop_h80_max=round(max(h80_all), 4),
             top_evo_sim=top_m["sim_self"],
@@ -1118,7 +1167,7 @@ def run_evolution_arm(
         v_s = f" | VAL fit={val_rec['fit']:+.4f} cb={val_rec['cb_contrast']:+.4f} poff={val_rec['patch_off']:.3f} h80={val_rec.get('hard_off_80',0):.3f}" if val_rec else ""
         b_s = f" eta={eta_mean:.3f} ld={mean_ld:.3f}" if sensory_off else ""
         print(
-            f"  [{arm_name:6s} g{g+1:2d}/{n_gens} f{fold_i} w{top_i}] EVO top_fit={evo_fits[top_i]:+.4f} (base={compute_fitness(cur_base_evo, cur_base_evo, **fit_kw):+.4f}) "
+            f"  [{arm_name:6s} g{g+1:2d}/{n_gens} f{fold_i} w{top_i}({world_origins[top_i]})] EVO top_fit={evo_fits[top_i]:+.4f} (base={compute_fitness(cur_base_evo, cur_base_evo, **fit_kw):+.4f}) "
             f"sim={top_m['sim_self']:.4f} cb={top_m['cb_contrast']:+.4f} end={top_m['ended_rate']:.2f} "
             f"poff={top_m['patch_off']:.3f} h50={top_m.get('hard_off_50',0):.3f} h80={top_m.get('hard_off_80',0):.3f} grey={top_m.get('grey_frac',0):.3f} "
             f"[pop_h80={min(h80_all):.3f}..{max(h80_all):.3f}]{b_s}{v_s} ({dt_g:.1f}s)",
@@ -1144,6 +1193,7 @@ def run_evolution_arm(
                 # 2) Build next generation: [0]=safety adult elite, [1..2]=Baldwin mitosis+migration of top-2, [3..]=credit-aligned cross-world recombine!
                 rng_g = random.Random(seed + 50000 + 313 * g)
                 next_pop: List[ProceduralColony] = [safety_elite]
+                next_origins: List[str] = [world_origins[order[0]]]
                 for rank_k in range(min(2, len(par_germs))):
                     if len(next_pop) >= n_worlds:
                         break
@@ -1152,14 +1202,18 @@ def run_evolution_arm(
                     gen_b = torch.Generator().manual_seed(seed + 70000 + 313 * g + 17 * rank_k)
                     c_mit.reproduce(cr_k, gen_b)
                     next_pop.append(c_mit)
+                    next_origins.append(world_origins[order[rank_k]])
                 ci = 0
                 while len(next_pop) < n_worlds:
                     ia, ib = rng_g.sample(range(len(par_germs)), 2)
                     ch = ProceduralColony.recombine([(par_germs[ia], par_creds[ia]), (par_germs[ib], par_creds[ib])], seed=seed + 50000 + 313 * g + 131 * ci + 7)
                     ch.fast = True
                     next_pop.append(ch)
+                    oa, ob = world_origins[order[ia]], world_origins[order[ib]]
+                    next_origins.append(oa if oa == ob else ("evolved+rand" if ("fresh" in oa or "fresh" in ob) else "evolved_recomb"))
                     ci += 1
                 pop = next_pop
+                world_origins = next_origins
                 world_credits = [par_creds[0]] + [None] * max(0, n_worlds - 1)
             else:
                 pop = mode_b_offspring(pop, order, seed=seed + 50000 + 313 * g, off_bias=off_bias, credits=world_credits)
@@ -1246,21 +1300,26 @@ def run_experiment(args: argparse.Namespace) -> None:
         f"folds={args.evo_folds}, max_new={args.max_new}, test_max_new={args.test_max_new} ===",
         flush=True,
     )
-    panels = build_panels(SMOL_DIR, seed=args.seed, domain_filter=args.domain_filter, n_evo_folds=args.evo_folds)
+    smol_dir = Path(args.smol_dir)
+    panels = build_panels(smol_dir, seed=args.seed, domain_filter=args.domain_filter, n_evo_folds=args.evo_folds)
     print(
-        f"Panels (strict disjoint prompts): EVO={len(panels['evo_all']['prompts'])} ({len(panels['evo_folds'])} folds x {len(panels['evo']['prompts'])}) "
+        f"Panels (strict disjoint prompts, dir={smol_dir}): EVO={len(panels['evo_all']['prompts'])} ({len(panels['evo_folds'])} folds x {len(panels['evo']['prompts'])}) "
         f"| VAL={len(panels['val']['prompts'])} | TEST={len(panels['test']['prompts'])} "
         f"(TEST domains={dict(Counter(panels['test']['domains']))})",
         flush=True,
     )
 
-    tok = AutoTokenizer.from_pretrained(SMOL_DIR / "tok3_e3_model", local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(SMOL_DIR / "tok3_e3_model", dtype=torch.bfloat16).to("cuda")
+    smol_model_dir = Path(args.smol_model) if args.smol_model else (SMOL_DIR / "tok3_e3_model")
+    maps_path = Path(args.maps_path) if args.maps_path else (smol_dir / "tok3_maps.pt")
+    if not maps_path.exists():
+        maps_path = SMOL_DIR / "tok3_maps.pt"
+    tok = AutoTokenizer.from_pretrained(smol_model_dir, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(smol_model_dir, dtype=torch.bfloat16).to("cuda")
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
     maps = nn.ModuleList([nn.Linear(576, 128), nn.Linear(576, 128)]).to("cuda")
-    maps.load_state_dict(torch.load(SMOL_DIR / "tok3_maps.pt", map_location="cuda", weights_only=False))
+    maps.load_state_dict(torch.load(maps_path, map_location="cuda", weights_only=False))
     maps.eval()
     for p in maps.parameters():
         p.requires_grad_(False)
@@ -1283,6 +1342,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         flush=True,
     )
 
+    seed_germs = [x.strip() for x in args.seed_germlines.split(",") if x.strip()] if args.seed_germlines else None
     arms_to_run = ["mode_b", "hybrid"] if args.arm == "both" else [args.arm]
     arm_results: Dict[str, Any] = {}
     for arm in arms_to_run:
@@ -1296,7 +1356,8 @@ def run_experiment(args: argparse.Namespace) -> None:
             sim_tol=args.sim_tol, cb_tol=args.cb_tol, nll_margin=args.nll_margin,
             min_cand_layers=args.min_cand_layers, max_cand_layers=args.max_cand_layers,
             off_bias=args.off_bias, neuron_off=args.neuron_off or args.blacklist or args.sensory_off,
-            blacklist=args.blacklist, sensory_off=args.sensory_off, baldwin=args.baldwin, tokenizer=tok,
+            blacklist=args.blacklist, sensory_off=args.sensory_off, baldwin=args.baldwin,
+            seed_germlines=seed_germs, tokenizer=tok,
         )
         arm_results[arm] = res
         gc.collect(); torch.cuda.empty_cache()
@@ -1443,6 +1504,10 @@ def main():
     ap.add_argument("--blacklist", action="store_true")
     ap.add_argument("--sensory-off", action="store_true")
     ap.add_argument("--baldwin", action="store_true")
+    ap.add_argument("--smol-dir", default=str(SMOL_DIR))
+    ap.add_argument("--smol-model", default="")
+    ap.add_argument("--maps-path", default="")
+    ap.add_argument("--seed-germlines", default="")
     ap.add_argument("--domain-filter", default="all", choices=["all", "gsm", "science", "commonsense"])
     ap.add_argument("--seed", type=int, default=101)
     args = ap.parse_args()

@@ -301,6 +301,7 @@ def evaluate_qwen_mode_b(
 
     off_layer_sum = torch.zeros(L_layers, device=dev, dtype=torch.float32)
     off_neuron_sum = torch.zeros(L_layers, H_mlp, device=dev, dtype=torch.float32) if (colony is not None and colony.neuron_off) else None
+    off_always_sum = torch.zeros(L_layers, H_mlp, device=dev, dtype=torch.float32) if (colony is not None and colony.neuron_off) else None
     off_steps_total = 0.0
 
     def _record_off(live_b: int, active_mask: torch.Tensor) -> None:
@@ -311,6 +312,7 @@ def evaluate_qwen_mode_b(
             if colony.blacklist:
                 g_lh = 1.0 - g_lh
             off_neuron_sum.add_((g_lh * am[:, None, None]).sum(dim=0))
+            off_always_sum.add_(((g_lh >= 0.80).float() * am[:, None, None]).sum(dim=0))
             off_layer_sum.add_((g_lh.mean(dim=2) * am[:, None]).sum(dim=0))
             off_steps_total += float(am.sum().item())
         elif colony is not None and "O" in colony.ctx:
@@ -323,6 +325,7 @@ def evaluate_qwen_mode_b(
             g_flat.clamp_(max=1.0)
             g_lh = g_flat.view(live_b, L_layers, H_mlp)
             off_neuron_sum.add_((g_lh * am[:, None, None]).sum(dim=0))
+            off_always_sum.add_(((g_lh >= 0.80).float() * am[:, None, None]).sum(dim=0))
             off_layer_sum.add_((g_lh.mean(dim=2) * am[:, None]).sum(dim=0))
             off_steps_total += float(am.sum().item())
         elif static_patch_off is not None:
@@ -454,6 +457,7 @@ def evaluate_qwen_mode_b(
 
     layer_off = (off_layer_sum / max(1.0, off_steps_total)).cpu()
     nmap = (off_neuron_sum / max(1.0, off_steps_total)).cpu() if off_neuron_sum is not None else None
+    amap = (off_always_sum / max(1.0, off_steps_total)).cpu() if off_always_sum is not None else None
     if nmap is None and static_patch_off is not None:
         m_st = static_patch_off.float().cpu().clamp(0.0, 1.0)
         nmap = m_st if m_st.shape[-1] == H_mlp else m_st.repeat_interleave(32, dim=-1)
@@ -461,6 +465,7 @@ def evaluate_qwen_mode_b(
     poff = float(layer_off.mean().item())
     h50 = float((nmap >= 0.50).float().mean().item()) if nmap is not None else 0.0
     h80 = float((nmap >= 0.80).float().mean().item()) if nmap is not None else 0.0
+    always85 = float((amap >= 0.85).float().mean().item()) if amap is not None else h80
     grey = float((nmap * (1.0 - nmap)).mean().item()) if nmap is not None else 0.0
 
     return dict(
@@ -480,9 +485,11 @@ def evaluate_qwen_mode_b(
         patch_off=round(poff, 4),
         hard_off_50=round(h50, 4),
         hard_off_80=round(h80, 4),
+        always_off_85=round(always85, 4),
         grey_frac=round(grey, 4),
         layer_off_profile=[round(float(v), 4) for v in layer_off.tolist()],
         neuron_off_map=nmap,
+        neuron_always_off_frac=amap,
         by_domain=by_dom,
     )
 
