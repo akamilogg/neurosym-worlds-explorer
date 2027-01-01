@@ -45,7 +45,7 @@ class ProceduralColony:
     def __init__(self, n: int, *, seed: int = 0, L: int = 28, D: int = 1536, H: int = 8960, last_layer: int = 25,
                  n_species: int = 0, bridge_frac: float = 0.5, beta: float = 0.06, rho_mod: float = 4.0,
                  basis_seed: int = 42, neuron_off: bool = False, blacklist: bool = False,
-                 sensory_off: bool = False, device: str = "cuda"):
+                 sensory_off: bool = False, active_write: bool = True, device: str = "cuda"):
         self.cfg = MobileExplorerConfig(n_agents=n, rho_mod=rho_mod, beta=beta)
         self.basis = SharedProceduralBasis(self.cfg, seed=basis_seed, device=device)
         self.n, self.L, self.D, self.H, self.last = n, L, D, H, last_layer
@@ -54,6 +54,7 @@ class ProceduralColony:
         self.blacklist = bool(blacklist)
         self.sensory_off = bool(sensory_off)
         self.neuron_off = bool(neuron_off or self.blacklist or self.sensory_off)
+        self.active_write = bool(active_write)
         g = torch.Generator().manual_seed(seed)
         ns = n_species or max(8, n // 16)
         ri = lambda hi, k=n: torch.randint(0, hi, (k,), generator=g)
@@ -146,14 +147,16 @@ class ProceduralColony:
         d = {k: getattr(self, k).detach().cpu() for k in ("species", "birth", "code") + COORDS}
         return dict(d, n=self.n, beta=self.beta, rho_mod=self.cfg.rho_mod, basis_seed=self.basis.seed,
                     last=self.last, L=self.L, D=self.D, H=self.H, fast=self.fast,
-                    neuron_off=self.neuron_off, blacklist=self.blacklist, sensory_off=self.sensory_off)
+                    neuron_off=self.neuron_off, blacklist=self.blacklist, sensory_off=self.sensory_off,
+                    active_write=self.active_write)
 
     @classmethod
-    def from_state(cls, s: Dict[str, Any], device: str = "cuda") -> "ProceduralColony":
+    def from_state(cls, s: Dict[str, Any], device: str = "cuda", active_write: Optional[bool] = None) -> "ProceduralColony":
+        aw = bool(s.get("active_write", True)) if active_write is None else bool(active_write)
         o = cls(s["n"], beta=s["beta"], rho_mod=s["rho_mod"], basis_seed=s["basis_seed"], last_layer=s["last"],
                 L=s.get("L",28), D=s.get("D",1536), H=s.get("H",8960),
                 neuron_off=bool(s.get("neuron_off", False)), blacklist=bool(s.get("blacklist", False)),
-                sensory_off=bool(s.get("sensory_off", False)), device=device)
+                sensory_off=bool(s.get("sensory_off", False)), active_write=aw, device=device)
         o.fast = s.get("fast",True)
         for k in ("species", "birth", "code") + COORDS:
             setattr(o, k, s[k].to(device))
@@ -165,11 +168,17 @@ class ProceduralColony:
 
     # ------------------------------------------------------------------ physics
     def begin(self, B: int, T: int, *, on: torch.Tensor, mask: torch.Tensor, state: Optional[Dict] = None,
-              act_last: bool = False) -> None:
+              act_last: bool = False, observe_only: bool = False,
+              F_init: Optional[torch.Tensor] = None, Z_init: Optional[torch.Tensor] = None) -> None:
         """`on` (B, T): where it may write. `mask` (B, T): real tokens. `state`: carried between decoding steps.
-        `act_last`: only the last position writes (prompt pass)."""
-        self.ctx = dict(B=B, T=T, on=on.to(self.dt), mask=mask.to(self.dt), st=state, last=act_last, F=0., Z=0., du={}, off={},
-                        g_stat={}, ratio=[])
+        `act_last`: only the last position writes (prompt pass). `observe_only`: update causal memory (`ema, A, Az, life, u_ema`)
+        and accumulate `(F, Z)` across all layers with ZERO perturbation to `u` (`0.000000` bit-exact host pass).
+        `F_init`/`Z_init`: optional top-down message field fed back from the previous latent loop iteration."""
+        self.ctx = dict(B=B, T=T, on=on.to(self.dt), mask=mask.to(self.dt), st=state, last=act_last,
+                        observe_only=bool(observe_only),
+                        F=(0. if F_init is None else F_init.to(device=self.dev, dtype=self.dt)),
+                        Z=(0. if Z_init is None else Z_init.to(device=self.dev, dtype=self.dt)),
+                        du={}, off={}, g_stat={}, ratio=[])
         if T > 1:
             self.ctx["toe"] = [_toeplitz(r, T, self.dev, self.dt) * (1 - r) for r in RHOS]
             self.ctx["toe_c"] = _toeplitz(self.cfg.comm_decay, T, self.dev, self.dt)
@@ -203,9 +212,20 @@ class ProceduralColony:
                     self._buf = dict(D=z(B, self.n, 32, dt=self.dt), O=z(B, self.n, dt=self.dt), W=z(B, self.H), G=z(B, self.nmp))
             if self.sensory_off:
                 self._buf["G_lay"].zero_()
-            x.update(self._buf, F=z(B, 6, 8), Z=z(B, 6), mask32=mask.reshape(B).float())
+            F0_f = z(B, 6, 8) if F_init is None else F_init.detach().to(device=self.dev, dtype=torch.float32).clone().contiguous()
+            Z0_f = z(B, 6) if Z_init is None else Z_init.detach().to(device=self.dev, dtype=torch.float32).clone().contiguous()
+            x.update(self._buf, F=F0_f, Z=Z0_f, mask32=mask.reshape(B).float(), on32=on.reshape(B).float().contiguous())
         elif self.sensory_off and not torch.is_grad_enabled():
             x["G_lay"] = torch.zeros(B, self.L, self.H, device=self.dev, dtype=self.dt)
+
+    @staticmethod
+    def clone_state(state: Dict) -> Dict:
+        return {n: v.clone() for n, v in state.items()}
+
+    @staticmethod
+    def scatter_state(dst: Dict, idx: torch.Tensor, src: Dict) -> None:
+        for n, v in src.items():
+            dst[n][idx] = v
 
     @staticmethod
     def select(state: Dict, k: torch.Tensor) -> Dict:
@@ -326,6 +346,10 @@ class ProceduralColony:
             v = u.contiguous()
             if b > a:
                 kernels.think(self, l, x["h"], v, x)
+            if x.get("observe_only", False):
+                if len(self.writers[l]):
+                    kernels.observe_u_ema(self, l, v, x)
+                return u
             if len(self.writers[l]):
                 return kernels.write(self, l, v, x)
             if self.blacklist:
@@ -369,6 +393,21 @@ class ProceduralColony:
                     else:
                         x["O"] = torch.empty(x["B"], T_, self.n, device=self.dev, dtype=dt)
                 x["D"][:, :, a:b], x["O"][:, :, a:b] = du, off
+        if x.get("observe_only", False):
+            # Update `u_ema` causally in PyTorch reference path too, then return `u` 100% untouched!
+            if self.sensory_off and self.pairs[l]:
+                with torch.no_grad():
+                    u_f = u.detach().float()
+                    u_rms = u_f.pow(2).mean(-1, keepdim=True).sqrt() + 1e-6
+                    u_norm_all = (u_f / u_rms) * x["mask"].float()[..., None]
+                    st = x["st"]
+                    if x["T"] > 1:
+                        u_ema_all = torch.einsum("ts,bsh->bth", x["toe_u"], u_norm_all.abs())
+                        if st is not None:
+                            st["u_ema"][:, l] = u_ema_all[:, -1].to(dt)
+                    elif st is not None:
+                        st["u_ema"][:, l] = (0.85 * st["u_ema"][:, l].float() + 0.15 * u_norm_all[:, 0].abs()).to(dt)
+            return u
         if not self.pairs[l]:
             if not self.blacklist:
                 return u
@@ -442,6 +481,8 @@ class ProceduralColony:
         """Permutation-invariant per-neuron sensory gating using live `(u_norm, |u_norm|, u_ema, spike, depth)`."""
         B, T_ = ua.shape[:2]
         W = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(2, self.neurons[ids].flatten(), v.flatten(2).float())
+        if self.active_write:
+            W = W * (ua.detach().abs() > 1e-5).to(W.dtype)
         cap = (self.cfg.layer_cap / (W.pow(2).sum(-1, keepdim=True) + 1e-12).sqrt()).clamp(max=1.)
         nrm = ua.detach().float().norm(dim=-1, keepdim=True)
 
@@ -470,6 +511,8 @@ class ProceduralColony:
     def _write(self, ua, v, o, ids, onm=None):
         B, T_ = ua.shape[:2]
         W = torch.zeros(B, T_, self.H, device=self.dev, dtype=torch.float32).index_add(2, self.neurons[ids].flatten(), v.flatten(2).float())
+        if self.active_write:
+            W = W * (ua.detach().abs() > 1e-5).to(W.dtype)
         cap = (self.cfg.layer_cap / (W.pow(2).sum(-1, keepdim=True) + 1e-12).sqrt()).clamp(max=1.)
         nrm = ua.detach().float().norm(dim=-1, keepdim=True)
         if self.neuron_off:
@@ -487,7 +530,7 @@ class ProceduralColony:
 
     # ------------------------------------------------------------------ evolution (V6 rules, plus the bridge coordinates)
     @torch.no_grad()
-    def reproduce(self, credit: torch.Tensor, g: torch.Generator) -> Dict[str, int]:
+    def reproduce(self, credit: torch.Tensor, g: torch.Generator, *, mlp_layers: Optional[Sequence[int]] = None) -> Dict[str, int]:
         """The worst quarter dies; the best quarter leaves offspring with half of what was learned in life."""
         c, n, dev = self.cfg, self.n, self.dev
         k = max(1, int(round(c.replace_frac * n)))
@@ -506,9 +549,17 @@ class ProceduralColony:
         self.birth[dst] = child
         self.species[dst] = sp
         co = {a: getattr(self, a)[src].clone() for a in COORDS}
+        mlp_t = None
+        if mlp_layers is not None and len(mlp_layers) > 0:
+            mlp_t = torch.tensor(sorted(int(x) for x in mlp_layers), dtype=torch.long, device=dev)
+            # Map physical layer IDs -> dense MLP-index space [0..M-1] before local migration
+            for lk in ("layer_r", "layer_w"):
+                idx_m = torch.searchsorted(mlp_t, co[lk]).clamp(0, len(mlp_t) - 1)
+                co[lk] = idx_m
         mig, jump = rnd(k) < c.migrate_prob, rnd(k) < .2
         ri = lambda hi: torch.randint(0, hi, (k,), generator=g).to(dev)
-        lim = dict(layer_r=self.last + 1, res_patch=self.nrp, mlp_patch=self.nmp, layer_w=self.last + 1, mlp_w=self.nmp)
+        n_lay_space = len(mlp_t) if mlp_t is not None else (self.last + 1)
+        lim = dict(layer_r=n_lay_space, res_patch=self.nrp, mlp_patch=self.nmp, layer_w=n_lay_space, mlp_w=self.nmp)
         pick = ri(len(COORDS))
         same = (co["layer_w"] == co["layer_r"]) & (co["mlp_w"] == co["mlp_patch"])
         for i, a in enumerate(COORDS):
@@ -518,6 +569,9 @@ class ProceduralColony:
         keep = same & ~(rnd(k) < .1)                                      # a local individual stays local, 1 in 10 opens a bridge
         co["layer_w"] = torch.where(keep, co["layer_r"], torch.maximum(co["layer_w"], co["layer_r"]))
         co["mlp_w"] = torch.where(keep, co["mlp_patch"], co["mlp_w"])
+        if mlp_t is not None:
+            co["layer_r"] = mlp_t[co["layer_r"]]
+            co["layer_w"] = mlp_t[co["layer_w"]]
         for a in COORDS:
             getattr(self, a)[dst] = co[a]
         self.code = self.birth.clone()
@@ -538,21 +592,26 @@ class ProceduralColony:
         seed: int = 0,
         mut_std: float = 0.0,
         from_germline: bool = False,
+        target_mlp_layers: Optional[Sequence[int]] = None,
         device: Optional[str] = None,
     ) -> "ProceduralColony":
         """Transplant an evolved colony genome (`species`, `birth`, `code`, `basis_seed`, `beta`,
         `neuron_off`, `blacklist`, `sensory_off`, and relative bridge topology) onto a new host `(L, D, H)`.
 
         When `from_germline=True`, initializes `ch.code` from `src.birth` (the Baldwin-assimilated
-        germline) rather than `src.code` (the previous host's adult phenotype)."""
+        germline) rather than `src.code` (the previous host's adult phenotype).
+        When `target_mlp_layers` is given (e.g. dynamically discovered MLP layers on a hybrid architecture),
+        relative depth `(layer_r / (L_src - 1), layer_w / (L_src - 1))` maps onto those MLP layers preserving
+        local vs cross-layer bridge topology."""
         dev = str(src.dev) if device is None else str(device)
-        last = (L - 1) if last_layer is None else int(last_layer)
+        mlp_list = sorted(int(x) for x in target_mlp_layers) if target_mlp_layers is not None else None
+        last = (max(mlp_list) if mlp_list else (L - 1)) if last_layer is None else int(last_layer)
         n_tgt = int(src.n if n_agents is None else n_agents)
         ch = cls(
             n_tgt, seed=seed, L=L, D=D, H=H, last_layer=last,
             beta=src.beta, rho_mod=src.cfg.rho_mod, basis_seed=src.basis.seed,
             neuron_off=src.neuron_off, blacklist=src.blacklist,
-            sensory_off=src.sensory_off, device=dev,
+            sensory_off=src.sensory_off, active_write=src.active_write, device=dev,
         )
         ch.fast = src.fast
         g = torch.Generator().manual_seed(int(seed))
@@ -580,11 +639,20 @@ class ProceduralColony:
         rp_s = src.res_patch[src_idx].to(tdev)
 
         denom = float(max(1, src.L - 1))
-        lr_n = torch.round(lr_s.float() / denom * float(last)).long().clamp(0, last)
-        lw_n = torch.round(lw_s.float() / denom * float(last)).long().clamp(0, last)
         is_local = (lw_s == lr_s) & (mw_s == mp_s)
         is_bridge = lw_s > lr_s
-        lw_n = torch.where(is_local, lr_n, torch.where(is_bridge, torch.maximum(lw_n, (lr_n + 1).clamp(max=last)), torch.maximum(lw_n, lr_n)))
+        if mlp_list:
+            mlp_t = torch.tensor(mlp_list, dtype=torch.long, device=tdev)
+            m_last = len(mlp_list) - 1
+            kr = torch.round(lr_s.float() / denom * float(m_last)).long().clamp(0, m_last)
+            kw = torch.round(lw_s.float() / denom * float(m_last)).long().clamp(0, m_last)
+            kw = torch.where(is_local, kr, torch.where(is_bridge, torch.maximum(kw, (kr + 1).clamp(max=m_last)), torch.maximum(kw, kr)))
+            lr_n = mlp_t[kr]
+            lw_n = mlp_t[kw]
+        else:
+            lr_n = torch.round(lr_s.float() / denom * float(last)).long().clamp(0, last)
+            lw_n = torch.round(lw_s.float() / denom * float(last)).long().clamp(0, last)
+            lw_n = torch.where(is_local, lr_n, torch.where(is_bridge, torch.maximum(lw_n, (lr_n + 1).clamp(max=last)), torch.maximum(lw_n, lr_n)))
 
         # Spread clones across target patch buckets without stacking all copies on the same patch
         def _map_patch(p_src: torch.Tensor, n_src: int, n_dst: int, salt: int) -> torch.Tensor:
@@ -615,7 +683,7 @@ class ProceduralColony:
         a = parents[0][0]
         ch = cls(a.n, seed=seed, beta=a.beta, rho_mod=a.cfg.rho_mod, basis_seed=a.basis.seed, last_layer=a.last,
                  L=a.L, D=a.D, H=a.H, neuron_off=a.neuron_off, blacklist=a.blacklist,
-                 sensory_off=a.sensory_off, device=str(a.dev))
+                 sensory_off=a.sensory_off, active_write=a.active_write, device=str(a.dev))
         g = torch.Generator().manual_seed(seed)
         rk = [(p, torch.argsort(cr.to(a.dev), descending=True)) for p, cr in parents]
         for i in range(ch.n):
@@ -766,3 +834,265 @@ class ColonyHost:
             x = torch.where(x == eos, x, y)
             out[live, c - L + 1] = x
         return out.cpu()
+
+    @torch.no_grad()
+    def generate_gated(
+        self,
+        prompts: Sequence[Sequence[int]],
+        max_new: int,
+        eos: int,
+        *,
+        entropy_thresh: float = 0.35,
+        latent_loops: int = 1,
+        top_down_feedback: bool = True,
+        top_down_decay: float = 0.5,
+        active_prompt_mask: Optional[Sequence[bool]] = None,
+        tau: float = 0.0,
+        top_p: float = 1.0,
+        gen: Optional[torch.Generator] = None,
+        row_seeds: Optional[Sequence[int]] = None,
+        return_step_H: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Silence-by-Default Entropy-Gated Generation with Adaptive Top-Down Latent Loops!
+
+        For every decode step `t`:
+          1. Runs pure untouched host (`observe_only=True`, `0.000000` perturbation to `u`) while the colony
+             passively updates its causal memories `(ema, A, Az, life, u_ema)` and collects full-depth `(F, Z)`.
+          2. Computes exact Shannon entropy `H_t^(0)` from the clean host logits.
+          3. Rows with `H_t^(0) < entropy_thresh` (or silenced by `active_prompt_mask`, e.g. Ley 18 `C`)
+             emit the untouched host token directly (ZERO damage on confident tokens!).
+          4. ONLY rows with `H_t^(0) >= entropy_thresh` wake the colony (`on=1`) and re-evaluate ONLY that
+             `T=1` step on the same KV-cache slot `c`, up to `latent_loops` iterations (early-stopping once
+             `H_t < entropy_thresh`). When `top_down_feedback=True`, feeds Iteration `r-1`'s Layer-`L-1`
+             message field `(F, Z)` back into Layer 0 of Iteration `r` (true in-distribution top-down latent loop!).
+        """
+        B, L = len(prompts), max(map(len, prompts))
+        uniforms = None
+        if row_seeds is not None:
+            if len(row_seeds) != B or gen is not None:
+                raise ValueError("use one seed per prompt or a shared generator")
+            uniforms = torch.stack([torch.rand(max_new, generator=torch.Generator().manual_seed(int(s)))
+                                    for s in row_seeds]).to(self.dev)
+        ids = torch.full((B, L), eos)
+        att = torch.zeros(B, L + max_new, dtype=torch.bool)
+        for i, p in enumerate(prompts):
+            ids[i, L - len(p):] = torch.tensor(p)
+            att[i, L - len(p):] = True
+        ids, att = ids.to(self.dev), att.to(self.dev)
+        pos = (att.long().cumsum(-1) - 1).clamp_min(0)
+        kv = [[torch.zeros(B, self.nk, L + max_new, self.hd, device=self.dev, dtype=self.dt) for _ in self.layers] for _ in range(2)]
+        st: Dict = {}
+        tri = torch.tril(torch.ones(L, L, dtype=torch.bool, device=self.dev))
+        mask = (tri[None] & att[:, None, :L])[:, None] | torch.eye(L, dtype=torch.bool, device=self.dev)
+
+        can_fire_all = torch.ones(B, dtype=torch.bool, device=self.dev)
+        if active_prompt_mask is not None:
+            can_fire_all = torch.tensor([bool(v) for v in active_prompt_mask], dtype=torch.bool, device=self.dev)
+
+        def _ent(lg: torch.Tensor) -> torch.Tensor:
+            lp = F.log_softmax(lg.float(), dim=-1)
+            return (-(lp.exp() * lp).sum(dim=-1)).clamp_min(0.0)
+
+        def _fwd_subset(tok, p, a, mk, kv_sub, st_sub, first, observe_only, F_in=None, Z_in=None):
+            if self.colony is not None:
+                on = torch.zeros(tok.shape, device=self.dev) if observe_only else torch.ones(tok.shape, device=self.dev)
+                if first and tok.shape[1] > 1:
+                    on = torch.zeros(tok.shape, device=self.dev)
+                    if not observe_only:
+                        on[:, -1] = 1
+                self.colony.begin(
+                    *tok.shape, on=on, mask=mk_tok_att, state=st_sub,
+                    act_last=(first and tok.shape[1] > 1), observe_only=observe_only,
+                    F_init=F_in, Z_init=Z_in,
+                )
+            x_h = F.embedding(tok, self.m.model.embed_tokens.weight)
+            for l_i in range(len(self.layers)):
+                x_h = self._layer(l_i, x_h, p, mk, kv_sub, a)
+            lg = self._rms(x_h[:, -1], self.m.model.norm.weight) @ self.m.lm_head.weight.T
+            F_top = self.colony.ctx["F"] if (self.colony is not None and isinstance(self.colony.ctx.get("F"), torch.Tensor)) else None
+            Z_top = self.colony.ctx["Z"] if (self.colony is not None and isinstance(self.colony.ctx.get("Z"), torch.Tensor)) else None
+            if F_top is not None and F_top.ndim == 4:
+                F_top = F_top[:, -1]
+            if Z_top is not None and Z_top.ndim == 3:
+                Z_top = Z_top[:, -1]
+            return lg, F_top, Z_top
+
+        # Telemetry accumulators across all B prompts
+        tot_tokens = 0
+        fired_tokens = 0
+        total_loops_on_fired = 0
+        flipped_tokens = 0
+        sum_H_before = 0.0
+        sum_H_after = 0.0
+        per_p_H_sum = torch.zeros(B, dtype=torch.float32, device=self.dev)
+        per_p_H_max = torch.zeros(B, dtype=torch.float32, device=self.dev)
+        per_p_toks = torch.zeros(B, dtype=torch.float32, device=self.dev)
+        per_p_fired = torch.zeros(B, dtype=torch.float32, device=self.dev)
+        per_p_flips = torch.zeros(B, dtype=torch.float32, device=self.dev)
+        step_H0 = torch.full((B, max_new), -1.0, dtype=torch.float16, device=self.dev) if return_step_H else None
+        step_H_final = torch.full((B, max_new), -1.0, dtype=torch.float16, device=self.dev) if return_step_H else None
+
+        def _step_gated(tok, p, a, mk, att_tok, first, live_idx, alive_mask, step_idx):
+            nonlocal tot_tokens, fired_tokens, total_loops_on_fired, flipped_tokens, sum_H_before, sum_H_after
+            nonlocal mk_tok_att
+            st_pre = ProceduralColony.clone_state(st) if (self.colony is not None and bool(st)) else None
+            mk_tok_att = att_tok
+            lg0, F0_top, Z0_top = _fwd_subset(tok, p, a, mk, kv, st, first, observe_only=True)
+            H0 = _ent(lg0)
+
+            am = alive_mask
+            n_al = int(am.sum().item())
+            tot_tokens += n_al
+            if n_al > 0:
+                li_al = live_idx[am]
+                h_al = H0[am]
+                per_p_H_sum[li_al] += h_al
+                per_p_H_max[li_al] = torch.maximum(per_p_H_max[li_al], h_al)
+                per_p_toks[li_al] += 1.0
+                if step_H0 is not None:
+                    h_al16 = h_al.to(torch.float16)
+                    step_H0[li_al, step_idx] = h_al16
+                    step_H_final[li_al, step_idx] = h_al16
+
+            if self.colony is None or int(latent_loops) <= 0:
+                return lg0
+
+            fire_m = am & can_fire_all[live_idx] & (H0 >= float(entropy_thresh))
+            if not bool(fire_m.any().item()):
+                return lg0
+
+            idx_f = fire_m.nonzero(as_tuple=False).flatten()
+            # Prefill prompt step (`first=True`) only fires at the last prompt token position `L-1` (T=1 re-eval on last tok!)
+            if first and tok.shape[1] > 1:
+                tok_f = tok[idx_f, -1:]
+                p_f = p[idx_f, -1:]
+                a_f = L - 1
+                mk_f = att[idx_f, None, None, :L]
+                att_f = att[idx_f, L - 1:L]
+            else:
+                tok_f = tok[idx_f]
+                p_f = p[idx_f]
+                a_f = a
+                mk_f = mk[idx_f]
+                att_f = att_tok[idx_f]
+
+            # Base pre-step state for triggered rows (if `first=True`, `st` was just populated on prompt tokens `0..L-1`,
+            # so keeping `st[idx_f]` gives the exact prefill context without overwriting prompt history!)
+            st_base = ProceduralColony.select(st_pre if (st_pre is not None and not first) else st, idx_f)
+            F_cur = (F0_top[idx_f].float() * float(top_down_decay)) if (top_down_feedback and F0_top is not None) else None
+            Z_cur = (Z0_top[idx_f].float() * float(top_down_decay)) if (top_down_feedback and Z0_top is not None) else None
+
+            arg0_f = lg0[idx_f].argmax(dim=-1)
+            H0_f = H0[idx_f]
+            lg_final_f = lg0[idx_f].clone()
+            H_final_f = H0_f.clone()
+            st_final_f = ProceduralColony.clone_state(st_base)
+
+            # Adaptive loop: only column `a_f` of KV changes during T=1 re-eval; history `0..a_f-1` is read-only!
+            B_live = len(live_idx)
+            still_m = torch.ones(len(idx_f), dtype=torch.bool, device=self.dev)
+            loops_used = torch.zeros(len(idx_f), dtype=torch.long, device=self.dev)
+            for _lp in range(int(latent_loops)):
+                act_sub = still_m.nonzero(as_tuple=False).flatten()
+                if len(act_sub) == 0:
+                    break
+                act_rows = idx_f[act_sub]
+                st_in = ProceduralColony.select(st_base, act_sub)
+                full_batch = (len(act_rows) == B_live)
+                kv_in = kv if full_batch else [[z[act_rows, :, :a_f + 1] for z in Z] for Z in kv]
+                F_in = None if F_cur is None else F_cur[act_sub]
+                Z_in = None if Z_cur is None else Z_cur[act_sub]
+                mk_tok_att = att_f[act_sub]
+                lg_r, F_r, Z_r = _fwd_subset(
+                    tok_f[act_sub], p_f[act_sub], a_f, mk_f[act_sub], kv_in, st_in,
+                    first=False, observe_only=False, F_in=F_in, Z_in=Z_in,
+                )
+                H_r = _ent(lg_r)
+                lg_final_f[act_sub] = lg_r
+                H_final_f[act_sub] = H_r
+                ProceduralColony.scatter_state(st_final_f, act_sub, st_in)
+                if not full_batch:
+                    for zi in range(2):
+                        for li_k in range(len(self.layers)):
+                            kv[zi][li_k][act_rows, :, a_f:a_f + 1] = kv_in[zi][li_k][:, :, a_f:a_f + 1]
+                loops_used[act_sub] += 1
+                if top_down_feedback and F_r is not None and Z_r is not None:
+                    if F_cur is None:
+                        F_cur = torch.zeros((len(idx_f),) + tuple(F_r.shape[1:]), device=self.dev, dtype=torch.float32)
+                        Z_cur = torch.zeros((len(idx_f),) + tuple(Z_r.shape[1:]), device=self.dev, dtype=torch.float32)
+                    F_cur[act_sub] = F_r.float() * float(top_down_decay)
+                    Z_cur[act_sub] = Z_r.float() * float(top_down_decay)
+                still_m[act_sub] = (H_r >= float(entropy_thresh))
+
+            # Commit triggered colony state back into main `st` (KV column `a_f` is already committed above!)
+            ProceduralColony.scatter_state(st, idx_f, st_final_f)
+
+            lg_out = lg0.clone()
+            lg_out[idx_f] = lg_final_f
+            flips_f = (lg_final_f.argmax(dim=-1) != arg0_f)
+            fired_tokens += len(idx_f)
+            total_loops_on_fired += int(loops_used.sum().item())
+            flipped_tokens += int(flips_f.sum().item())
+            sum_H_before += float(H0_f.sum().item())
+            sum_H_after += float(H_final_f.sum().item())
+            li_f = live_idx[idx_f]
+            per_p_fired[li_f] += 1.0
+            per_p_flips[li_f] += flips_f.float()
+            if step_H_final is not None:
+                step_H_final[li_f, step_idx] = H_final_f.to(torch.float16)
+            return lg_out
+
+        def pick(lg, step):
+            if tau == 0:
+                return lg.argmax(-1)
+            p_v, ix = torch.softmax(lg.float() / tau, -1).topk(min(256, lg.shape[-1]))
+            p_v = p_v * ((p_v.cumsum(-1) - p_v) < top_p)
+            if uniforms is not None:
+                cdf = p_v.cumsum(-1)
+                u_r = uniforms[live, step, None] * cdf[:, -1:]
+                j = (cdf <= u_r).sum(-1, keepdim=True).clamp_max(p_v.size(1) - 1)
+                return ix.gather(1, j)[:, 0]
+            return ix.gather(1, torch.multinomial(p_v, 1, generator=gen))[:, 0]
+
+        mk_tok_att = att[:, :L]
+        live = torch.arange(B, device=self.dev)
+        alive_0 = torch.ones(B, dtype=torch.bool, device=self.dev)
+        x = pick(_step_gated(ids, pos[:, :L], 0, mask, att[:, :L], True, live, alive_0, 0), 0)
+        out = torch.full((B, max_new), eos, device=self.dev)
+        out[:, 0] = x
+        for c in range(L, L + max_new - 1):
+            if (c - L) % 16 == 0:
+                k = x != eos
+                r = int(k.sum())
+                if r == 0:
+                    break
+                if r < .8 * len(live):
+                    live, x, att, pos = live[k], x[k], att[k], pos[k]
+                    kv = [[z[k] for z in Z] for Z in kv]
+                    if st:
+                        st = ProceduralColony.select(st, k)
+            alive_c = (x != eos)
+            if not bool(alive_c.any().item()):
+                break
+            y = pick(_step_gated(x[:, None], pos[:, c:c + 1], c, att[:, None, None, :c + 1], att[:, c:c + 1], False, live, alive_c, c - L + 1), c - L + 1)
+            x = torch.where(x == eos, x, y)
+            out[live, c - L + 1] = x
+
+        telem = dict(
+            tot_tokens=int(tot_tokens),
+            fired_tokens=int(fired_tokens),
+            fire_rate=round(fired_tokens / float(max(1, tot_tokens)), 4),
+            mean_loops_on_fired=round(total_loops_on_fired / float(max(1, fired_tokens)), 3),
+            argmax_flip_rate=round(flipped_tokens / float(max(1, fired_tokens)), 4),
+            flipped_tokens=int(flipped_tokens),
+            mean_H_fired_before=round(sum_H_before / float(max(1, fired_tokens)), 4),
+            mean_H_fired_after=round(sum_H_after / float(max(1, fired_tokens)), 4),
+            per_prompt_mean_H=(per_p_H_sum / per_p_toks.clamp_min(1.0)).cpu().tolist(),
+            per_prompt_max_H=per_p_H_max.cpu().tolist(),
+            per_prompt_fire_rate=(per_p_fired / per_p_toks.clamp_min(1.0)).cpu().tolist(),
+            per_prompt_flips=per_p_flips.cpu().tolist(),
+        )
+        if step_H0 is not None:
+            telem["step_H0"] = step_H0.cpu()
+            telem["step_H_final"] = step_H_final.cpu()
+        return out.cpu(), telem

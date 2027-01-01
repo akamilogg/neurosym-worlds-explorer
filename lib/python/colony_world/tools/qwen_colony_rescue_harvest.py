@@ -15,7 +15,7 @@ import json
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -24,7 +24,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from colony_world.benchmarks import load_benchmark, verify_answers_batch
 from colony_world.tools.v3_e3_onpolicy_consolidation import MAX_MODEL_LEN, _encode_chat
 from colony_world.tools.v3_e3_scaled_consolidation import SCALED_TRAIN_SPECS
+from colony_world.v3.concept_mole import active_mole_gates
 from colony_world.v3.procedural_colony import ColonyHost, ProceduralColony
+from colony_world.v3.regime_host import (
+    RegimeRouter,
+    attach_frozen_regime_adapters,
+    gate_for_regime,
+    parse_regime_adapter_spec,
+)
 
 
 def _lcp(a: Sequence[int], b: Sequence[int]) -> int:
@@ -45,12 +52,15 @@ def _generate_batch_colony(
     max_new: int = 320,
     tau: float = 0.0,
     seed: int = 101,
+    regime_k: Optional[int] = None,
+    n_regimes: int = 0,
 ) -> Tuple[List[List[int]], List[str]]:
     eos = int(tok.convert_tokens_to_ids("<|im_end|>"))
     dev, dt = host.dev, host.dt
     L_layers = len(host.layers)
     B = len(prompts)
     L_p = max(map(len, prompts))
+    g_reg = gate_for_regime(regime_k, n_regimes, dev)
 
     ids = torch.full((B, L_p), eos, dtype=torch.long, device=dev)
     att = torch.zeros(B, L_p + max_new, dtype=torch.bool, device=dev)
@@ -71,8 +81,9 @@ def _generate_batch_colony(
             on[:, -1] = 1
             colony.begin(*tok_in.shape, on=on, mask=att[:, a_pos:a_pos + tok_in.shape[1]], state=st, act_last=first and tok_in.shape[1] > 1)
         x = F.embedding(tok_in, host.m.model.embed_tokens.weight)
-        for l in range(L_layers):
-            x = host._layer(l, x, p_in, mk_in, kv, a_pos)
+        with active_mole_gates(g_reg):
+            for l in range(L_layers):
+                x = host._layer(l, x, p_in, mk_in, kv, a_pos)
         return host._rms(x[:, -1], host.m.model.norm.weight) @ host.m.lm_head.weight.T
 
     def pick(lg):
@@ -137,11 +148,14 @@ def main() -> None:
     ap.add_argument("--max-new", type=int, default=320)
     ap.add_argument("--batch-size", type=int, default=6)
     ap.add_argument("--passes", default="0.0,0.45")
+    ap.add_argument("--regime-routing", default="", help="Optional beat0_routing.pt for frozen H_g^v2 host")
+    ap.add_argument("--regime-adapters", default="", help="Comma-separated PEFT adapter dirs (e0,...,e{K-1})")
     ap.add_argument("--seed", type=int, default=101)
     args = ap.parse_args()
 
     t0 = time.time()
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    im_end = int(tok.convert_tokens_to_ids("<|im_end|>"))
     ds = torch.load(args.dataset, map_location="cpu", weights_only=False)
     existing_anc = {tuple(x["prompt_ids"]) for x in ds["sft_anchors"]}
     existing_dpo = {tuple(x["prompt_ids"]) for x in ds["dpo_pairs"]}
@@ -182,29 +196,44 @@ def main() -> None:
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+    n_regimes = 0
+    if args.regime_routing and args.regime_adapters:
+        router = RegimeRouter.load(args.regime_routing)
+        ad_list = parse_regime_adapter_spec(args.regime_adapters)
+        rks = router.route_prompts(model, [c["prompt_ids"] for c in candidates], pad_id=im_end, batch_size=16)
+        for c, rk in zip(candidates, rks):
+            c["regime_k"] = rk
+        _, n_regimes = attach_frozen_regime_adapters(model, ad_list)
+        print(f"  Attached Frozen Regime-Host H_g^v2 (K={n_regimes}) for live colony harvest!", flush=True)
+
     host = ColonyHost(model, concept_layer=26)
     col = ProceduralColony.from_state(torch.load(args.colony, map_location="cpu", weights_only=False), device="cuda")
     col.fast = True
 
-    # Sort by prompt length and chunk within safe prefill budget (<= 1536 tokens)
+    # Group by `regime_k`, sort by prompt length, and chunk within safe prefill budget (<= 1536 tokens)
     def _run_pool(cands: List[Dict[str, Any]], use_col: Optional[ProceduralColony], tau: float, seed: int) -> Tuple[List[List[int]], List[bool]]:
         Q = len(cands)
         out_toks: List[List[int]] = [None] * Q  # type: ignore
         out_txts: List[str] = [""] * Q
-        order = sorted(range(Q), key=lambda i: len(cands[i]["prompt_ids"]))
-        batches: List[List[int]] = []
-        cur: List[int] = []
-        for idx in order:
-            pl = len(cands[idx]["prompt_ids"])
-            if cur and (len(cur) >= args.batch_size or (len(cur) + 1) * pl > 1536):
-                batches.append(cur); cur = []
-            cur.append(idx)
-        if cur:
-            batches.append(cur)
-        for bi, b_idxs in enumerate(batches):
+        by_reg: Dict[Optional[int], List[int]] = {}
+        for idx in range(Q):
+            rk = cands[idx].get("regime_k", None) if n_regimes > 0 else None
+            by_reg.setdefault(rk, []).append(idx)
+        batches: List[Tuple[Optional[int], List[int]]] = []
+        for rk, r_idxs in by_reg.items():
+            r_idxs.sort(key=lambda i: len(cands[i]["prompt_ids"]))
+            cur: List[int] = []
+            for idx in r_idxs:
+                pl = len(cands[idx]["prompt_ids"])
+                if cur and (len(cur) >= args.batch_size or (len(cur) + 1) * pl > 1536):
+                    batches.append((rk, cur)); cur = []
+                cur.append(idx)
+            if cur:
+                batches.append((rk, cur))
+        for bi, (brk, b_idxs) in enumerate(batches):
             ps = [cands[i]["prompt_ids"] for i in b_idxs]
             mn = max(cands[i]["max_new_tokens"] for i in b_idxs)
-            t_b, x_b = _generate_batch_colony(host, tok, ps, colony=use_col, max_new=mn, tau=tau, seed=seed + 97 * bi)
+            t_b, x_b = _generate_batch_colony(host, tok, ps, colony=use_col, max_new=mn, tau=tau, seed=seed + 97 * bi, regime_k=brk, n_regimes=n_regimes)
             for loc_i, orig_i in enumerate(b_idxs):
                 out_toks[orig_i] = t_b[loc_i]
                 out_txts[orig_i] = x_b[loc_i]

@@ -193,9 +193,11 @@ def _update_u_ema(U, Uema, Un, Mask, layer, L, HD):
 
 
 @triton.jit
-def _scatter_sens(Dbuf, Obuf, Ids, Mw, Un, Uema, W, Gn, n, N, layer, L, HD, frac):
+def _scatter_sens(Dbuf, Obuf, On, Ids, Mw, Un, Uema, W, Gn, n, N, layer, L, HD, frac):
     """Scatter writes + permutation-invariant per-neuron sensory gate evaluated on live `(Un, |Un|, Uema, spike, frac)`."""
     b = tl.program_id(0)
+    if tl.load(On + b) <= 0.0:
+        return
     i = tl.program_id(1) * 32 + tl.arange(0, 32)
     ok, col = i < n, tl.arange(0, 32)
     ids = tl.load(Ids + i, mask=ok, other=0)
@@ -221,8 +223,10 @@ def _scatter_sens(Dbuf, Obuf, Ids, Mw, Un, Uema, W, Gn, n, N, layer, L, HD, frac
 
 
 @triton.jit
-def _scatter(Dbuf, Obuf, Ids, Mw, W, Gn, n, N, HD, P, NEURON_OFF: tl.constexpr):
+def _scatter(Dbuf, Obuf, On, Ids, Mw, W, Gn, n, N, HD, P, NEURON_OFF: tl.constexpr):
     b = tl.program_id(0)
+    if tl.load(On + b) <= 0.0:
+        return
     i = tl.program_id(1) * 32 + tl.arange(0, 32)
     ok, col = i < n, tl.arange(0, 32)
     ids = tl.load(Ids + i, mask=ok, other=0)
@@ -237,23 +241,31 @@ def _scatter(Dbuf, Obuf, Ids, Mw, W, Gn, n, N, HD, P, NEURON_OFF: tl.constexpr):
 
 
 @triton.jit
-def _apply(U, W, Gn, Glay, layer, L, HD, P, beta, cap, NEURON_OFF: tl.constexpr, BLACKLIST: tl.constexpr, SAVE_GLAY: tl.constexpr):
-    """Apply per-neuron/patch gating (`u * g` if BLACKLIST else `u * (1 - g)`) + capped write, in place."""
+def _apply(U, On, W, Gn, Glay, layer, L, HD, P, beta, cap,
+           NEURON_OFF: tl.constexpr, BLACKLIST: tl.constexpr, SAVE_GLAY: tl.constexpr, ACTIVE_WRITE: tl.constexpr):
+    """Apply per-neuron/patch gating (`u * g` if BLACKLIST else `u * (1 - g)`) + capped active-support write, in place."""
     b = tl.program_id(0)
+    on_v = tl.load(On + b)
+    if on_v <= 0.0:
+        return
     j = tl.arange(0, 1024)
     su, sw = 0., 0.
     for i in range(0, HD, 1024):
         ok = i + j < HD
         u = tl.load(U + b * HD + i + j, mask=ok, other=0.).to(tl.float32)
         w = tl.load(W + b * HD + i + j, mask=ok, other=0.)
+        if ACTIVE_WRITE:
+            w = tl.where(tl.abs(u) > 1e-5, w, 0.0)
         su += tl.sum(u * u, 0)
         sw += tl.sum(w * w, 0)
-    sc = beta * tl.sqrt(su) * tl.minimum(cap / tl.sqrt(sw + 1e-12), 1.)
+    sc = beta * on_v * tl.sqrt(su) * tl.minimum(cap / tl.sqrt(sw + 1e-12), 1.)
     tl.debug_barrier()
     for i in range(0, HD, 1024):
         ok = i + j < HD
         u = tl.load(U + b * HD + i + j, mask=ok, other=0.).to(tl.float32)
         w = tl.load(W + b * HD + i + j, mask=ok, other=0.)
+        if ACTIVE_WRITE:
+            w = tl.where(tl.abs(u) > 1e-5, w, 0.0)
         if NEURON_OFF:
             g = tl.minimum(tl.load(Gn + b * HD + i + j, mask=ok, other=0.), 1.)
         else:
@@ -306,21 +318,29 @@ def think(c, l, h, u, x):
                       k.rho_mod / k.code_dim ** .5, .5, .85, .96, D=c.D, DP=2048, NEURON_OFF=c.neuron_off, SENSORY_OFF=c.sensory_off)
 
 
+def observe_u_ema(c, l, u, x):
+    """Update per-neuron sensory `u_ema` in observe-only mode (`on=0`) without modifying `u`."""
+    if c.sensory_off:
+        st = x["st"]
+        _update_u_ema[(x["B"],)](u, st["u_ema"], x["Un"], x["mask32"], l, c.L, c.H)
+
+
 def write(c, l, u, x):
     ids = c.writers[l]
+    on32 = x["on32"]
     if c.sensory_off:
         st = x["st"]
         _update_u_ema[(x["B"],)](u, st["u_ema"], x["Un"], x["mask32"], l, c.L, c.H)
         _scatter_sens[(x["B"], (len(ids) + 31) // 32)](
-            x["D"], x["O"], ids, c.mlp_w, x["Un"], st["u_ema"], x["W"], x["G"],
+            x["D"], x["O"], on32, ids, c.mlp_w, x["Un"], st["u_ema"], x["W"], x["G"],
             len(ids), c.n, l, c.L, c.H, float(l) / float(max(1, c.L - 1)),
         )
-        _apply[(x["B"],)](u, x["W"], x["G"], x["G_lay"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
-                          NEURON_OFF=True, BLACKLIST=c.blacklist, SAVE_GLAY=True)
+        _apply[(x["B"],)](u, on32, x["W"], x["G"], x["G_lay"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
+                          NEURON_OFF=True, BLACKLIST=c.blacklist, SAVE_GLAY=True, ACTIVE_WRITE=c.active_write)
         return u
-    _scatter[(x["B"], (len(ids) + 31) // 32)](x["D"], x["O"], ids, c.mlp_w, x["W"], x["G"], len(ids), c.n, c.H, c.nmp, NEURON_OFF=c.neuron_off)
-    _apply[(x["B"],)](u, x["W"], x["G"], x["G"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
-                      NEURON_OFF=c.neuron_off, BLACKLIST=c.blacklist, SAVE_GLAY=False)
+    _scatter[(x["B"], (len(ids) + 31) // 32)](x["D"], x["O"], on32, ids, c.mlp_w, x["W"], x["G"], len(ids), c.n, c.H, c.nmp, NEURON_OFF=c.neuron_off)
+    _apply[(x["B"],)](u, on32, x["W"], x["G"], x["G"], l, c.L, c.H, c.nmp, c.beta, c.cfg.layer_cap,
+                      NEURON_OFF=c.neuron_off, BLACKLIST=c.blacklist, SAVE_GLAY=False, ACTIVE_WRITE=c.active_write)
     return u
 
 

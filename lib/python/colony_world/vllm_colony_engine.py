@@ -51,6 +51,22 @@ def _rpc_unregister(worker, cids):
     return removed
 
 
+def _rpc_procedural_stats(worker, cids, reset=False):
+    from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE
+    reg = GLOBAL_VLLM_BRIDGE.registry
+    if reg is None:
+        return {}
+    out = {}
+    for cid in cids:
+        if reg.has(cid):
+            op = reg.get_op(cid)
+            if hasattr(op, "get_stats"):
+                out[cid] = op.get_stats()
+                if reset and hasattr(op, "reset_stats"):
+                    op.reset_stats()
+    return out
+
+
 def _rpc_set_concept_tap(worker, layer_idx, chunk_size=12, capture_prompt_end=False, capture_prefill_chunks=False, compressor=None):
     """Enable (`int` or `list[int]`) or disable (`None`) read-only concept chunk capture (optional GPU PCA)."""
     from colony_serving.vllm_plugin import GLOBAL_VLLM_BRIDGE, ConceptTap
@@ -340,7 +356,7 @@ class ColonyVLLMEngine:
         return sid
 
     def register_bundle(self, bundle_path, colony_id=None, overwrite=False):
-        """Register (or hot-swap) a `.colony` bundle directory (`v2_sparse_vector`, `v3_ssm_graph`, etc.) in vLLM."""
+        """Register (or hot-swap) a `.colony` bundle directory (`v2_sparse_vector`, `v3_ssm_graph`, `v3_procedural_colony`, etc.) in vLLM."""
         from colony_serving.bundle import load_colony_manifest
         bpath = Path(bundle_path)
         cid = str(colony_id or load_colony_manifest(bpath)["colony_id"])
@@ -349,6 +365,34 @@ class ColonyVLLMEngine:
             self.llm.collective_rpc(_rpc_register, args=([(cid, str(bpath))], [], bool(overwrite)))
             self._registered.add(cid)
         return cid
+
+    def register_procedural(
+        self,
+        checkpoint_or_colony,
+        colony_id: str,
+        *,
+        entropy_thresh: float = 0.0,
+        latent_loops: int = 1,
+        top_down_decay: float = 0.50,
+        beta: float = None,
+        overwrite: bool = True,
+    ) -> str:
+        """Export a `ProceduralColony` (.pt path or live object) and hot-register it inside the vLLM worker."""
+        from colony_serving.procedural_op import export_procedural_bundle
+        bdir = Path(self._tmp.name) / f"proc_{colony_id}.colony"
+        if isinstance(checkpoint_or_colony, (str, Path)):
+            export_procedural_bundle(
+                bdir, colony_id, checkpoint_path=Path(checkpoint_or_colony),
+                entropy_thresh=entropy_thresh, latent_loops=latent_loops,
+                top_down_decay=top_down_decay, beta=beta,
+            )
+        else:
+            export_procedural_bundle(
+                bdir, colony_id, colony=checkpoint_or_colony,
+                entropy_thresh=entropy_thresh, latent_loops=latent_loops,
+                top_down_decay=top_down_decay, beta=beta,
+            )
+        return self.register_bundle(bdir, colony_id=colony_id, overwrite=overwrite)
 
     def unregister_bundles(self, colony_ids):
         """Hot-unload obsolete colony bundles from the resident vLLM worker."""
@@ -359,6 +403,13 @@ class ColonyVLLMEngine:
         for c in cids:
             self._registered.discard(c)
         return n
+
+    def get_procedural_stats(self, colony_ids, *, reset: bool = False) -> dict:
+        """Fetch gated-execution telemetry (`fire_rate`, `mean_loops`, `flip_rate`, `H_before/after`) from vLLM."""
+        if self.llm is None or not colony_ids:
+            return {}
+        res = self.llm.collective_rpc(_rpc_procedural_stats, args=([str(c) for c in colony_ids], bool(reset)))
+        return res[0] if isinstance(res, list) and res else (res or {})
 
     def enable_concept_tap(self, layer_idx, chunk_size: int = 12, capture_prompt_end: bool = False, capture_prefill_chunks: bool = False, compressor=None):
         """Enable zero-extra-pass chunked residual capture at `layer_idx` (`int` or `list[int]`) in vLLM worker."""

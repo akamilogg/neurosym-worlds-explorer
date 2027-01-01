@@ -45,7 +45,9 @@ from colony_world.tools.smol_dream_phase1 import (
 )
 from colony_world.tools.v3_e3_onpolicy_consolidation import MAX_MODEL_LEN, _encode_chat
 from colony_world.tools.v3_e3_scaled_consolidation import SCALED_TRAIN_SPECS
+from colony_world.v3.concept_mole import active_mole_gates
 from colony_world.v3.procedural_colony import COORDS, ColonyHost, ProceduralColony
+from colony_world.v3.regime_host import gate_for_regime
 
 MODEL_DEFAULT = "runs/.models/qwen15"
 DATASET_DEFAULT = "runs/v3-e3-scaled/e3_v2_dataset.pt"
@@ -90,26 +92,33 @@ def build_qwen_cal_panels(
     ds = torch.load(dataset_path, map_location="cpu", weights_only=False)
     lookup = _build_ground_truth_lookup(tok)
 
-    def _enrich(raw_list: Sequence[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    def _enrich(raw_list: Sequence[Dict[str, Any]], default_kind: str) -> List[Dict[str, Any]]:
         out = []
         seen = set()
         for ex in raw_list:
             dom = str(ex["domain"])
             key = (dom, tuple(ex["prompt_ids"]))
-            if key in seen or key not in lookup:
+            if key in seen:
+                continue
+            gt = lookup.get(key)
+            if gt is None and ("answer" in ex and "verifier" in ex and "max_new_tokens" in ex):
+                gt = dict(answer=ex["answer"], verifier=ex["verifier"], max_new_tokens=int(ex["max_new_tokens"]))
+            if gt is None:
                 continue
             seen.add(key)
-            gt = lookup[key]
             row = dict(ex)
-            row["kind"] = kind
+            ex_kind = str(ex.get("kind", ""))
+            row["kind"] = "regression_repair" if ex_kind == "regression_repair" else default_kind
             row["answer"] = gt["answer"]
             row["verifier"] = gt["verifier"]
-            row["max_new_tokens"] = gt["max_new_tokens"]
+            row["max_new_tokens"] = int(gt["max_new_tokens"])
             out.append(row)
         return out
 
     anchors_all = _enrich(ds["sft_anchors"], "anchor")
-    rescues_all = _enrich(ds["dpo_pairs"], "rescue")
+    dpo_enriched = _enrich(ds["dpo_pairs"], "rescue")
+    rescues_all = [r for r in dpo_enriched if r["kind"] != "regression_repair"]
+    reg_repairs_all = [r for r in dpo_enriched if r["kind"] == "regression_repair"]
 
     rng = random.Random(seed)
     by_dom_anc: Dict[str, List[Dict[str, Any]]] = {}
@@ -124,7 +133,13 @@ def build_qwen_cal_panels(
     for arr in by_dom_res.values():
         rng.shuffle(arr)
 
-    # 1) Carve strictly held-out CAL_VAL (~96 items: 64 passing anchors incl. 16 C + 32 rescues)
+    by_dom_reg: Dict[str, List[Dict[str, Any]]] = {}
+    for r in reg_repairs_all:
+        by_dom_reg.setdefault(r["domain"], []).append(r)
+    for arr in by_dom_reg.values():
+        rng.shuffle(arr)
+
+    # 1) Carve strictly held-out CAL_VAL (~96 base items + up to 16 REG_REPAIR items when present!)
     val_items: List[Dict[str, Any]] = []
     val_anc_quotas = {
         "C": 16, "gsm8k_std": 8, "math500": 8, "asdiv_calc": 8,
@@ -147,7 +162,23 @@ def build_qwen_cal_panels(
         val_pids.update(tuple(x["prompt_ids"]) for x in take)
         by_dom_res[dom] = rem[q:]
 
-    # 2) Build rotating CAL_EVO folds (each fold = 32 Qs: 24 anchors incl. 6 C + 8 rescues)
+    # Carve balanced held-out REG_REPAIR items into CAL_VAL (up to 16 total, max ~3/dom)
+    if reg_repairs_all:
+        reg_val_added = 0
+        dom_keys_reg = sorted(by_dom_reg.keys())
+        for round_i in range(4):
+            for dom in dom_keys_reg:
+                if reg_val_added >= 16:
+                    break
+                rem = [x for x in by_dom_reg[dom] if tuple(x["prompt_ids"]) not in val_pids]
+                if rem:
+                    pick = rem[0]
+                    val_items.append(pick)
+                    val_pids.add(tuple(pick["prompt_ids"]))
+                    by_dom_reg[dom] = rem[1:]
+                    reg_val_added += 1
+
+    # 2) Build rotating CAL_EVO folds (each fold = 32 base Qs + up to 6 REG_REPAIR Qs when present!)
     fold_anc_q = {
         "C": 6, "gsm8k_std": 3, "math500": 3, "asdiv_calc": 3,
         "mbpp": 3, "mmlu_pro": 2, "arc_challenge": 2, "openbookqa": 2,
@@ -156,6 +187,8 @@ def build_qwen_cal_panels(
         "gsm8k_std": 2, "math500": 2, "asdiv_calc": 1,
         "mbpp": 1, "mmlu_pro": 1, "arc_challenge": 1,
     }
+    reg_pool_flat = [x for arr in by_dom_reg.values() for x in arr if tuple(x["prompt_ids"]) not in val_pids]
+    rng.shuffle(reg_pool_flat)
     evo_folds: List[List[Dict[str, Any]]] = []
     for f_i in range(max(1, int(n_evo_folds))):
         f_items: List[Dict[str, Any]] = []
@@ -167,15 +200,23 @@ def build_qwen_cal_panels(
             pool_d = by_dom_res.get(dom, [])
             s_i = f_i * q
             f_items.extend(pool_d[s_i:s_i + q])
+        if reg_pool_flat:
+            s_r = f_i * 6
+            f_items.extend(reg_pool_flat[s_r:s_r + 6])
         evo_folds.append(f_items)
 
-    # 3) Mode-A train pools: ALL anchors & rescues strictly disjoint from CAL_VAL!
+    # 3) Mode-A train pools: ALL anchors, rescues & reg_repairs strictly disjoint from CAL_VAL!
     train_anchors = [x for arr in by_dom_anc.values() for x in arr if tuple(x["prompt_ids"]) not in val_pids]
     train_rescues = [x for arr in by_dom_res.values() for x in arr if tuple(x["prompt_ids"]) not in val_pids]
+    train_reg_repairs = [x for x in reg_pool_flat if tuple(x["prompt_ids"]) not in val_pids]
 
     # Assert strict prompt disjointness between CAL_VAL and ALL train/evo pools
     evo_pids = {tuple(x["prompt_ids"]) for fl in evo_folds for x in fl}
-    tr_pids = {tuple(x["prompt_ids"]) for x in train_anchors} | {tuple(x["prompt_ids"]) for x in train_rescues}
+    tr_pids = (
+        {tuple(x["prompt_ids"]) for x in train_anchors}
+        | {tuple(x["prompt_ids"]) for x in train_rescues}
+        | {tuple(x["prompt_ids"]) for x in train_reg_repairs}
+    )
     assert not (val_pids & evo_pids), "Leakage between CAL_VAL and CAL_EVO!"
     assert not (val_pids & tr_pids), "Leakage between CAL_VAL and CAL_TRAIN!"
 
@@ -184,6 +225,7 @@ def build_qwen_cal_panels(
         cal_val=val_items,
         train_anchors=train_anchors,
         train_rescues=train_rescues,
+        train_reg_repairs=train_reg_repairs,
     )
 
 
@@ -266,8 +308,9 @@ def evaluate_qwen_mode_b(
     static_apply_prompt: bool = False,
     max_new: int = 256,
     batch_size: int = 32,
+    n_regimes: int = 0,
 ) -> Dict[str, Any]:
-    """Free greedy generation on `Qwen2.5-1.5B` with Triton `ProceduralColony` + exact strict verifiers."""
+    """Free greedy generation on `Qwen2.5-1.5B` (or frozen regime host `H_g^v2`) with Triton `ProceduralColony`."""
     eos = int(tok.convert_tokens_to_ids("<|im_end|>"))
     L_layers = len(host.layers)
     H_mlp = host.layers[0].mlp.down_proj.in_features
@@ -337,23 +380,29 @@ def evaluate_qwen_mode_b(
     all_ended: List[bool] = [False] * Q
     all_texts: List[str] = [""] * Q
 
-    # Length-sorted dynamic token-budget batching: never batch 16 x 900-tok MMLU-Pro prompts together
-    # (keeps prefill + KV VRAM strictly <= 4.8 GB on RTX 4060 8 GB, zero WDDM swap!).
-    len_order = sorted(range(Q), key=lambda idx: len(items[idx]["prompt_ids"]))
-    batches: List[List[int]] = []
-    cur_b: List[int] = []
-    max_prefill_toks = 1536 if (colony is not None and colony.sensory_off) else 2560
-    for idx in len_order:
-        p_len = len(items[idx]["prompt_ids"])
-        if cur_b and (len(cur_b) >= batch_size or (len(cur_b) + 1) * p_len > max_prefill_toks):
-            batches.append(cur_b)
-            cur_b = []
-        cur_b.append(idx)
-    if cur_b:
-        batches.append(cur_b)
+    # Length-sorted dynamic token-budget batching grouped by `regime_k` (so every prompt in a batch shares
+    # the exact same frozen regime adapter `active_mole_gates(g_k)` with zero merging and <= 4.8 GB VRAM!).
+    batches: List[Tuple[Optional[int], List[int]]] = []
+    max_prefill_toks = 1024 if (colony is not None and colony.sensory_off) else 2560
+    by_reg: Dict[Optional[int], List[int]] = {}
+    for idx in range(Q):
+        rk = items[idx].get("regime_k", None) if n_regimes > 0 else None
+        by_reg.setdefault(rk, []).append(idx)
+    for rk, reg_idxs in by_reg.items():
+        reg_idxs.sort(key=lambda idx: len(items[idx]["prompt_ids"]))
+        cur_b: List[int] = []
+        for idx in reg_idxs:
+            p_len = len(items[idx]["prompt_ids"])
+            if cur_b and (len(cur_b) >= batch_size or (len(cur_b) + 1) * p_len > max_prefill_toks):
+                batches.append((rk, cur_b))
+                cur_b = []
+            cur_b.append(idx)
+        if cur_b:
+            batches.append((rk, cur_b))
 
     try:
-        for batch_idxs in batches:
+        for batch_rk, batch_idxs in batches:
+            g_reg = gate_for_regime(batch_rk, n_regimes, dev)
             sub_p = [items[i]["prompt_ids"] for i in batch_idxs]
             B = len(sub_p)
             L_p = max(map(len, sub_p))
@@ -374,8 +423,9 @@ def evaluate_qwen_mode_b(
                     on[:, -1] = 1
                     colony.begin(*tok_in.shape, on=on, mask=att[:, a_pos:a_pos + tok_in.shape[1]], state=st, act_last=first and tok_in.shape[1] > 1)
                 x = F.embedding(tok_in, host.m.model.embed_tokens.weight)
-                for l in range(L_layers):
-                    x = host._layer(l, x, p_in, mk_in, kv, a_pos)
+                with active_mole_gates(g_reg):
+                    for l in range(L_layers):
+                        x = host._layer(l, x, p_in, mk_in, kv, a_pos)
                 return host._rms(x[:, -1], host.m.model.norm.weight) @ host.m.lm_head.weight.T
 
             live = torch.arange(B, device=dev)
@@ -415,6 +465,10 @@ def evaluate_qwen_mode_b(
                     all_ended[orig_i] = False
                     all_texts[orig_i] = tok.decode(row, skip_special_tokens=True)
             del kv, st, ids, att, pos, mask0, out
+            if colony is not None:
+                colony._buf = None
+                colony._cache.clear()
+            torch.cuda.empty_cache()
     finally:
         host.colony = None
         if colony is not None:
@@ -440,6 +494,7 @@ def evaluate_qwen_mode_b(
     anc_idxs = [i for i, it in enumerate(items) if it["kind"] == "anchor"]
     nonc_anc = [i for i, it in enumerate(items) if it["kind"] == "anchor" and it["domain"] != "C"]
     res_idxs = [i for i, it in enumerate(items) if it["kind"] == "rescue"]
+    reg_idxs = [i for i, it in enumerate(items) if it["kind"] == "regression_repair"]
 
     def _rate(idxs: List[int]) -> float:
         return sum(ok_flags[i] for i in idxs) / float(max(1, len(idxs)))
@@ -447,11 +502,13 @@ def evaluate_qwen_mode_b(
     by_dom: Dict[str, Dict[str, Any]] = {}
     for i, it in enumerate(items):
         d = str(it["domain"])
-        st_d = by_dom.setdefault(d, dict(n=0, ok=0, anc_n=0, anc_ok=0, res_n=0, res_ok=0))
+        st_d = by_dom.setdefault(d, dict(n=0, ok=0, anc_n=0, anc_ok=0, res_n=0, res_ok=0, reg_n=0, reg_ok=0))
         st_d["n"] += 1
         st_d["ok"] += int(ok_flags[i])
         if it["kind"] == "anchor":
             st_d["anc_n"] += 1; st_d["anc_ok"] += int(ok_flags[i])
+        elif it["kind"] == "regression_repair":
+            st_d["reg_n"] += 1; st_d["reg_ok"] += int(ok_flags[i])
         else:
             st_d["res_n"] += 1; st_d["res_ok"] += int(ok_flags[i])
 
@@ -480,6 +537,9 @@ def evaluate_qwen_mode_b(
         res_ok=sum(ok_flags[i] for i in res_idxs),
         res_n=len(res_idxs),
         res_acc=round(_rate(res_idxs), 4),
+        reg_ok=sum(ok_flags[i] for i in reg_idxs),
+        reg_n=len(reg_idxs),
+        reg_acc=round(_rate(reg_idxs), 4) if reg_idxs else 0.0,
         ended_rate=round(sum(all_ended) / float(max(1, Q)), 4),
         rep4=round(sum(rep4_rate(t) for t in all_tokens) / float(max(1, Q)), 4),
         patch_off=round(poff, 4),

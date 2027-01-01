@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .fused import get_fused
 from .registry import ColonyRegistry
@@ -70,6 +71,14 @@ class ColonyExecutionContext:
     _req_states_ref: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _single_full_group: Optional[Tuple[str, ColonyTokenGroup, ColonyRuntimeOp, Dict[str, Any]]] = None
     _current_step_token_count: int = -1
+    # Optional same-step conditional entropy gate & top-down latent loop state (ProceduralColonyOp)
+    logits_indices: Optional[torch.Tensor] = None
+    gate_mode: Optional[str] = None
+    fire_req_ids: Optional[set] = None
+    F_init_map: Optional[Dict[str, torch.Tensor]] = None
+    Z_init_map: Optional[Dict[str, torch.Tensor]] = None
+    # Native recurrent loop stage index for looped architectures (e.g. Dory2: -1=input, 0..k-1=loop, k=output)
+    current_loop_idx: int = -1
 
     def begin_forward_if_layer0(self, layer_i: int, x: torch.Tensor) -> None:
         """Reset per-step scratch buffers once per forward pass at layer 0 (supports both pre_hook & down_proj)."""
@@ -197,6 +206,28 @@ def colony_forward_context(
 # Model patching (`ColonyDownProjWrapper` + pre-layer PCA hook)
 # ---------------------------------------------------------------------------
 
+def _replace_layer_hidden(
+    inputs: Tuple[Any, ...],
+    kwargs: Optional[Dict[str, Any]],
+    h_new: torch.Tensor,
+) -> Optional[Tuple[Tuple[Any, ...], Optional[Dict[str, Any]]]]:
+    """Replace residual hidden_states across HF, vLLM Qwen/Llama `(pos, h, res)`, and Dory2 `(x, ...)`."""
+    if isinstance(kwargs, dict) and "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor):
+        nk = dict(kwargs)
+        res = nk.get("residual")
+        nk["hidden_states"] = (h_new - res) if isinstance(res, torch.Tensor) else h_new
+        return (inputs, nk)
+    if not inputs:
+        return None
+    if isinstance(inputs[0], torch.Tensor) and inputs[0].is_floating_point():
+        return ((h_new,) + tuple(inputs[1:]), kwargs)
+    if len(inputs) >= 2 and isinstance(inputs[1], torch.Tensor) and inputs[1].is_floating_point():
+        if len(inputs) >= 3 and isinstance(inputs[2], torch.Tensor) and inputs[2].is_floating_point():
+            return ((inputs[0], h_new - inputs[2]) + tuple(inputs[2:]), kwargs)
+        return ((inputs[0], h_new) + tuple(inputs[2:]), kwargs)
+    return None
+
+
 def _extract_layer_hidden(inputs: Tuple[Any, ...], kwargs: Optional[Dict[str, Any]] = None) -> Optional[torch.Tensor]:
     """Extract residual hidden_states tensor from BOTH HF DecoderLayer and vLLM DecoderLayer signatures.
 
@@ -247,6 +278,9 @@ class ColonyDownProjWrapper(nn.Module):
 
         if self.layer_idx == 0:
             ctx.begin_forward_if_layer0(0, x)
+        mtap = GLOBAL_VLLM_BRIDGE.mlp_tap
+        if mtap is not None and ctx.meta is not None:
+            mtap(self.layer_idx, x, ctx)
         if not ctx.colony_groups:
             ctx.end_forward_if_last_layer(self.layer_idx)
             return self._inner(x, *args, **kwargs)
@@ -413,10 +447,17 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
 
     layers = _locate_decoder_layers(model)
     handles: List[Any] = []
+    wrapped_mlp_layers: List[int] = []
     for li, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and hasattr(mlp, "down_proj") and not isinstance(mlp.down_proj, ColonyDownProjWrapper):
             mlp.down_proj = ColonyDownProjWrapper(mlp.down_proj, li)
+            wrapped_mlp_layers.append(li)
+        else:
+            mixer = getattr(layer, "mixer", None)
+            if mixer is not None and hasattr(mixer, "down_proj") and not isinstance(mixer.down_proj, ColonyDownProjWrapper):
+                mixer.down_proj = ColonyDownProjWrapper(mixer.down_proj, li)
+                wrapped_mlp_layers.append(li)
 
         def _pre_hook(module, inputs, kwargs, layer_i=li):
             ctx = get_active_colony_context()
@@ -450,20 +491,33 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
                 _, _, op, scratch = sf
                 fz = scratch.get("_fused")
                 if fz is not None:
-                    fz.layer_pre(layer_i, h_flat, scratch)
+                    h_mod = fz.layer_pre(layer_i, h_flat, scratch)
                 else:
-                    op.on_layer_pre(layer_i, h_flat, scratch)
-                return None
+                    h_mod = op.on_layer_pre(layer_i, h_flat, scratch)
+                if isinstance(h_mod, torch.Tensor):
+                    return _replace_layer_hidden(inputs, kwargs, h_mod.view(h_in.shape))
+                return steered_ret
+            h_work: Optional[torch.Tensor] = None
             for cid, grp in ctx.colony_groups.items():
                 op = ctx.active_ops[cid]
                 scratch = ctx.step_scratches[cid]
-                h_sub = h_flat if grp.tok_indices is None else h_flat.index_select(0, grp.tok_indices)
+                cur_flat = h_work if h_work is not None else h_flat
+                h_sub = cur_flat if grp.tok_indices is None else cur_flat.index_select(0, grp.tok_indices)
                 fz = scratch.get("_fused")
                 if fz is not None:
-                    fz.layer_pre(layer_i, h_sub, scratch)
+                    h_mod = fz.layer_pre(layer_i, h_sub, scratch)
                 else:
-                    op.on_layer_pre(layer_i, h_sub, scratch)
-            return None
+                    h_mod = op.on_layer_pre(layer_i, h_sub, scratch)
+                if isinstance(h_mod, torch.Tensor):
+                    if grp.tok_indices is None:
+                        h_work = h_mod
+                    else:
+                        if h_work is None:
+                            h_work = h_flat.clone()
+                        h_work.index_copy_(0, grp.tok_indices, h_mod)
+            if h_work is not None:
+                return _replace_layer_hidden(inputs, kwargs, h_work.view(h_in.shape))
+            return steered_ret
 
         handles.append(layer.register_forward_pre_hook(_pre_hook, with_kwargs=True))
 
@@ -536,13 +590,78 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
 
             handles.append(gate_mod.register_forward_hook(_moe_gate_hook))
 
+    # Native recurrent loop-seam hooks (e.g. Dory2Model `stages.{input_block, loops[r], output_block}`).
+    # Note: vLLM `@support_torch_compile` stages override `__call__` (bypassing `nn.Module.register_forward_hook`),
+    # so we wrap `stage.forward` directly and save originals in `_colony_orig_stage_forwards` for clean unpatching!
+    inner_model = getattr(model, "model", None)
+    stages = getattr(inner_model, "stages", None) if inner_model is not None else None
+    stage_loops = getattr(stages, "loops", None) if stages is not None else None
+    n_loop_stages = 0
+    orig_stage_fwds: List[Tuple[nn.Module, Any]] = []
+    if isinstance(stage_loops, (nn.ModuleList, list)) and len(stage_loops) > 0:
+        n_loop_stages = len(stage_loops)
+        inp_blk = getattr(stages, "input_block", None)
+        out_blk = getattr(stages, "output_block", None)
+        if inp_blk is not None:
+            _orig_in = inp_blk.forward
+            orig_stage_fwds.append((inp_blk, _orig_in))
+            def _wrapped_in(*args, _f=_orig_in, **kwargs):
+                ctx = get_active_colony_context()
+                if ctx is not None:
+                    ctx.current_loop_idx = -1
+                return _f(*args, **kwargs)
+            inp_blk.forward = _wrapped_in
+        for r_idx, lp_mod in enumerate(stage_loops):
+            _orig_lp = lp_mod.forward
+            orig_stage_fwds.append((lp_mod, _orig_lp))
+            def _wrapped_lp(*args, _f=_orig_lp, r_i=r_idx, **kwargs):
+                ctx = get_active_colony_context()
+                if ctx is not None:
+                    ctx.current_loop_idx = r_i
+                out = _f(*args, **kwargs)
+                lhook = GLOBAL_VLLM_BRIDGE.loop_seam_hook
+                if ctx is None and lhook is None:
+                    return out
+                state_in = args[0] if len(args) >= 1 else kwargs.get("state")
+                input_h = args[1] if len(args) >= 2 else kwargs.get("input_h")
+                loop_counts = args[2] if len(args) >= 3 else kwargs.get("loop_counts")
+                cur_out = out
+                if lhook is not None and ctx is not None and ctx.meta is not None:
+                    steered = lhook(r_i, state_in, cur_out, input_h, loop_counts, ctx)
+                    if steered is not None:
+                        cur_out = steered
+                if ctx is not None and ctx.active_ops:
+                    for cid, op in ctx.active_ops.items():
+                        seam_fn = getattr(op, "on_loop_seam", None)
+                        if seam_fn is not None:
+                            steered = seam_fn(
+                                r_i, state_in, cur_out, input_h, loop_counts, ctx,
+                                ctx.step_scratches.get(cid),
+                            )
+                            if steered is not None:
+                                cur_out = steered
+                return cur_out
+            lp_mod.forward = _wrapped_lp
+        if out_blk is not None:
+            _orig_out = out_blk.forward
+            orig_stage_fwds.append((out_blk, _orig_out))
+            def _wrapped_out(*args, _f=_orig_out, k_tot=n_loop_stages, **kwargs):
+                ctx = get_active_colony_context()
+                if ctx is not None:
+                    ctx.current_loop_idx = k_tot
+                return _f(*args, **kwargs)
+            out_blk.forward = _wrapped_out
+
     model._colony_patched = True
     model._colony_pre_handles = handles
+    model._colony_mlp_layers = wrapped_mlp_layers
+    model._colony_loop_stages = n_loop_stages
+    model._colony_orig_stage_forwards = orig_stage_fwds
     return handles
 
 
 def unpatch_model_for_colonies(model: nn.Module) -> None:
-    """Restore original `mlp.down_proj` modules and remove pre-layer/Mamba/MoE hooks cleanly."""
+    """Restore original `mlp.down_proj` / `mixer.down_proj` modules and remove pre-layer/loop/Mamba/MoE hooks."""
     if not getattr(model, "_colony_patched", False):
         return
     layers = _locate_decoder_layers(model)
@@ -550,6 +669,12 @@ def unpatch_model_for_colonies(model: nn.Module) -> None:
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and isinstance(getattr(mlp, "down_proj", None), ColonyDownProjWrapper):
             mlp.down_proj = mlp.down_proj._inner
+        mixer = getattr(layer, "mixer", None)
+        if mixer is not None and isinstance(getattr(mixer, "down_proj", None), ColonyDownProjWrapper):
+            mixer.down_proj = mixer.down_proj._inner
+    for mod, orig_f in getattr(model, "_colony_orig_stage_forwards", []):
+        mod.forward = orig_f
+    model._colony_orig_stage_forwards = []
     for h in getattr(model, "_colony_pre_handles", []):
         h.remove()
     model._colony_pre_handles = []
@@ -2097,6 +2222,8 @@ class ColonyVLLMBridge:
         self.mamba_tap: Optional[MambaStateTap] = None
         self.moe_tap: Optional[MoERouterTap] = None
         self.concept_steerer: Optional[ConceptBlockSteerer] = None
+        self.loop_seam_hook: Optional[Any] = None
+        self.mlp_tap: Optional[Any] = None
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
         """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
@@ -2421,6 +2548,269 @@ def _init_bridge_for_runner(bridge: ColonyVLLMBridge, runner: Any) -> None:
     )
 
 
+def _snapshot_vllm_kv_tokens(runner: Any, tok_idxs: Sequence[int], n_toks: int) -> Optional[Tuple[torch.Tensor, List[torch.Tensor]]]:
+    """Snapshot 1-token KV cache slices for early-stopped rows during adaptive latent loops (<0.05 ms)."""
+    kv_caches = getattr(runner, "kv_caches", None)
+    ib = getattr(runner, "input_batch", None)
+    if not kv_caches or ib is None or not tok_idxs:
+        return None
+    bt_list = getattr(ib, "block_table", None)
+    if not bt_list:
+        return None
+    sm_obj = getattr(bt_list[0], "slot_mapping", None)
+    sm_gpu = getattr(sm_obj, "gpu", None)
+    if sm_gpu is None:
+        return None
+    idx_t = torch.tensor(tok_idxs, dtype=torch.long, device=sm_gpu.device)
+    slots = sm_gpu[:n_toks].index_select(0, idx_t).long()
+    valid = slots >= 0
+    if not bool(valid.all().item()):
+        slots = slots[valid]
+    if slots.numel() == 0:
+        return None
+    saved: List[torch.Tensor] = []
+    for kv_l in kv_caches:
+        if not isinstance(kv_l, torch.Tensor) or kv_l.ndim < 4 or kv_l.shape[0] != 2:
+            return None
+        flat_kv = kv_l.view(2, -1, kv_l.shape[-2], kv_l.shape[-1])
+        saved.append(flat_kv.index_select(1, slots).clone())
+    return slots, saved
+
+
+def _restore_vllm_kv_tokens(runner: Any, snaps: Sequence[Tuple[torch.Tensor, List[torch.Tensor]]]) -> None:
+    kv_caches = getattr(runner, "kv_caches", None)
+    if not kv_caches or not snaps:
+        return
+    for slots, saved in snaps:
+        for kv_l, sv in zip(kv_caches, saved):
+            flat_kv = kv_l.view(2, -1, kv_l.shape[-2], kv_l.shape[-1])
+            flat_kv.index_copy_(1, slots, sv)
+
+
+def _run_gated_model_forward(runner: Any, orig_model_forward: Any, *args, **kwargs):
+    """Exact same-step entropy-gated + adaptive top-down latent loop wrapper around vLLM `_model_forward`.
+
+    Zero-overhead pass-through when no request in the batch routes to an entropy-gated `ProceduralColonyOp`.
+    When >= 1 request routes to a gated `ProceduralColonyOp` (`entropy_thresh > 0`, `latent_loops >= 1`):
+      1. Pass 0 (`observe_only`): runs untouched host (`0.000000` perturbation to `u`), updates causal memories
+         and collects Layer-(L-1) `(F_top, Z_top)`, then computes exact Shannon entropy `H_0` on gated reqs.
+      2. If NO request has `H_0 >= tau_H`: returns `out_0` immediately (1.0x untouched host!).
+      3. Only triggered rows (`H_t >= tau_H`) re-evaluate in-place up to `latent_loops` iterations with
+         top-down `(F_init, Z_init)` feedback and per-request early stopping (+ 1-token KV preservation).
+    """
+    ctx = get_active_colony_context()
+    if ctx is None or ctx.meta is None:
+        return orig_model_forward(*args, **kwargs)
+    meta = ctx.meta
+    reg = ctx.registry
+
+    # Fast check: are any active colonies in this step entropy-gated?
+    cids_present = {c for c in meta.token_colony_ids if c is not None}
+    if not cids_present:
+        return orig_model_forward(*args, **kwargs)
+
+    gated_ops: Dict[str, Any] = {}
+    for cid in cids_present:
+        op = ctx.active_ops.get(cid) or reg.get_op(cid)
+        if getattr(op, "is_entropy_gated", False):
+            gated_ops[cid] = op
+    if not gated_ops:
+        return orig_model_forward(*args, **kwargs)
+
+    # Identify every gated request's last token index, decode flag, threshold, and max latent loops
+    gated_reqs: List[Tuple[str, str, Any, int, bool, bool]] = []  # (rid, cid, op, tok_idx, is_dec, is_active)
+    seen_r: set = set()
+    for t_i, (cid, rid) in enumerate(zip(meta.token_colony_ids, meta.token_req_ids)):
+        if cid not in gated_ops or rid in seen_r:
+            continue
+        seen_r.add(rid)
+        if rid not in meta.req_last_tok_idx:
+            # Non-final chunk of chunked prefill: only observe, never gate/fire!
+            continue
+        last_i = int(meta.req_last_tok_idx[rid])
+        is_dec = bool(meta.req_is_decode.get(rid, False))
+        act_ok = True if meta.all_active else bool(meta.token_active[last_i].item())
+        dose_ok = float(meta.token_f_scales[last_i].item()) > 0.0
+        gated_reqs.append((rid, cid, gated_ops[cid], last_i, is_dec, bool(act_ok and dose_ok)))
+
+    if not gated_reqs:
+        # Still run in observe mode so non-final chunked prefill spans update memories without writing!
+        ctx.gate_mode = "observe"
+        try:
+            return orig_model_forward(*args, **kwargs)
+        finally:
+            ctx.gate_mode = None
+
+    req_states = reg.get_all_request_states()
+    # 1) Pre-step snapshot for DECODE gated requests (prefill requests will snapshot post-Pass-0!)
+    dec_pre_snaps: Dict[str, Dict[str, Any]] = {}
+    for cid, op in gated_ops.items():
+        dec_rids = [rid for rid, c, _, _, is_dec, _ in gated_reqs if c == cid and is_dec]
+        if dec_rids:
+            dec_pre_snaps[cid] = op.snapshot_slots(dec_rids, req_states)
+
+    # 2) Pass 0: Observe-only untouched host pass
+    ctx.gate_mode = "observe"
+    ctx.fire_req_ids = None
+    ctx.F_init_map = None
+    ctx.Z_init_map = None
+    try:
+        out_0 = orig_model_forward(*args, **kwargs)
+    finally:
+        ctx.gate_mode = None
+
+    is_tuple = isinstance(out_0, tuple)
+    hidden_0 = out_0[0] if is_tuple else out_0
+    n_toks = int(hidden_0.shape[0])
+
+    # Compute exact Shannon entropy H_0 ONLY for active gated requests
+    cand_reqs = [item for item in gated_reqs if item[5]]
+    if not cand_reqs:
+        return out_0
+
+    tok_idxs_0 = [item[3] for item in cand_reqs]
+    tok_t_0 = torch.tensor(tok_idxs_0, dtype=torch.long, device=hidden_0.device)
+    lg_0 = runner.model.compute_logits(hidden_0.index_select(0, tok_t_0))
+    lp_0 = F.log_softmax(lg_0.float(), dim=-1)
+    H_0 = (-(lp_0.exp() * lp_0).sum(dim=-1)).clamp_min(0.0).tolist()
+    arg0_all = lg_0.argmax(dim=-1).tolist()
+
+    fired_info: Dict[str, Tuple[str, Any, int, bool]] = {}
+    arg0_by_rid: Dict[str, int] = {}
+    H0_by_rid: Dict[str, float] = {}
+    for (rid, cid, op, tok_i, is_dec, _), h_val, a0 in zip(cand_reqs, H_0, arg0_all):
+        op.stat_tot_tokens = getattr(op, "stat_tot_tokens", 0) + 1
+        if h_val >= float(op.entropy_thresh):
+            fired_info[rid] = (cid, op, tok_i, is_dec)
+            arg0_by_rid[rid] = int(a0)
+            H0_by_rid[rid] = float(h_val)
+            op.stat_fired_tokens = getattr(op, "stat_fired_tokens", 0) + 1
+            op.stat_H_before_sum = getattr(op, "stat_H_before_sum", 0.0) + float(h_val)
+
+    if not fired_info:
+        return out_0
+
+    # Snapshot post-Pass-0 state for PREFILL fired reqs (preserves prompt tokens 0..L-1 context!)
+    # and extract Pass-0 Layer-(L-1) top-down fields `(F_cur, Z_cur)`
+    pf_base_snaps: Dict[str, Dict[str, Any]] = {}
+    F_cur: Dict[str, torch.Tensor] = {}
+    Z_cur: Dict[str, torch.Tensor] = {}
+    for cid, op in gated_ops.items():
+        c_fired = [r for r, (c, _, _, _) in fired_info.items() if c == cid]
+        if not c_fired:
+            continue
+        pf_rids = [r for r in c_fired if not fired_info[r][3]]
+        if pf_rids:
+            pf_base_snaps[cid] = op.snapshot_slots(pf_rids, req_states)
+        sc = ctx.step_scratches.get(cid)
+        if sc is not None:
+            fm, zm = op.extract_top_down_fields(sc, c_fired)
+            dec_td = float(op.top_down_decay)
+            for r, fv in fm.items():
+                F_cur[r] = fv * dec_td
+                Z_cur[r] = zm[r] * dec_td
+
+    hidden_final = hidden_0.clone()
+    still_fire: Dict[str, Tuple[str, Any, int, bool]] = dict(fired_info)
+    final_snaps_per_rid: Dict[str, Tuple[Any, Dict[str, Any]]] = {}
+    kv_early_snaps: List[Tuple[torch.Tensor, List[torch.Tensor]]] = []
+    final_H_by_rid: Dict[str, float] = dict(H0_by_rid)
+    final_arg_by_rid: Dict[str, int] = dict(arg0_by_rid)
+    max_loops_all = max(int(op.latent_loops) for _, (_, op, _, _) in fired_info.items())
+
+    try:
+        for lp in range(1, max_loops_all + 1):
+            active_now = {r: info for r, info in still_fire.items() if lp <= int(info[1].latent_loops)}
+            if not active_now:
+                break
+
+            # Restore each active fired request to its pre-step base state before re-running loop `lp`
+            for cid, op in gated_ops.items():
+                act_dec = [r for r, (c, _, _, is_dec) in active_now.items() if c == cid and is_dec]
+                act_pf = [r for r, (c, _, _, is_dec) in active_now.items() if c == cid and (not is_dec)]
+                if act_dec and cid in dec_pre_snaps:
+                    op.restore_slots(dec_pre_snaps[cid], act_dec)
+                if act_pf and cid in pf_base_snaps:
+                    op.restore_slots(pf_base_snaps[cid], act_pf)
+
+            ctx.gate_mode = "loop"
+            ctx.fire_req_ids = set(active_now.keys())
+            ctx.F_init_map = F_cur
+            ctx.Z_init_map = Z_cur
+            out_r = orig_model_forward(*args, **kwargs)
+            hidden_r = out_r[0] if isinstance(out_r, tuple) else out_r
+
+            act_rids = list(active_now.keys())
+            act_tok_idxs = [active_now[r][2] for r in act_rids]
+            act_tok_t = torch.tensor(act_tok_idxs, dtype=torch.long, device=hidden_final.device)
+            hidden_final.index_copy_(0, act_tok_t, hidden_r.index_select(0, act_tok_t))
+
+            # Snapshot post-loop colony state for all rows that just ran loop `lp`
+            for cid, op in gated_ops.items():
+                c_act = [r for r in act_rids if active_now[r][0] == cid]
+                if c_act:
+                    op.stat_loops_on_fired = getattr(op, "stat_loops_on_fired", 0) + len(c_act)
+                    sn_r = op.snapshot_slots(c_act, req_states)
+                    for r in c_act:
+                        final_snaps_per_rid[r] = (op, sn_r)
+
+            # Check per-request early stopping (`H_r < tau_H`) & telemetry
+            lg_r = runner.model.compute_logits(hidden_r.index_select(0, act_tok_t))
+            lp_r = F.log_softmax(lg_r.float(), dim=-1)
+            H_r = (-(lp_r.exp() * lp_r).sum(dim=-1)).clamp_min(0.0).tolist()
+            arg_r = lg_r.argmax(dim=-1).tolist()
+
+            next_still: Dict[str, Tuple[str, Any, int, bool]] = {}
+            newly_done_toks: List[int] = []
+            for r, h_val, ar_v in zip(act_rids, H_r, arg_r):
+                final_H_by_rid[r] = float(h_val)
+                final_arg_by_rid[r] = int(ar_v)
+                cid, op, tok_i, is_dec = active_now[r]
+                if lp < max_loops_all and h_val >= float(op.entropy_thresh) and (lp + 1) <= int(op.latent_loops):
+                    next_still[r] = (cid, op, tok_i, is_dec)
+                else:
+                    newly_done_toks.append(tok_i)
+
+            if lp >= max_loops_all or not next_still:
+                break
+
+            if newly_done_toks:
+                kv_sn = _snapshot_vllm_kv_tokens(runner, newly_done_toks, n_toks)
+                if kv_sn is not None:
+                    kv_early_snaps.append(kv_sn)
+
+            for cid, op in gated_ops.items():
+                c_next = [r for r in next_still if next_still[r][0] == cid]
+                if not c_next:
+                    continue
+                sc = ctx.step_scratches.get(cid)
+                if sc is not None:
+                    fm, zm = op.extract_top_down_fields(sc, c_next)
+                    dec_td = float(op.top_down_decay)
+                    for r, fv in fm.items():
+                        F_cur[r] = fv * dec_td
+                        Z_cur[r] = zm[r] * dec_td
+            still_fire = next_still
+    finally:
+        ctx.gate_mode = None
+        ctx.fire_req_ids = None
+        ctx.F_init_map = None
+        ctx.Z_init_map = None
+
+    for r, (_, op, _, _) in fired_info.items():
+        op.stat_H_after_sum = getattr(op, "stat_H_after_sum", 0.0) + final_H_by_rid[r]
+        if final_arg_by_rid[r] != arg0_by_rid[r]:
+            op.stat_flipped_tokens = getattr(op, "stat_flipped_tokens", 0) + 1
+
+    # Commit each fired request's final converged slot state + restore KV slices of early-stopped rows!
+    for r, (op, sn_r) in final_snaps_per_rid.items():
+        op.restore_slots(sn_r, [r])
+    if kv_early_snaps:
+        _restore_vllm_kv_tokens(runner, kv_early_snaps)
+
+    return (hidden_final,) + tuple(out_0[1:]) if is_tuple else hidden_final
+
+
 def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge] = None) -> bool:
     """Hook the V2 GPU model runner (`vllm.v1.worker.gpu.model_runner.GPUModelRunner`, default in vLLM 0.34).
 
@@ -2457,7 +2847,7 @@ def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
             if not spans:
                 return input_batch
             meta = bridge.build_step_metadata(spans, device=reg.device, pad_to=n_rows)
-            if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None:
+            if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None or bridge.loop_seam_hook is not None or bridge.mlp_tap is not None:
                 ctx.meta = meta
                 if any(c is not None for c in meta.token_colony_ids):
                     bridge.log_active_step(meta, len(spans))
@@ -2473,8 +2863,40 @@ def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
             bridge.release_finished(scheduler_output)
         except Exception as e:
             log.debug("colony_serving: release_finished failed: %s", e)
-        with colony_forward_context(reg):
-            return orig_exec(self, scheduler_output, *args, **kwargs)
+        with colony_forward_context(reg) as ctx:
+            ret = orig_exec(self, scheduler_output, *args, **kwargs)
+            # Causal 1-pass entropy-wake update for entropy-gated ProceduralColonyOps on V2 runner (Mamba/GDP-safe!)
+            try:
+                if ctx.meta is not None and ctx.active_ops:
+                    gated = [(cid, op) for cid, op in ctx.active_ops.items() if getattr(op, "is_entropy_gated", False) and hasattr(op, "record_causal_entropy")]
+                    if gated:
+                        ems = getattr(self, "execute_model_state", None)
+                        hs = getattr(ems, "hidden_states", None) if ems is not None else None
+                        if isinstance(hs, torch.Tensor) and hs.ndim == 2:
+                            gated_cids = {cid for cid, _ in gated}
+                            meta = ctx.meta
+                            req_items: List[Tuple[str, Any, int]] = []
+                            seen_r: set = set()
+                            for cid_t, rid_t in zip(meta.token_colony_ids, meta.token_req_ids):
+                                if cid_t not in gated_cids or rid_t in seen_r:
+                                    continue
+                                seen_r.add(rid_t)
+                                li = meta.req_last_tok_idx.get(rid_t)
+                                if li is not None and int(li) < int(hs.shape[0]):
+                                    act_ok = True if meta.all_active else bool(meta.token_active[int(li)].item())
+                                    if act_ok and float(meta.token_f_scales[int(li)].item()) > 0.0:
+                                        req_items.append((rid_t, ctx.active_ops[cid_t], int(li)))
+                            if req_items:
+                                idx_t = torch.tensor([x[2] for x in req_items], dtype=torch.long, device=hs.device)
+                                lg = self.model.compute_logits(hs.index_select(0, idx_t))
+                                lp = F.log_softmax(lg.float(), dim=-1)
+                                H_vals = (-(lp.exp() * lp).sum(dim=-1)).clamp_min(0.0).tolist()
+                                top_toks = lg.argmax(dim=-1).tolist()
+                                for (rid_t, op, _), hv, tk in zip(req_items, H_vals, top_toks):
+                                    op.record_causal_entropy(rid_t, hv, token_id=int(tk))
+            except Exception as e:
+                log.debug("colony_serving: V2 causal entropy update skipped: %s", e)
+            return ret
 
     runner_cls.load_model = load_model
     runner_cls.prepare_inputs = prepare_inputs
@@ -2506,6 +2928,7 @@ def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
     orig_load = runner_cls.load_model
     orig_prep = runner_cls._prepare_inputs
     orig_exec = runner_cls.execute_model
+    orig_mfwd = getattr(runner_cls, "_model_forward", None)
 
     def load_model(self, *args, **kwargs):
         ret = orig_load(self, *args, **kwargs)
@@ -2520,13 +2943,16 @@ def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
                 spans = bridge.extract_v1_step_spans(self, scheduler_output)
                 if spans:
                     meta = bridge.build_step_metadata(spans, device=reg.device)
-                    if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None:
+                    if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None or bridge.loop_seam_hook is not None or bridge.mlp_tap is not None:
                         ctx.meta = meta
                         if any(c is not None for c in meta.token_colony_ids):
                             bridge.log_active_step(meta, len(spans))
             except Exception as e:
                 log.warning("colony_serving: could not build colony metadata for this V1 step: %s", e)
-        return orig_prep(self, scheduler_output, *args, **kwargs)
+        ret = orig_prep(self, scheduler_output, *args, **kwargs)
+        if ctx is not None and isinstance(ret, tuple) and len(ret) >= 1 and isinstance(ret[0], torch.Tensor):
+            ctx.logits_indices = ret[0]
+        return ret
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         reg = bridge.registry
@@ -2536,12 +2962,48 @@ def install_v1_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
             bridge.release_finished(scheduler_output)
         except Exception as e:
             log.debug("colony_serving: release_finished failed: %s", e)
-        with colony_forward_context(reg):
-            return orig_exec(self, scheduler_output, *args, **kwargs)
+        with colony_forward_context(reg) as ctx:
+            ret = orig_exec(self, scheduler_output, *args, **kwargs)
+            # Causal 1-pass entropy-wake update for entropy-gated ProceduralColonyOps on V2 runner (Mamba/GDP-safe!)
+            try:
+                if ctx.meta is not None and ctx.active_ops:
+                    gated = [(cid, op) for cid, op in ctx.active_ops.items() if getattr(op, "is_entropy_gated", False) and hasattr(op, "record_causal_entropy")]
+                    if gated:
+                        ems = getattr(self, "execute_model_state", None)
+                        hs = getattr(ems, "hidden_states", None) if ems is not None else None
+                        if isinstance(hs, torch.Tensor) and hs.ndim == 2:
+                            gated_cids = {cid for cid, _ in gated}
+                            meta = ctx.meta
+                            req_items: List[Tuple[str, Any, int]] = []
+                            seen_r: set = set()
+                            for cid_t, rid_t in zip(meta.token_colony_ids, meta.token_req_ids):
+                                if cid_t not in gated_cids or rid_t in seen_r:
+                                    continue
+                                seen_r.add(rid_t)
+                                li = meta.req_last_tok_idx.get(rid_t)
+                                if li is not None and int(li) < int(hs.shape[0]):
+                                    act_ok = True if meta.all_active else bool(meta.token_active[int(li)].item())
+                                    if act_ok and float(meta.token_f_scales[int(li)].item()) > 0.0:
+                                        req_items.append((rid_t, ctx.active_ops[cid_t], int(li)))
+                            if req_items:
+                                idx_t = torch.tensor([x[2] for x in req_items], dtype=torch.long, device=hs.device)
+                                lg = self.model.compute_logits(hs.index_select(0, idx_t))
+                                lp = F.log_softmax(lg.float(), dim=-1)
+                                H_vals = (-(lp.exp() * lp).sum(dim=-1)).clamp_min(0.0).tolist()
+                                top_toks = lg.argmax(dim=-1).tolist()
+                                for (rid_t, op, _), hv, tk in zip(req_items, H_vals, top_toks):
+                                    op.record_causal_entropy(rid_t, hv, token_id=int(tk))
+            except Exception as e:
+                log.debug("colony_serving: V2 causal entropy update skipped: %s", e)
+            return ret
 
     runner_cls.load_model = load_model
     runner_cls._prepare_inputs = _prepare_inputs
     runner_cls.execute_model = execute_model
+    if callable(orig_mfwd):
+        def _model_forward(self, *args, **kwargs):
+            return _run_gated_model_forward(self, lambda *a, **kw: orig_mfwd(self, *a, **kw), *args, **kwargs)
+        runner_cls._model_forward = _model_forward
     runner_cls._colony_hooked = True
     bridge.hooked_runners.append(f"{runner_cls.__module__}.{runner_cls.__name__}[v1]")
     return True

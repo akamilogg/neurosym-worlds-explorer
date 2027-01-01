@@ -106,8 +106,13 @@ def compute_fitness(
     w_hard_off: float = 0.0,
     sim_tol: float = 0.012,
     cb_tol: float = 0.010,
+    poff_band_lo: float = 0.0,
+    poff_band_hi: float = 1.0,
+    w_band: float = 0.0,
+    l0_cap: float = 1.0,
+    w_l0_cap: float = 0.0,
 ) -> float:
-    """Unified Mode-B fitness: Qwen state fidelity + switch-off (mean & hard >=0.80) - collapse barrier."""
+    """Unified Mode-B fitness: Qwen state fidelity + switch-off - collapse barrier - optional Lagrangian band/L0 cap."""
     sim = float(m["sim_self"])
     cb = float(m["cb_contrast"])
     ended = float(m["ended_rate"])
@@ -115,6 +120,8 @@ def compute_fitness(
     poff = float(m["patch_off"])
     lconc = float(m["layer_off_conc"])
     hard80 = float(m.get("hard_off_80", 0.0))
+    lprof = m.get("layer_off_profile") or [0.0]
+    l0_off = float(lprof[0]) if lprof else 0.0
 
     # Hard anti-collapse barriers relative to base (no-colony SmolLM2)
     pen = (
@@ -123,6 +130,10 @@ def compute_fitness(
         + 2.0 * max(0.0, float(base["ended_rate"]) - 0.08 - ended)
         + 1.5 * max(0.0, rep - float(base["rep4"]) - 0.05)
     )
+    if float(w_band) > 0.0:
+        pen += float(w_band) * (max(0.0, float(poff_band_lo) - poff) + 0.5 * max(0.0, poff - float(poff_band_hi)))
+    if float(w_l0_cap) > 0.0:
+        pen += float(w_l0_cap) * max(0.0, l0_off - float(l0_cap))
     return (cb + 0.5 * sim) + float(w_patch_off) * poff + float(w_layer_conc) * lconc + float(w_hard_off) * hard80 - pen
 
 
@@ -650,6 +661,11 @@ def hybrid_mode_a_lifetime_and_reproduce(
     w_layer_conc: float = 0.55,
     w_grey: float = 0.0,
     nll_margin: float = 0.30,
+    poff_band_lo: float = 0.0,
+    poff_band_hi: float = 1.0,
+    w_band: float = 0.0,
+    l0_cap: float = 1.0,
+    w_l0_cap: float = 0.0,
     map_layers: Tuple[int, int] = (13, 27),
     do_reproduce: bool = True,
 ) -> Dict[str, Any]:
@@ -775,8 +791,13 @@ def hybrid_mode_a_lifetime_and_reproduce(
             layer_conc_t = (g_vec * g_vec).mean()
             grey_t = torch.stack(grey_layers).mean()
 
-            # Barrier-aligned differentiable loss: protect Qwen state alignment & NLL while pushing crisp 0/1 shutdown!
+            # Barrier-aligned differentiable loss: protect Qwen state alignment & NLL while keeping poff in band & L0 clean!
             nll_pen = F.relu(nll_t - float(nll_margin))
+            band_pen = (
+                float(w_band) * (F.relu(float(poff_band_lo) - patch_off_t) + 0.5 * F.relu(patch_off_t - float(poff_band_hi)))
+                if float(w_band) > 0.0 else 0.0
+            )
+            l0_pen = float(w_l0_cap) * F.relu(g_vec[0] - float(l0_cap)) if float(w_l0_cap) > 0.0 else 0.0
             loss = (
                 2.0 * (1.0 - cos_t)
                 + 0.65 * nll_pen
@@ -784,6 +805,8 @@ def hybrid_mode_a_lifetime_and_reproduce(
                 - float(w_patch_off) * patch_off_t
                 - float(w_layer_conc) * layer_conc_t
                 + float(w_grey) * grey_t
+                + band_pen
+                + l0_pen
             )
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -996,6 +1019,12 @@ def run_evolution_arm(
     sensory_off: bool = False,
     baldwin: bool = False,
     seed_germlines: Optional[Sequence[str]] = None,
+    poff_band_lo: float = 0.0,
+    poff_band_hi: float = 1.0,
+    w_band: float = 0.0,
+    l0_cap: float = 1.0,
+    w_l0_cap: float = 0.0,
+    island_gens: int = 0,
     tokenizer: Any = None,
 ) -> Dict[str, Any]:
     assert arm_name in ("mode_b", "hybrid")
@@ -1009,6 +1038,8 @@ def run_evolution_arm(
     fit_kw = dict(
         w_patch_off=w_patch_off, w_layer_conc=w_layer_conc, w_hard_off=w_hard_off,
         sim_tol=sim_tol, cb_tol=cb_tol,
+        poff_band_lo=poff_band_lo, poff_band_hi=poff_band_hi, w_band=w_band,
+        l0_cap=l0_cap, w_l0_cap=w_l0_cap,
     )
 
     pop = _init_world_population(
@@ -1094,6 +1125,8 @@ def run_evolution_arm(
                     w_layer_conc=float(w_layer_conc),
                     w_grey=float(w_grey),
                     nll_margin=nll_margin,
+                    poff_band_lo=poff_band_lo, poff_band_hi=poff_band_hi, w_band=w_band,
+                    l0_cap=l0_cap, w_l0_cap=w_l0_cap,
                     do_reproduce=not baldwin_cycle,
                 )
                 world_credits[wi] = ls["credit"]
@@ -1177,44 +1210,54 @@ def run_evolution_arm(
         # Next generation offspring: True Baldwin write-back (`birth <- 0.5*birth + 0.5*code_learned` + mitosis) AFTER Mode-B selection!
         if g < n_gens - 1:
             if arm_name == "hybrid" and baldwin_cycle:
-                safety_elite = _clone_colony(pop[order[0]])
-                n_par = max(2, len(pop) // 2)
-                # 1) Write learned experience back into parent germlines BEFORE recombining (keeps credit indices 100% aligned!)
-                par_germs: List[ProceduralColony] = []
-                par_creds: List[torch.Tensor] = []
-                for pi in order[:n_par]:
-                    pg = _clone_colony(pop[pi])
-                    with torch.no_grad():
-                        ah = pg.cfg.inherit_alpha
-                        pg.birth.copy_(((1.0 - ah) * pg.birth + ah * pg.code).clamp(-1.0, 1.0))
-                        pg.code.copy_(pg.birth)
-                    par_germs.append(pg)
-                    par_creds.append(world_credits[pi] if world_credits[pi] is not None else torch.zeros(pg.n))
-                # 2) Build next generation: [0]=safety adult elite, [1..2]=Baldwin mitosis+migration of top-2, [3..]=credit-aligned cross-world recombine!
-                rng_g = random.Random(seed + 50000 + 313 * g)
-                next_pop: List[ProceduralColony] = [safety_elite]
-                next_origins: List[str] = [world_origins[order[0]]]
-                for rank_k in range(min(2, len(par_germs))):
-                    if len(next_pop) >= n_worlds:
-                        break
-                    c_mit = _clone_colony(pop[order[rank_k]])
-                    cr_k = par_creds[rank_k]
-                    gen_b = torch.Generator().manual_seed(seed + 70000 + 313 * g + 17 * rank_k)
-                    c_mit.reproduce(cr_k, gen_b)
-                    next_pop.append(c_mit)
-                    next_origins.append(world_origins[order[rank_k]])
-                ci = 0
-                while len(next_pop) < n_worlds:
-                    ia, ib = rng_g.sample(range(len(par_germs)), 2)
-                    ch = ProceduralColony.recombine([(par_germs[ia], par_creds[ia]), (par_germs[ib], par_creds[ib])], seed=seed + 50000 + 313 * g + 131 * ci + 7)
-                    ch.fast = True
-                    next_pop.append(ch)
-                    oa, ob = world_origins[order[ia]], world_origins[order[ib]]
-                    next_origins.append(oa if oa == ob else ("evolved+rand" if ("fresh" in oa or "fresh" in ob) else "evolved_recomb"))
-                    ci += 1
-                pop = next_pop
-                world_origins = next_origins
-                world_credits = [par_creds[0]] + [None] * max(0, n_worlds - 1)
+                def _repro_island(idxs: List[int], target_k: int, salt: int) -> Tuple[List[ProceduralColony], List[str], List[Optional[torch.Tensor]]]:
+                    ord_sub = sorted(idxs, key=lambda i: -evo_fits[i])
+                    n_p = max(1, len(ord_sub) // 2)
+                    p_germs, p_creds = [], []
+                    for pi in ord_sub[:n_p]:
+                        pg = _clone_colony(pop[pi])
+                        with torch.no_grad():
+                            ah = pg.cfg.inherit_alpha
+                            pg.birth.copy_(((1.0 - ah) * pg.birth + ah * pg.code).clamp(-1.0, 1.0))
+                            pg.code.copy_(pg.birth)
+                        p_germs.append(pg)
+                        p_creds.append(world_credits[pi] if world_credits[pi] is not None else torch.zeros(pg.n))
+                    rng_i = random.Random(seed + 50000 + 313 * g + salt)
+                    out_p: List[ProceduralColony] = [_clone_colony(pop[ord_sub[0]])]
+                    out_o: List[str] = [world_origins[ord_sub[0]]]
+                    out_c: List[Optional[torch.Tensor]] = [p_creds[0]]
+                    for rk in range(min(2, len(p_germs))):
+                        if len(out_p) >= target_k:
+                            break
+                        cm = _clone_colony(pop[ord_sub[rk]])
+                        cm.reproduce(p_creds[rk], torch.Generator().manual_seed(seed + 70000 + 313 * g + 17 * rk + salt))
+                        out_p.append(cm); out_o.append(world_origins[ord_sub[rk]]); out_c.append(None)
+                    ci = 0
+                    while len(out_p) < target_k:
+                        if len(p_germs) >= 2:
+                            ia, ib = rng_i.sample(range(len(p_germs)), 2)
+                            ch = ProceduralColony.recombine([(p_germs[ia], p_creds[ia]), (p_germs[ib], p_creds[ib])], seed=seed + 50000 + 313 * g + 131 * ci + 7 + salt)
+                            oa, ob = world_origins[ord_sub[ia]], world_origins[ord_sub[ib]]
+                            o_tag = oa if oa == ob else ("evolved+rand" if ("fresh" in oa or "fresh" in ob) else "evolved_recomb")
+                        else:
+                            ch = _clone_colony(pop[ord_sub[0]])
+                            ch.reproduce(p_creds[0], torch.Generator().manual_seed(seed + 80000 + 313 * g + 29 * ci + salt))
+                            o_tag = world_origins[ord_sub[0]]
+                        ch.fast = True
+                        out_p.append(ch); out_o.append(o_tag); out_c.append(None)
+                        ci += 1
+                    return out_p, out_o, out_c
+
+                if int(island_gens) > 0 and g < int(island_gens) and seed_germlines and n_worlds >= 4:
+                    # Protected speciation islands: evolved half & fresh-random half evolve separately before merging!
+                    half = n_worlds // 2
+                    pA, oA, cA = _repro_island(list(range(0, half)), half, salt=11)
+                    pB, oB, cB = _repro_island(list(range(half, n_worlds)), n_worlds - half, salt=97)
+                    pop = pA + pB
+                    world_origins = oA + oB
+                    world_credits = cA + cB
+                else:
+                    pop, world_origins, world_credits = _repro_island(list(range(n_worlds)), n_worlds, salt=0)
             else:
                 pop = mode_b_offspring(pop, order, seed=seed + 50000 + 313 * g, off_bias=off_bias, credits=world_credits)
                 world_credits = [world_credits[order[0]], world_credits[order[1]]] + [None] * (n_worlds - 2)
@@ -1292,6 +1335,8 @@ def run_experiment(args: argparse.Namespace) -> None:
     fit_kw = dict(
         w_patch_off=args.w_patch_off, w_layer_conc=args.w_layer_conc, w_hard_off=args.w_hard_off,
         sim_tol=args.sim_tol, cb_tol=args.cb_tol,
+        poff_band_lo=args.poff_band_lo, poff_band_hi=args.poff_band_hi, w_band=args.w_band,
+        l0_cap=args.l0_cap, w_l0_cap=args.w_l0_cap,
     )
 
     print(
@@ -1357,7 +1402,10 @@ def run_experiment(args: argparse.Namespace) -> None:
             min_cand_layers=args.min_cand_layers, max_cand_layers=args.max_cand_layers,
             off_bias=args.off_bias, neuron_off=args.neuron_off or args.blacklist or args.sensory_off,
             blacklist=args.blacklist, sensory_off=args.sensory_off, baldwin=args.baldwin,
-            seed_germlines=seed_germs, tokenizer=tok,
+            seed_germlines=seed_germs,
+            poff_band_lo=args.poff_band_lo, poff_band_hi=args.poff_band_hi, w_band=args.w_band,
+            l0_cap=args.l0_cap, w_l0_cap=args.w_l0_cap, island_gens=args.island_gens,
+            tokenizer=tok,
         )
         arm_results[arm] = res
         gc.collect(); torch.cuda.empty_cache()
@@ -1508,6 +1556,12 @@ def main():
     ap.add_argument("--smol-model", default="")
     ap.add_argument("--maps-path", default="")
     ap.add_argument("--seed-germlines", default="")
+    ap.add_argument("--poff-band-lo", type=float, default=0.0)
+    ap.add_argument("--poff-band-hi", type=float, default=1.0)
+    ap.add_argument("--w-band", type=float, default=0.0)
+    ap.add_argument("--l0-cap", type=float, default=1.0)
+    ap.add_argument("--w-l0-cap", type=float, default=0.0)
+    ap.add_argument("--island-gens", type=int, default=0)
     ap.add_argument("--domain-filter", default="all", choices=["all", "gsm", "science", "commonsense"])
     ap.add_argument("--seed", type=int, default=101)
     args = ap.parse_args()

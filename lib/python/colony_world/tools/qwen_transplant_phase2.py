@@ -45,7 +45,14 @@ from colony_world.tools.smol_dream_phase1 import (
     _clone_colony,
     make_random_neuron_within_layer_mask,
 )
+from colony_world.v3.concept_mole import active_mole_gates
 from colony_world.v3.procedural_colony import COORDS, ColonyHost, ProceduralColony
+from colony_world.v3.regime_host import (
+    RegimeRouter,
+    attach_frozen_regime_adapters,
+    gate_for_regime,
+    parse_regime_adapter_spec,
+)
 
 OUT_TRANSPLANT_DEFAULT = "runs/qwen-transplant-phase2"
 
@@ -58,12 +65,15 @@ def compute_transplant_fitness(
     w_patch_off: float = 0.25,
     w_hard_off: float = 0.65,
     w_res: float = 1.20,
+    w_reg: float = 1.80,
     anc_tol: float = 0.03,
 ) -> Tuple[float, bool]:
-    """Phase-2 calibration fitness with HARD relative shutdown floor `poff >= poff_floor` & `C = 100%`."""
+    """Phase-2 calibration fitness with HARD relative shutdown floor `poff >= poff_floor`, `C = 100%`,
+    and high-value `REG_REPAIR` reward for recovering prior passing anchors broken by weight updates!"""
     c_acc = float(m["c_acc"])
     anc_acc = float(m["anc_acc"])
     res_acc = float(m["res_acc"])
+    reg_acc = float(m.get("reg_acc", 0.0)) if int(m.get("reg_n", 0)) > 0 else 0.0
     ended = float(m["ended_rate"])
     rep = float(m["rep4"])
     poff = float(m["patch_off"])
@@ -77,7 +87,10 @@ def compute_transplant_fitness(
         + 2.0 * max(0.0, float(base["ended_rate"]) - 0.06 - ended)
         + 1.5 * max(0.0, rep - float(base["rep4"]) - 0.05)
     )
-    score = (anc_acc + float(w_res) * res_acc) + float(w_patch_off) * poff + float(w_hard_off) * h80 - pen
+    score = (
+        anc_acc + float(w_res) * res_acc + float(w_reg) * reg_acc
+        + float(w_patch_off) * poff + float(w_hard_off) * h80 - pen
+    )
     return float(score), bool(accepted)
 
 
@@ -143,6 +156,8 @@ def qwen_transplant_mode_a(
     train_anchors: Sequence[Dict[str, Any]],
     train_rescues: Sequence[Dict[str, Any]],
     *,
+    train_reg_repairs: Sequence[Dict[str, Any]] = (),
+    n_regimes: int = 0,
     seed: int,
     life_steps: int = 6,
     t_cap: int = 208,
@@ -150,6 +165,7 @@ def qwen_transplant_mode_a(
     poff_floor: float = 0.17,
     w_anc_kl: float = 1.2,
     w_res_margin: float = 0.85,
+    w_reg_mult: float = 1.80,
     beta_rej: float = 0.40,
     w_off: float = 0.55,
     w_floor_hinge: float = 6.0,
@@ -157,7 +173,8 @@ def qwen_transplant_mode_a(
     do_reproduce: bool = True,
 ) -> Dict[str, Any]:
     """Mode-A short calibration step with active writing (`beta=0.06`), exact anchor KL,
-    `chosen`-vs-`rejected` suffix margin, and hard shutdown floor hinge `poff >= poff_floor`."""
+    `chosen`-vs-`rejected` suffix margin (including high-priority `REG_REPAIR` on alternating steps!),
+    frozen regime-host gating (`active_mole_gates`), and hard shutdown floor hinge `poff >= poff_floor`."""
     dev = col.dev
     rng = random.Random(seed)
     gen = torch.Generator().manual_seed(seed)
@@ -176,7 +193,7 @@ def qwen_transplant_mode_a(
         lp_cur = F.log_softmax(F.linear(h_cur, W_lm).float(), dim=-1)
         return (lp_ref.exp() * (lp_ref - lp_cur)).sum()
 
-    def _run(ids: torch.Tensor, use_col: bool, on: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def _run(ids: torch.Tensor, use_col: bool, on: Optional[torch.Tensor] = None, regime_k: Optional[int] = None) -> torch.Tensor:
         T_l = ids.shape[1]
         pos = torch.arange(T_l, device=dev)[None]
         cau = torch.tril(torch.ones(T_l, T_l, dtype=torch.bool, device=dev))[None, None]
@@ -186,9 +203,11 @@ def qwen_transplant_mode_a(
             col.begin(1, T_l, on=on, mask=torch.ones(1, T_l, device=dev))
         else:
             host.colony = None
+        g_reg = gate_for_regime(regime_k, n_regimes, dev)
         x = F.embedding(ids, host.m.model.embed_tokens.weight)
-        for l in range(L_layers):
-            x = host._layer(l, x, pos, cau)
+        with active_mole_gates(g_reg):
+            for l in range(L_layers):
+                x = host._layer(l, x, pos, cau)
         return host._rms(x, host.m.model.norm.weight)
 
     def _off_terms(on: torch.Tensor, T_l: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -213,10 +232,14 @@ def qwen_transplant_mode_a(
 
     kl_last = off_last = 0.0
     try:
-        for _ in range(max(1, life_steps)):
+        for step_i in range(max(1, life_steps)):
             opt.zero_grad(set_to_none=True)
             anc = train_anchors[rng.randrange(len(train_anchors))]
-            res = train_rescues[rng.randrange(len(train_rescues))]
+            use_reg = bool(train_reg_repairs) and ((step_i % 2 == 1) or (not train_rescues))
+            res = train_reg_repairs[rng.randrange(len(train_reg_repairs))] if use_reg else train_rescues[rng.randrange(len(train_rescues))]
+            margin_w = float(w_res_margin) * (float(w_reg_mult) if use_reg else 1.0)
+            rk_a = anc.get("regime_k", None) if n_regimes > 0 else None
+            rk_r = res.get("regime_k", None) if n_regimes > 0 else None
 
             # 1) Passing anchor: exact forward KL + off-floor hinge
             seq_a = (anc["prompt_ids"] + anc["chosen_ids"])[:t_cap]
@@ -225,8 +248,8 @@ def qwen_transplant_mode_a(
             ids_a = torch.tensor([seq_a], dtype=torch.long, device=dev)
             on_a = torch.zeros(1, T_a, device=dev); on_a[0, plen_a - 1:T_a] = 1.0
             with torch.no_grad():
-                h_ref_a = _run(ids_a, use_col=False)[0, plen_a - 1:T_a - 1].detach()
-            h_col_a = _run(ids_a, use_col=True, on=on_a)[0, plen_a - 1:T_a - 1]
+                h_ref_a = _run(ids_a, use_col=False, regime_k=rk_a)[0, plen_a - 1:T_a - 1].detach()
+            h_col_a = _run(ids_a, use_col=True, on=on_a, regime_k=rk_a)[0, plen_a - 1:T_a - 1]
             kl_a = sum(_ckpt(_chunk_kl, h_col_a[i:i + 32], h_ref_a[i:i + 32], use_reentrant=False) for i in range(0, len(h_col_a), 32)) / max(1, len(h_col_a))
             poff_a, grey_a = _off_terms(on_a, T_a)
             c_m = 2.0 if anc.get("domain") == "C" else 1.0
@@ -241,7 +264,7 @@ def qwen_transplant_mode_a(
             del h_ref_a, h_col_a, ids_a, on_a, kl_a, loss_a
             torch.cuda.empty_cache()
 
-            # 2) Verified rescue (`chosen` vs `rejected` suffix after `lcp`)
+            # 2) Verified rescue OR REG_REPAIR (`chosen` vs `rejected` suffix after `lcp`)
             lcp = int(res.get("lcp", 0))
             seq_c = (res["prompt_ids"] + res["chosen_ids"])[:t_cap]
             seq_r = (res["prompt_ids"] + res["rejected_ids"])[:t_cap]
@@ -254,27 +277,27 @@ def qwen_transplant_mode_a(
             ids_r = torch.tensor([seq_r], dtype=torch.long, device=dev)
 
             with torch.no_grad():
-                h_rr = _run(ids_r, use_col=False)[0, sr - 1:Tr - 1]
+                h_rr = _run(ids_r, use_col=False, regime_k=rk_r)[0, sr - 1:Tr - 1]
                 ts_rr = ids_r[0, sr:Tr]
                 nll_rej_ref = float((sum(_chunk_ce(h_rr[i:i + 64], ts_rr[i:i + 64]) for i in range(0, len(ts_rr), 64)) / max(1, len(ts_rr))).item())
 
             on_c = torch.zeros(1, Tc, device=dev); on_c[0, pc - 1:Tc] = 1.0
-            h_cc = _run(ids_c, use_col=True, on=on_c)[0, sc - 1:Tc - 1]
+            h_cc = _run(ids_c, use_col=True, on=on_c, regime_k=rk_r)[0, sc - 1:Tc - 1]
             ts_c = ids_c[0, sc:Tc]
             nll_c = sum(_ckpt(_chunk_ce, h_cc[i:i + 64], ts_c[i:i + 64], use_reentrant=False) for i in range(0, len(ts_c), 64)) / max(1, len(ts_c))
             poff_c, grey_c = _off_terms(on_c, Tc)
             floor_pen_c = float(w_floor_hinge) * F.relu(float(poff_floor) + 0.01 - poff_c)
-            loss_c = float(w_res_margin) * nll_c + floor_pen_c - 0.5 * float(w_off) * poff_c + 0.5 * float(w_grey) * grey_c
+            loss_c = margin_w * nll_c + floor_pen_c - 0.5 * float(w_off) * poff_c + 0.5 * float(w_grey) * grey_c
             (0.5 * loss_c).backward()
             if col.amp.grad is not None:
                 credit_acc.add_(-col.amp.grad.detach())
             col.amp = None; col.ctx = {}; host.colony = None
 
             on_r = torch.zeros(1, Tr, device=dev); on_r[0, pr - 1:Tr] = 1.0
-            h_cr = _run(ids_r, use_col=True, on=on_r)[0, sr - 1:Tr - 1]
+            h_cr = _run(ids_r, use_col=True, on=on_r, regime_k=rk_r)[0, sr - 1:Tr - 1]
             ts_r = ids_r[0, sr:Tr]
             nll_r = sum(_ckpt(_chunk_ce, h_cr[i:i + 64], ts_r[i:i + 64], use_reentrant=False) for i in range(0, len(ts_r), 64)) / max(1, len(ts_r))
-            loss_r = -float(w_res_margin) * float(beta_rej) * torch.clamp(nll_r - nll_rej_ref, min=-1.0, max=1.0)
+            loss_r = -margin_w * float(beta_rej) * torch.clamp(nll_r - nll_rej_ref, min=-1.0, max=1.0)
             (0.5 * loss_r).backward()
             if col.amp.grad is not None:
                 credit_acc.add_(-col.amp.grad.detach())
@@ -334,25 +357,27 @@ def run_arm_calibration(
     base_val: Dict[str, Any],
     args: argparse.Namespace,
     out_dir: Path,
+    n_regimes: int = 0,
 ) -> Dict[str, Any]:
     t0 = time.time()
     L, D, H = host.m.config.num_hidden_layers, host.m.config.hidden_size, host.m.config.intermediate_size
     baldwin_cycle = bool(src_smol.sensory_off)
-    fit_kw = dict(poff_floor=args.poff_floor, w_patch_off=args.w_patch_off, w_hard_off=args.w_hard_off, w_res=args.w_res, anc_tol=args.anc_tol)
+    fit_kw = dict(poff_floor=args.poff_floor, w_patch_off=args.w_patch_off, w_hard_off=args.w_hard_off, w_res=args.w_res, w_reg=args.w_reg, anc_tol=args.anc_tol)
 
     pop = _make_arm_population(arm, src_smol, args.n_worlds, args.n_agents, L=L, D=D, H=H, seed=args.seed, device="cuda")
     credits: List[Optional[torch.Tensor]] = [None] * args.n_worlds
     history: List[Dict[str, Any]] = []
 
     # ---- g0: ZERO calibration evaluation on CAL_VAL! ----
-    m0 = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[0], max_new=args.val_max_new, batch_size=args.batch_size))
+    m0 = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[0], max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
     f0, acc0 = compute_transplant_fitness(m0, base_val, **fit_kw)
     g0_rec = dict(gen=0, fit=round(f0, 5), accepted=acc0, **m0)
     history.append(g0_rec)
+    reg_s0 = f" reg={m0['reg_ok']}/{m0['reg_n']} ({m0['reg_acc']*100:.1f}%)" if m0.get("reg_n", 0) > 0 else ""
     print(
-        f"\n=== [ARM {arm}] g0 (ZERO calibration on Qwen, baldwin={baldwin_cycle}) | accepted={acc0} fit={f0:+.4f} "
+        f"\n=== [ARM {arm}] g0 (ZERO calibration on Qwen, baldwin={baldwin_cycle}, regimes={n_regimes}) | accepted={acc0} fit={f0:+.4f} "
         f"C={m0['c_ok']}/{m0['c_n']} anc={m0['anc_ok']}/{m0['anc_n']} ({m0['anc_acc']*100:.1f}%) "
-        f"res={m0['res_ok']}/{m0['res_n']} ({m0['res_acc']*100:.1f}%) "
+        f"res={m0['res_ok']}/{m0['res_n']} ({m0['res_acc']*100:.1f}%){reg_s0} "
         f"poff={m0['patch_off']:.3f} h50={m0['hard_off_50']:.3f} h80={m0['hard_off_80']:.3f} grey={m0['grey_frac']:.3f} ===",
         flush=True,
     )
@@ -372,10 +397,12 @@ def run_arm_calibration(
         for wi in range(start_i, len(pop)):
             ls = qwen_transplant_mode_a(
                 pop[wi], host, panels["train_anchors"], panels["train_rescues"],
+                train_reg_repairs=panels.get("train_reg_repairs", ()),
+                n_regimes=n_regimes,
                 seed=args.seed + 10000 * g + 97 * wi,
                 life_steps=args.life_steps, t_cap=args.t_cap, lr=args.life_lr,
                 poff_floor=args.poff_floor, w_anc_kl=args.w_anc_kl,
-                w_res_margin=args.w_res_margin, beta_rej=args.beta_rej,
+                w_res_margin=args.w_res_margin, w_reg_mult=args.w_reg, beta_rej=args.beta_rej,
                 w_off=(args.w_patch_off + args.w_hard_off),
                 w_floor_hinge=args.w_floor_hinge, w_grey=args.w_grey,
                 do_reproduce=not baldwin_cycle,
@@ -385,7 +412,7 @@ def run_arm_calibration(
         gc.collect(); torch.cuda.empty_cache()
         evo_ms, evo_fs, evo_accs = [], [], []
         for col in pop:
-            m = _strip_json(evaluate_qwen_mode_b(host, tok, cur_evo, colony=col, max_new=args.max_new, batch_size=args.batch_size))
+            m = _strip_json(evaluate_qwen_mode_b(host, tok, cur_evo, colony=col, max_new=args.max_new, batch_size=args.batch_size, n_regimes=n_regimes))
             f, acc = compute_transplant_fitness(m, cur_base, **fit_kw)
             evo_ms.append(m); evo_fs.append(f); evo_accs.append(acc)
 
@@ -395,7 +422,7 @@ def run_arm_calibration(
         top_m = evo_ms[top_i]
 
         # Evaluate top-1 on CAL_VAL every round (short calibration: only 3 rounds!)
-        vm = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[top_i], max_new=args.val_max_new, batch_size=args.batch_size))
+        vm = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=pop[top_i], max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
         vf, vacc = compute_transplant_fitness(vm, base_val, **fit_kw)
         val_rec = dict(gen=g + 1, world_idx=top_i, fit=round(vf, 5), accepted=vacc, evo_fit=round(evo_fs[top_i], 5), evo_accepted=evo_accs[top_i], seconds=round(time.time() - tg, 1), **vm)
         history.append(val_rec)
@@ -410,10 +437,12 @@ def run_arm_calibration(
                     best_col.birth.copy_(((1.0 - ah) * best_col.birth + ah * best_col.code).clamp(-1.0, 1.0))
             best_val_rec = val_rec
 
+        reg_se = f" reg={top_m['reg_ok']}/{top_m['reg_n']}" if top_m.get("reg_n", 0) > 0 else ""
+        reg_sv = f" reg={vm['reg_ok']}/{vm['reg_n']} ({vm['reg_acc']*100:.1f}%)" if vm.get("reg_n", 0) > 0 else ""
         print(
             f"  [ARM {arm} g{g+1}/{args.n_gens} f{fold_i} w{top_i}] "
-            f"EVO acc={evo_accs[top_i]} fit={evo_fs[top_i]:+.4f} C={top_m['c_ok']}/{top_m['c_n']} anc={top_m['anc_ok']}/{top_m['anc_n']} res={top_m['res_ok']}/{top_m['res_n']} poff={top_m['patch_off']:.3f} | "
-            f"VAL acc={vacc} fit={vf:+.4f} C={vm['c_ok']}/{vm['c_n']} anc={vm['anc_ok']}/{vm['anc_n']} ({vm['anc_acc']*100:.1f}%) res={vm['res_ok']}/{vm['res_n']} ({vm['res_acc']*100:.1f}%) "
+            f"EVO acc={evo_accs[top_i]} fit={evo_fs[top_i]:+.4f} C={top_m['c_ok']}/{top_m['c_n']} anc={top_m['anc_ok']}/{top_m['anc_n']} res={top_m['res_ok']}/{top_m['res_n']}{reg_se} poff={top_m['patch_off']:.3f} | "
+            f"VAL acc={vacc} fit={vf:+.4f} C={vm['c_ok']}/{vm['c_n']} anc={vm['anc_ok']}/{vm['anc_n']} ({vm['anc_acc']*100:.1f}%) res={vm['res_ok']}/{vm['res_n']} ({vm['res_acc']*100:.1f}%){reg_sv} "
             f"poff={vm['patch_off']:.3f} h50={vm['hard_off_50']:.3f} h80={vm['hard_off_80']:.3f} grey={vm['grey_frac']:.3f} ({val_rec['seconds']:.1f}s)",
             flush=True,
         )
@@ -476,6 +505,9 @@ def main() -> None:
     ap.add_argument("--w-patch-off", type=float, default=0.25)
     ap.add_argument("--w-hard-off", type=float, default=0.65)
     ap.add_argument("--w-res", type=float, default=1.20)
+    ap.add_argument("--w-reg", type=float, default=1.80)
+    ap.add_argument("--regime-routing", default="", help="Optional beat0_routing.pt for frozen H_g^v2 multi-regime host")
+    ap.add_argument("--regime-adapters", default="", help="Comma-separated PEFT adapter dirs (e0,e1,...,e{K-1}) on frozen H_0")
     ap.add_argument("--w-anc-kl", type=float, default=1.2)
     ap.add_argument("--w-res-margin", type=float, default=0.85)
     ap.add_argument("--beta-rej", type=float, default=0.40)
@@ -490,30 +522,57 @@ def main() -> None:
     t_all = time.time()
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fit_kw = dict(poff_floor=args.poff_floor, w_patch_off=args.w_patch_off, w_hard_off=args.w_hard_off, w_res=args.w_res, anc_tol=args.anc_tol)
+    fit_kw = dict(poff_floor=args.poff_floor, w_patch_off=args.w_patch_off, w_hard_off=args.w_hard_off, w_res=args.w_res, w_reg=args.w_reg, anc_tol=args.anc_tol)
 
     src_smol = ProceduralColony.from_state(torch.load(args.phase1_champ, map_location="cpu", weights_only=False), device="cpu")
     print(
         f"=== Phase-2 Real Genome Transplant Viability A/B (arms={args.arms}) ===\n"
         f"  Source SmolLM2 champ: n={src_smol.n}, L={src_smol.L}, H={src_smol.H}, beta={src_smol.beta}, neuron_off={src_smol.neuron_off}, sensory_off={src_smol.sensory_off}\n"
-        f"  Target Qwen2.5-1.5B : N={args.n_agents}, W={args.n_worlds}, G_cal={args.n_gens}, life={args.life_steps}x lr={args.life_lr}, HARD poff_floor={args.poff_floor*100:.1f}%",
+        f"  Target Qwen2.5-1.5B : N={args.n_agents}, W={args.n_worlds}, G_cal={args.n_gens}, life={args.life_steps}x lr={args.life_lr}, HARD poff_floor={args.poff_floor*100:.1f}%, w_reg={args.w_reg}",
         flush=True,
     )
 
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    im_end = int(tok.convert_tokens_to_ids("<|im_end|>"))
     panels = build_qwen_cal_panels(Path(args.dataset), tok, seed=args.seed, n_evo_folds=args.evo_folds)
+    print(
+        f"  Panels: CAL_VAL={len(panels['cal_val'])} | EVO={len(panels['evo_folds'])}x{len(panels['evo_folds'][0])} | "
+        f"TRAIN anc={len(panels['train_anchors'])}, res={len(panels['train_rescues'])}, reg_repair={len(panels.get('train_reg_repairs', []))}",
+        flush=True,
+    )
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to("cuda")
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+
+    n_regimes = 0
+    if args.regime_routing and args.regime_adapters:
+        router = RegimeRouter.load(args.regime_routing)
+        ad_list = parse_regime_adapter_spec(args.regime_adapters)
+        assert len(ad_list) == router.K, f"Adapter count {len(ad_list)} != router.K {router.K}"
+        # Route ALL panel items strictly on frozen H_0 Beat-0 BEFORE attaching regime LoRAs!
+        all_items: List[Dict[str, Any]] = []
+        for fl in panels["evo_folds"]:
+            all_items.extend(fl)
+        all_items.extend(panels["cal_val"])
+        all_items.extend(panels["train_anchors"])
+        all_items.extend(panels["train_rescues"])
+        all_items.extend(panels.get("train_reg_repairs", []))
+        rks = router.route_prompts(model, [it["prompt_ids"] for it in all_items], pad_id=im_end, batch_size=16)
+        for it, rk in zip(all_items, rks):
+            it["regime_k"] = rk
+        _, n_regimes = attach_frozen_regime_adapters(model, ad_list)
+        print(f"  Attached Frozen Regime-Host H_g^v2 (K={n_regimes}, tap={router.tap_layers}, H_0 frozen forever!)", flush=True)
+
     host = ColonyHost(model, concept_layer=26)
 
-    base_evo_folds = [_strip_json(evaluate_qwen_mode_b(host, tok, fl, colony=None, max_new=args.max_new, batch_size=args.batch_size)) for fl in panels["evo_folds"]]
-    base_val = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, max_new=args.val_max_new, batch_size=args.batch_size))
+    base_evo_folds = [_strip_json(evaluate_qwen_mode_b(host, tok, fl, colony=None, max_new=args.max_new, batch_size=args.batch_size, n_regimes=n_regimes)) for fl in panels["evo_folds"]]
+    base_val = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
     base_f, _ = compute_transplant_fitness(base_val, base_val, **fit_kw)
+    reg_sb = f" reg={base_val['reg_ok']}/{base_val['reg_n']} ({base_val['reg_acc']*100:.1f}%)" if base_val.get("reg_n", 0) > 0 else ""
     print(
-        f"[BASE Qwen1.5B] CAL_VAL: C={base_val['c_ok']}/{base_val['c_n']} anc={base_val['anc_ok']}/{base_val['anc_n']} ({base_val['anc_acc']*100:.1f}%) "
-        f"res={base_val['res_ok']}/{base_val['res_n']} ({base_val['res_acc']*100:.1f}%) end={base_val['ended_rate']:.2f}",
+        f"[BASE Host] CAL_VAL: C={base_val['c_ok']}/{base_val['c_n']} anc={base_val['anc_ok']}/{base_val['anc_n']} ({base_val['anc_acc']*100:.1f}%) "
+        f"res={base_val['res_ok']}/{base_val['res_n']} ({base_val['res_acc']*100:.1f}%){reg_sb} end={base_val['ended_rate']:.2f}",
         flush=True,
     )
 
@@ -526,7 +585,7 @@ def main() -> None:
             ch_loaded = ProceduralColony.from_state(torch.load(ckpt_p, map_location="cpu", weights_only=False), device="cuda")
             arm_out[arm] = dict(arm=arm, champion=ch_loaded, best_val=None, history=[], seconds=0.0)
             continue
-        res = run_arm_calibration(arm, src_smol, host, tok, panels, base_evo_folds, base_val, args, out_dir)
+        res = run_arm_calibration(arm, src_smol, host, tok, panels, base_evo_folds, base_val, args, out_dir, n_regimes=n_regimes)
         arm_out[arm] = res
         gc.collect(); torch.cuda.empty_cache()
 
@@ -534,7 +593,7 @@ def main() -> None:
     final_table: Dict[str, Any] = {"no_colony": dict(fit=round(base_f, 5), accepted=False, **base_val)}
     for arm in arm_list:
         ch = arm_out[arm]["champion"]
-        m_c = evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=ch, max_new=args.val_max_new, batch_size=args.batch_size)
+        m_c = evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=ch, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes)
         nmap = m_c.pop("neuron_off_map")
         amap = m_c.pop("neuron_always_off_frac", None)
         f_c, acc_c = compute_transplant_fitness(m_c, base_val, **fit_kw)
@@ -551,23 +610,23 @@ def main() -> None:
             # Ablate writing (beta=0) to measure whether active writing (beta=0.06) helped on Qwen!
             ch_oo = _clone_colony(ch)
             ch_oo.beta = 0.0
-            m_oo = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=ch_oo, max_new=args.val_max_new, batch_size=args.batch_size))
+            m_oo = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=ch_oo, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
             f_oo, acc_oo = compute_transplant_fitness(m_oo, base_val, **fit_kw)
             final_table["arm_T_off_only"] = dict(fit=round(f_oo, 5), accepted=acc_oo, **m_oo)
 
-            m_hb = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=bmask, max_new=args.val_max_new, batch_size=args.batch_size))
+            m_hb = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=bmask, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
             f_hb, acc_hb = compute_transplant_fitness(m_hb, base_val, **fit_kw)
             final_table["arm_T_hard_bin"] = dict(fit=round(f_hb, 5), accepted=acc_hb, **m_hb)
 
             if amap is not None:
-                m_ao = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=always_mask, max_new=args.val_max_new, batch_size=args.batch_size))
+                m_ao = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=always_mask, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
                 f_ao, acc_ao = compute_transplant_fitness(m_ao, base_val, **fit_kw)
                 final_table["arm_T_always_off85"] = dict(fit=round(f_ao, 5), accepted=acc_ao, **m_ao)
 
                 rao_runs = []
                 for rs in range(801, 801 + args.n_ctrl_seeds):
                     rm_a = make_random_neuron_within_layer_mask(always_mask, seed=rs)
-                    mr_a = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=rm_a, max_new=args.val_max_new, batch_size=args.batch_size))
+                    mr_a = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=rm_a, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
                     fr_a, accr_a = compute_transplant_fitness(mr_a, base_val, **fit_kw)
                     mr_a["fit"] = round(fr_a, 5); mr_a["accepted"] = accr_a
                     rao_runs.append(mr_a)
@@ -580,6 +639,8 @@ def main() -> None:
                     anc_acc=round(sum(x["anc_acc"] for x in rao_runs) / na, 4),
                     res_ok=round(sum(x["res_ok"] for x in rao_runs) / na, 2), res_n=rao_runs[0]["res_n"],
                     res_acc=round(sum(x["res_acc"] for x in rao_runs) / na, 4),
+                    reg_ok=round(sum(x.get("reg_ok", 0) for x in rao_runs) / na, 2), reg_n=rao_runs[0].get("reg_n", 0),
+                    reg_acc=round(sum(x.get("reg_acc", 0.0) for x in rao_runs) / na, 4),
                     ended_rate=round(sum(x["ended_rate"] for x in rao_runs) / na, 4),
                     patch_off=round(sum(x["patch_off"] for x in rao_runs) / na, 4),
                     hard_off_80=round(sum(x["hard_off_80"] for x in rao_runs) / na, 4),
@@ -589,7 +650,7 @@ def main() -> None:
             rw_runs = []
             for rs in range(701, 701 + args.n_ctrl_seeds):
                 rm = make_random_neuron_within_layer_mask(bmask, seed=rs)
-                mr = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=rm, max_new=args.val_max_new, batch_size=args.batch_size))
+                mr = _strip_json(evaluate_qwen_mode_b(host, tok, panels["cal_val"], colony=None, static_patch_off=rm, max_new=args.val_max_new, batch_size=args.batch_size, n_regimes=n_regimes))
                 fr, accr = compute_transplant_fitness(mr, base_val, **fit_kw)
                 mr["fit"] = round(fr, 5); mr["accepted"] = accr
                 rw_runs.append(mr)
@@ -602,6 +663,8 @@ def main() -> None:
                 anc_acc=round(sum(x["anc_acc"] for x in rw_runs) / nr, 4),
                 res_ok=round(sum(x["res_ok"] for x in rw_runs) / nr, 2), res_n=rw_runs[0]["res_n"],
                 res_acc=round(sum(x["res_acc"] for x in rw_runs) / nr, 4),
+                reg_ok=round(sum(x.get("reg_ok", 0) for x in rw_runs) / nr, 2), reg_n=rw_runs[0].get("reg_n", 0),
+                reg_acc=round(sum(x.get("reg_acc", 0.0) for x in rw_runs) / nr, 4),
                 ended_rate=round(sum(x["ended_rate"] for x in rw_runs) / nr, 4),
                 patch_off=round(sum(x["patch_off"] for x in rw_runs) / nr, 4),
                 hard_off_80=round(sum(x["hard_off_80"] for x in rw_runs) / nr, 4),
@@ -612,10 +675,11 @@ def main() -> None:
     print(f"PHASE-2 REAL TRANSPLANT VIABILITY SUMMARY (G_cal={args.n_gens}, HARD poff_floor={args.poff_floor*100:.1f}%)", flush=True)
     print("=" * 100, flush=True)
     for k, v in final_table.items():
+        reg_sf = f" reg={v['reg_ok']}/{v['reg_n']} ({v['reg_acc']*100:5.1f}%)" if v.get("reg_n", 0) > 0 else ""
         print(
             f"  [{k:20s}] acc={str(v['accepted']):5s} fit={v['fit']:+.4f} C={v['c_ok']}/{v['c_n']} "
             f"anc={v['anc_ok']}/{v['anc_n']} ({v['anc_acc']*100:5.1f}%) "
-            f"res={v['res_ok']}/{v['res_n']} ({v['res_acc']*100:5.1f}%) "
+            f"res={v['res_ok']}/{v['res_n']} ({v['res_acc']*100:5.1f}%){reg_sf} "
             f"poff={v['patch_off']:.3f} h80={v['hard_off_80']:.3f} grey={v['grey_frac']:.3f}",
             flush=True,
         )

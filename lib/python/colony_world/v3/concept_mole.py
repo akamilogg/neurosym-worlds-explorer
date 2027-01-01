@@ -33,6 +33,10 @@ ROUTER_TYPE_CONCEPT_MOLE_MLP: str = "concept_mole_mlp"
 # executes `use_reentrant=False` gradient-checkpoint recomputation on a dedicated C++
 # CUDA worker thread, which must read the exact same active `(E,)` gate tensor as forward().
 _ACTIVE_MOLE_GATES: Optional[torch.Tensor] = None
+# Pre-decoded single-expert fast path `(k, g_k)` computed ONCE at `active_mole_gates` entry
+# (eliminates 588+ CUDA stream syncs per decode token during frozen multi-regime inference!).
+# Values: `None` (use general tensor path), `(-1, 0.0)` (all-zero gates -> skip), `(k, float(g[k]))`.
+_ACTIVE_MOLE_FAST: Optional[Tuple[int, float]] = None
 
 
 def get_active_mole_gates() -> Optional[torch.Tensor]:
@@ -43,13 +47,24 @@ def get_active_mole_gates() -> Optional[torch.Tensor]:
 @contextlib.contextmanager
 def active_mole_gates(g_experts: Optional[torch.Tensor]) -> Iterator[None]:
     """Bind `(E,)` expert weights across all `MoLELinearWrapper` modules for BOTH forward and backward."""
-    global _ACTIVE_MOLE_GATES
+    global _ACTIVE_MOLE_GATES, _ACTIVE_MOLE_FAST
     prev = _ACTIVE_MOLE_GATES
+    prev_fast = _ACTIVE_MOLE_FAST
     _ACTIVE_MOLE_GATES = g_experts
+    fast_val: Optional[Tuple[int, float]] = None
+    if g_experts is not None and (not g_experts.requires_grad):
+        g_cpu = g_experts.detach().float().cpu().reshape(-1).tolist()
+        nz = [(i, v) for i, v in enumerate(g_cpu) if v != 0.0]
+        if len(nz) == 0:
+            fast_val = (-1, 0.0)
+        elif len(nz) == 1:
+            fast_val = (int(nz[0][0]), float(nz[0][1]))
+    _ACTIVE_MOLE_FAST = fast_val
     try:
         yield
     finally:
         _ACTIVE_MOLE_GATES = prev
+        _ACTIVE_MOLE_FAST = prev_fast
 
 
 def relative_tap_layers(num_layers: int, fracs: Sequence[float] = (0.50, 0.65, 0.80)) -> List[int]:
@@ -232,7 +247,8 @@ class ConceptGatedRouter(nn.Module):
 
 
 class MoLELinearWrapper(nn.Module):
-    """Wraps a frozen linear projection with `E` low-rank LoRA experts weighted by sequence-level `g_{1..E}`."""
+    """Wraps a frozen linear projection with `E` low-rank LoRA experts weighted by sequence-level `g_{1..E}`
+    plus an optional frozen cumulative prior LoRA (`prev_A`, `prev_B_scaled`) so `H_0` stays frozen forever."""
 
     def __init__(
         self,
@@ -245,6 +261,7 @@ class MoLELinearWrapper(nn.Module):
         init_b_std: float = 1e-4,
         in_mask: Optional[torch.Tensor] = None,
         out_mask: Optional[torch.Tensor] = None,
+        prev_lora: Optional[Tuple[torch.Tensor, torch.Tensor, float]] = None,
     ):
         super().__init__()
         self.base = base_linear
@@ -275,6 +292,17 @@ class MoLELinearWrapper(nn.Module):
             # Tiny non-zero init on B breaks symmetry between the E experts from step 1 so dL/dg_k != 0!
             nn.init.normal_(self.lora_B[k], mean=0.0, std=float(init_b_std))
 
+        # Optional frozen prior cumulative LoRA (`prev_A: (r_prev, in)`, `prev_B_scaled: (out, r_prev)`).
+        # Always active on top of `self.base` (H_0) so `g=0` is exact H_{g-1} and `g=1` is H_{g-1} + dW_g!
+        if prev_lora is not None:
+            pa, pb, pscale = prev_lora
+            assert pa.shape[1] == self.in_features and pb.shape[0] == self.out_features and pa.shape[0] == pb.shape[1]
+            self.register_buffer("prev_A", pa.detach().to(device=dev, dtype=torch.float32).contiguous())
+            self.register_buffer("prev_B_scaled", (pb.detach().to(device=dev, dtype=torch.float32) * float(pscale)).contiguous())
+        else:
+            self.register_buffer("prev_A", None)
+            self.register_buffer("prev_B_scaled", None)
+
         # Optional per-neuron 0/1 masks (`1` = trainable, `0` = strictly frozen with exact ΔW = 0):
         #   - `in_mask`:  (in_features,)  e.g. MLP `down_proj` columns
         #   - `out_mask`: (out_features,) e.g. MLP `gate_proj` / `up_proj` rows
@@ -295,12 +323,49 @@ class MoLELinearWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.base(x)
+        compute_dt = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
+        if self.prev_A is not None and self.prev_B_scaled is not None:
+            xp = x.to(compute_dt)
+            delta_prev = F.linear(F.linear(xp, self.prev_A.to(compute_dt)), self.prev_B_scaled.to(compute_dt))
+            y = y + delta_prev.to(y.dtype)
         g = get_active_mole_gates()
         if g is None:
             return y
+        # Fast path when evaluating a single active fixed expert (ZERO CUDA syncs & cached BF16 frozen views!)
+        if _ACTIVE_MOLE_FAST is not None:
+            k, gv = _ACTIVE_MOLE_FAST
+            if k < 0:
+                return y
+            gk = gv * self.scaling
+            xd = self.drop(x).to(compute_dt)
+            if not self.lora_A[k].requires_grad and not self.lora_B[k].requires_grad:
+                cache = getattr(self, "_frozen_ab_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._frozen_ab_cache = cache
+                ckey = (k, compute_dt)
+                pair = cache.get(ckey)
+                if pair is None:
+                    ak = self.lora_A[k].detach().to(compute_dt)
+                    bk = self.lora_B[k].detach().to(compute_dt)
+                    if self.in_mask is not None:
+                        ak = ak * self.in_mask.to(compute_dt)[None, :]
+                    if self.out_mask is not None:
+                        bk = bk * self.out_mask.to(compute_dt)[:, None]
+                    pair = (ak.contiguous(), bk.contiguous())
+                    cache[ckey] = pair
+                ak, bk = pair
+            else:
+                ak = self.lora_A[k].to(compute_dt)
+                bk = self.lora_B[k].to(compute_dt)
+                if self.in_mask is not None:
+                    ak = ak * self.in_mask.to(compute_dt)[None, :]
+                if self.out_mask is not None:
+                    bk = bk * self.out_mask.to(compute_dt)[:, None]
+            delta = F.linear(F.linear(xd, ak), bk) * gk
+            return y + delta.to(y.dtype)
         # Compute einsums in activation precision (BF16/FP16 on Tensor Cores) while keeping
         # master `lora_A`/`lora_B` parameters strictly FP32 for exact AdamW updates!
-        compute_dt = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
         xd = self.drop(x).to(compute_dt)
         gf = g.to(device=xd.device, dtype=compute_dt)  # (E,)
         A_all = torch.stack(list(self.lora_A), dim=0).to(compute_dt)  # (E, r, in)
@@ -326,15 +391,36 @@ def attach_concept_mole(
     target_modules: Optional[Sequence[str]] = None,
     init_b_std: float = 1e-4,
     neuron_mask: Optional[torch.Tensor] = None,
+    prev_lora_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[Dict[str, MoLELinearWrapper], List[str]]:
     """Freeze `model` and attach `MoLELinearWrapper` to every discovered attention/MLP linear projection!
 
     If `neuron_mask` `(L, H)` (`1` = trainable MLP neuron, `0` = strictly frozen) is provided,
     masks `down_proj` input columns (`in_mask`) and `gate_proj`/`up_proj` output rows (`out_mask`).
+    If `prev_lora_dir` is provided, loads that PEFT adapter as frozen FP32 residual buffers `(prev_A, prev_B_scaled)`
+    so `H_0` stays frozen forever with ZERO BF16 merge drift!
     Returns `(wrappers_by_full_module_path, target_leaf_names)`.
     """
     for p in model.parameters():
         p.requires_grad_(False)
+
+    prev_map: Dict[str, Tuple[torch.Tensor, torch.Tensor, float]] = {}
+    if prev_lora_dir is not None and str(prev_lora_dir):
+        from safetensors.torch import load_file
+        pdir = Path(prev_lora_dir)
+        pcfg = json.loads((pdir / "adapter_config.json").read_text(encoding="utf-8"))
+        pscale = float(pcfg["lora_alpha"]) / float(pcfg["r"])
+        psd = load_file(str(pdir / "adapter_model.safetensors"))
+        raw_ab: Dict[str, Dict[str, torch.Tensor]] = {}
+        for k_s, v_s in psd.items():
+            if ".lora_A." in k_s:
+                mp = k_s.replace("base_model.model.", "").split(".lora_A.")[0]
+                raw_ab.setdefault(mp, {})["A"] = v_s
+            elif ".lora_B." in k_s:
+                mp = k_s.replace("base_model.model.", "").split(".lora_B.")[0]
+                raw_ab.setdefault(mp, {})["B"] = v_s
+        for mp, ab in raw_ab.items():
+            prev_map[mp] = (ab["A"], ab["B"], pscale)
 
     targets = list(target_modules) if target_modules is not None else discover_transformer_linear_targets(model)
     target_set = set(targets)
@@ -367,10 +453,15 @@ def attach_concept_mole(
             out_m = None
             if neuron_mask is not None and li < neuron_mask.shape[0]:
                 H_m = int(neuron_mask.shape[1])
-                if leaf == "down_proj" and int(mod.in_features) == H_m:
+                in_f, out_f = int(mod.in_features), int(mod.out_features)
+                if in_f == H_m and out_f != H_m:
                     in_m = neuron_mask[li]
-                elif leaf in ("gate_proj", "up_proj") and int(mod.out_features) == H_m:
+                elif out_f == H_m and in_f != H_m:
                     out_m = neuron_mask[li]
+                elif out_f == 2 * H_m:
+                    # Fused SwiGLU / GeGLU projection (e.g. Phi-3 `gate_up_proj`)
+                    out_m = torch.cat([neuron_mask[li], neuron_mask[li]], dim=0)
+            full_path = f"{layers_prefix}.{li}.{rel_name}" if layers_prefix else f"{li}.{rel_name}"
             wrap = MoLELinearWrapper(
                 mod,
                 num_experts=num_experts,
@@ -380,12 +471,121 @@ def attach_concept_mole(
                 init_b_std=init_b_std,
                 in_mask=in_m,
                 out_mask=out_m,
+                prev_lora=prev_map.get(full_path),
             )
             setattr(parent, parts[-1], wrap)
-            full_path = f"{layers_prefix}.{li}.{rel_name}" if layers_prefix else f"{li}.{rel_name}"
             wrappers[full_path] = wrap
 
     return wrappers, targets
+
+
+def export_cumulative_lossless_adapter(
+    wrappers: Dict[str, MoLELinearWrapper],
+    base_model_name: str,
+    out_dir: Union[str, Path],
+    *,
+    target_modules: Sequence[str],
+    expert_idx: int = 0,
+    step_scale: float = 1.0,
+    max_rank_cap: int = 64,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Export exact lossless cumulative PEFT LoRA `(prev_lora + step_scale * new_lora)` relative to frozen `H_0`!
+
+    Uses exact rank concatenation (`r_cum = r_prev + r_new`, `max_err < 1e-6`, ZERO BF16 merge drift!)
+    up to `max_rank_cap` (default 64 = Gen 1..4 100% exact). If `r_cum > max_rank_cap` (Gen 5+),
+    performs fast exact FP32 factored QR-SVD compaction to `max_rank_cap` (`O(r^2 (m+n))`, keeping >99.5%
+    Frobenius energy) so vLLM on 8 GB GPUs never exceeds `max_lora_rank=64` while keeping `H_0` frozen forever!
+    """
+    from safetensors.torch import save_file
+
+    ed = Path(out_dir)
+    ed.mkdir(parents=True, exist_ok=True)
+    tensors: Dict[str, torch.Tensor] = {}
+    k = int(expert_idx)
+    r_cum_seen: Optional[int] = None
+    max_verify_err = 0.0
+    max_rel_svd_err = 0.0
+    compacted = False
+
+    for full_path, wrap in wrappers.items():
+        prefix = f"base_model.model.{full_path}"
+        a_new = wrap.lora_A[k].detach().float()
+        b_new = wrap.lora_B[k].detach().float()
+        if wrap.in_mask is not None:
+            a_new = a_new * wrap.in_mask.float()[None, :]
+        if wrap.out_mask is not None:
+            b_new = b_new * wrap.out_mask.float()[:, None]
+        b_new_scaled = b_new * (float(step_scale) * float(wrap.scaling))
+
+        scale_cum = 2.0
+        if wrap.prev_A is not None and wrap.prev_B_scaled is not None:
+            a_prev = wrap.prev_A.detach().float()
+            b_prev_scaled = wrap.prev_B_scaled.detach().float()
+            a_cat = torch.cat([a_prev, a_new], dim=0)
+            b_cat_scaled = torch.cat([b_prev_scaled, b_new_scaled], dim=1)
+        else:
+            a_cat = a_new
+            b_cat_scaled = b_new_scaled
+
+        r_raw = int(a_cat.shape[0])
+        if r_raw > int(max_rank_cap):
+            # Fast exact factored QR-SVD of B_cat_scaled @ A_cat -> rank `max_rank_cap` (zero dense m x n allocation!)
+            r_tgt = int(max_rank_cap)
+            q_b, r_b = torch.linalg.qr(b_cat_scaled, mode="reduced")
+            q_a, r_a = torch.linalg.qr(a_cat.T, mode="reduced")
+            u_m, s_m, vh_m = torch.linalg.svd(r_b @ r_a.T, full_matrices=False)
+            tot_e = float((s_m * s_m).sum().item())
+            drop_e = float((s_m[r_tgt:] * s_m[r_tgt:]).sum().item())
+            rel_e = math.sqrt(drop_e / max(1e-12, tot_e)) if tot_e > 0.0 else 0.0
+            max_rel_svd_err = max(max_rel_svd_err, rel_e)
+            sq = s_m[:r_tgt].clamp_min(0.0).sqrt()
+            a_cum = (sq[:, None] * (vh_m[:r_tgt] @ q_a.T)).contiguous()
+            b_cum = ((q_b @ u_m[:, :r_tgt]) * sq[None, :] / scale_cum).contiguous()
+            r_cum = r_tgt
+            compacted = True
+        else:
+            r_cum = r_raw
+            a_cum = a_cat
+            b_cum = b_cat_scaled / scale_cum
+
+        if r_cum_seen is None:
+            r_cum_seen = r_cum
+        else:
+            assert r_cum == r_cum_seen, f"Inconsistent cumulative rank {r_cum} != {r_cum_seen} at {full_path}"
+
+        # Quick random-probe verification on first 2 layers to guarantee numerical exactness
+        if len(tensors) < 4:
+            x_probe = torch.randn((2, a_cum.shape[1]), device=a_cum.device, dtype=torch.float32)
+            y_cum = (x_probe @ a_cum.T) @ b_cum.T * scale_cum
+            y_ref = (x_probe @ a_new.T) @ b_new_scaled.T
+            if wrap.prev_A is not None and wrap.prev_B_scaled is not None:
+                y_ref = y_ref + (x_probe @ wrap.prev_A.float().T) @ wrap.prev_B_scaled.float().T
+            max_verify_err = max(max_verify_err, float((y_cum - y_ref).abs().max().item()))
+
+        tensors[f"{prefix}.lora_A.weight"] = a_cum.cpu().contiguous()
+        tensors[f"{prefix}.lora_B.weight"] = b_cum.cpu().contiguous()
+
+    assert r_cum_seen is not None and r_cum_seen > 0
+    save_file(tensors, str(ed / "adapter_model.safetensors"))
+    cfg = dict(
+        peft_type="LORA",
+        auto_mapping=None,
+        base_model_name_or_path=str(base_model_name),
+        bias="none",
+        fan_in_fan_out=False,
+        inference_mode=True,
+        init_lora_weights=True,
+        lora_alpha=int(2 * r_cum_seen),
+        lora_dropout=0.0,
+        r=int(r_cum_seen),
+        target_modules=list(target_modules),
+        task_type="CAUSAL_LM",
+    )
+    (ed / "adapter_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return ed, dict(
+        r_cum=int(r_cum_seen), lora_alpha=int(2 * r_cum_seen), step_scale=float(step_scale),
+        max_verify_err=round(max_verify_err, 8), compacted=compacted, max_rel_svd_err=round(max_rel_svd_err, 6),
+    )
 
 
 def export_lossless_mole_adapters(

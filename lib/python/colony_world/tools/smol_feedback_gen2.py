@@ -354,7 +354,11 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     smol_src = Path(args.smol_src_dir)
-    h1_model_dir = merge_peft_lora_into_model(args.base_model, Path(args.adapter_dir), out_dir / "model_h1")
+    if args.adapter_dir:
+        h1_model_dir = merge_peft_lora_into_model(args.base_model, Path(args.adapter_dir), out_dir / "model_h1")
+    else:
+        h1_model_dir = Path(args.base_model)
+        print(f"  [Merge H1] No adapter provided; using base model directly: {h1_model_dir}", flush=True)
     picked = select_feedback_prompts(smol_src / "data.pt", seed=args.seed)
     smol_h1_dir = out_dir / "smol_h1"
     rows, states = sample_h1_traces_and_states(
