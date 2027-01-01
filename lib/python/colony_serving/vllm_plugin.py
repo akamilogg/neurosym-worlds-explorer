@@ -79,6 +79,8 @@ class ColonyExecutionContext:
     Z_init_map: Optional[Dict[str, torch.Tensor]] = None
     # Native recurrent loop stage index for looped architectures (e.g. Dory2: -1=input, 0..k-1=loop, k=output)
     current_loop_idx: int = -1
+    # True when the fixed-address CUDA-Graph decode path owns this step
+    _cg_active_step: bool = False
 
     def begin_forward_if_layer0(self, layer_i: int, x: torch.Tensor) -> None:
         """Reset per-step scratch buffers once per forward pass at layer 0 (supports both pre_hook & down_proj)."""
@@ -264,6 +266,17 @@ class ColonyDownProjWrapper(nn.Module):
         super().__init__()
         self._inner = inner
         self.layer_idx = int(layer_idx)
+        mask_t: Optional[torch.Tensor] = None
+        if os.environ.get("VLLM_COLONY_STATIC_MASK", "0") == "1":
+            h_dim = int(getattr(inner, "input_size_per_partition", 0) or getattr(inner, "in_features", 0) or 0)
+            if h_dim > 0:
+                try:
+                    p0 = next(inner.parameters())
+                    dev = p0.device
+                except StopIteration:
+                    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                mask_t = torch.ones(h_dim, device=dev, dtype=torch.bfloat16)
+        self.register_buffer("_static_mask", mask_t, persistent=False)
 
     def __getattr__(self, name: str):
         try:
@@ -272,9 +285,28 @@ class ColonyDownProjWrapper(nn.Module):
             return getattr(self._inner, name)
 
     def forward(self, x: torch.Tensor, *args, **kwargs):
+        if self._static_mask is not None:
+            x = x * self._static_mask.to(dtype=x.dtype)
         ctx = get_active_colony_context()
+        cg_op = GLOBAL_VLLM_BRIDGE._cg_op
         if ctx is None:
+            # Capture our 4 fixed-address Triton kernels directly inside vLLM's FULL CUDA Graphs!
+            if cg_op is not None and torch.cuda.is_current_stream_capturing():
+                orig_shape = x.shape
+                x_flat = x.reshape(-1, orig_shape[-1])
+                if x_flat.stride(-1) != 1:
+                    x_flat = x_flat.contiguous()
+                cg_op.cg_apply(self.layer_idx, x_flat)
+                return self._inner(x_flat.view(orig_shape), *args, **kwargs)
             return self._inner(x, *args, **kwargs)
+
+        if ctx._cg_active_step and cg_op is not None:
+            orig_shape = x.shape
+            x_flat = x.reshape(-1, orig_shape[-1])
+            if x_flat.stride(-1) != 1:
+                x_flat = x_flat.contiguous()
+            cg_op.cg_apply(self.layer_idx, x_flat)
+            return self._inner(x_flat.view(orig_shape), *args, **kwargs)
 
         if self.layer_idx == 0:
             ctx.begin_forward_if_layer0(0, x)
@@ -461,10 +493,18 @@ def patch_model_for_colonies(model: nn.Module) -> List[Any]:
 
         def _pre_hook(module, inputs, kwargs, layer_i=li):
             ctx = get_active_colony_context()
+            cg_op = GLOBAL_VLLM_BRIDGE._cg_op
             if ctx is None:
+                if cg_op is not None and torch.cuda.is_current_stream_capturing():
+                    h_in = _extract_layer_hidden(inputs, kwargs)
+                    if h_in is not None:
+                        cg_op.cg_layer_pre(layer_i, h_in.reshape(-1, h_in.shape[-1]))
                 return None
             h_in = _extract_layer_hidden(inputs, kwargs)
             if h_in is None:
+                return None
+            if ctx._cg_active_step and cg_op is not None:
+                cg_op.cg_layer_pre(layer_i, h_in.reshape(-1, h_in.shape[-1]))
                 return None
             if layer_i == 0:
                 ctx.begin_forward_if_layer0(0, h_in)
@@ -2224,6 +2264,8 @@ class ColonyVLLMBridge:
         self.concept_steerer: Optional[ConceptBlockSteerer] = None
         self.loop_seam_hook: Optional[Any] = None
         self.mlp_tap: Optional[Any] = None
+        self._cg_op: Optional[Any] = None
+        self._cg_cid: Optional[str] = None
 
     def _maybe_lazy_load_colony(self, colony_id: Optional[str]) -> Optional[str]:
         """If a request names a colony not yet registered in this worker, try hot-loading it from `VLLM_COLONY_DIR`."""
@@ -2311,6 +2353,23 @@ class ColonyVLLMBridge:
                             log.warning("Skipping incompatible colony %s: %s", sub, e)
         self.registry = reg
         self._model_ref = model
+        cg_bundle = os.environ.get("VLLM_COLONY_CG_BUNDLE", "").strip()
+        if cg_bundle:
+            cg_cid = os.environ.get("VLLM_COLONY_CG_ID", "cg_colony").strip() or "cg_colony"
+            reg.register(Path(cg_bundle), colony_id=cg_cid)
+            cg_op = reg.get_op(cg_cid)
+            if hasattr(cg_op, "enable_cudagraph"):
+                cg_op.enable_cudagraph(
+                    max_bs=int(os.environ.get("VLLM_COLONY_CG_MAX_BS", "64")),
+                    max_slots=int(os.environ.get("VLLM_COLONY_CG_MAX_SLOTS", "64")),
+                    track_poff=(os.environ.get("VLLM_COLONY_CG_METRICS", "1") == "1"),
+                )
+                self._cg_op = cg_op
+                self._cg_cid = cg_cid
+                log.info(
+                    "colony_serving: enabled CUDA-Graph capture for %r (N=%d, max_bs=%d, track_poff=%s)",
+                    cg_cid, cg_op.N, cg_op._cg_max_bs, cg_op._cg_track_poff,
+                )
         return reg
 
     def build_step_metadata(
@@ -2840,18 +2899,40 @@ def install_v2_runner_hooks(runner_cls: type, bridge: Optional[ColonyVLLMBridge]
         input_batch = orig_prep(self, *args, **kwargs)
         ctx = get_active_colony_context()
         reg = bridge.registry
+        cg_op = bridge._cg_op
         if ctx is None or reg is None or ctx.registry is not reg:
+            if cg_op is not None:
+                cg_op.disable_cg_for_step()
             return input_batch
         try:
             spans, n_rows = bridge.spans_from_input_batch(input_batch)
             if not spans:
+                if cg_op is not None:
+                    cg_op.disable_cg_for_step()
                 return input_batch
             meta = bridge.build_step_metadata(spans, device=reg.device, pad_to=n_rows)
-            if any(c is not None for c in meta.token_colony_ids) or bridge.concept_tap is not None or bridge.loop_seam_hook is not None or bridge.mlp_tap is not None:
+            has_col = any(c is not None for c in meta.token_colony_ids)
+            if cg_op is not None:
+                cg_cid = bridge._cg_cid
+                is_pure_dec = all(s[1] == 1 for s in spans) and n_rows <= cg_op._cg_max_bs
+                only_cg_cid = all(c is None or c == cg_cid for c in meta.token_colony_ids)
+                if has_col and is_pure_dec and only_cg_cid:
+                    cg_op.prepare_cg_decode_step(meta, reg.get_all_request_states(), n_rows, cg_cid)
+                    ctx.meta = meta
+                    ctx.active_ops[cg_cid] = cg_op
+                    ctx._cg_active_step = True
+                    bridge.log_active_step(meta, len(spans))
+                    return input_batch
+                else:
+                    cg_op.disable_cg_for_step()
+                    ctx._cg_active_step = False
+            if has_col or bridge.concept_tap is not None or bridge.loop_seam_hook is not None or bridge.mlp_tap is not None:
                 ctx.meta = meta
-                if any(c is not None for c in meta.token_colony_ids):
+                if has_col:
                     bridge.log_active_step(meta, len(spans))
         except Exception as e:
+            if cg_op is not None:
+                cg_op.disable_cg_for_step()
             log.warning("colony_serving: could not build colony metadata for this step: %s", e)
         return input_batch
 
@@ -3049,6 +3130,55 @@ def install_cache_salt_hook(processor_cls: type) -> bool:
     return True
 
 
+def install_dory2_hetero_mlp_hook() -> bool:
+    """Allow Dory2 checkpoints with heterogeneous per-layer MLP widths (`config.intermediate_sizes_by_layer`).
+
+    Runs even when `VLLM_COLONY_ENABLED=0` so physically pruned non-uniform Dory2 checkpoints load in pure
+    vLLM (`torch.compile` + FULL CUDA Graphs, zero colony runtime overhead) without patching vLLM site-packages.
+    """
+    try:
+        from vllm.model_executor.models import dory2 as _dory2_mod
+    except Exception:
+        return False
+    mlp_cls = getattr(_dory2_mod, "Dory2MLP", None)
+    if mlp_cls is None or getattr(mlp_cls, "_hetero_patched", False):
+        return bool(mlp_cls is not None)
+    orig_init = mlp_cls.__init__
+    extract_idx = getattr(_dory2_mod, "extract_layer_index", None)
+
+    def _hetero_init(self, config, prefix: str, *args, **kwargs):
+        by_layer = getattr(config, "intermediate_sizes_by_layer", None)
+        orig_sz = getattr(config, "intermediate_size", None)
+        custom_sz = None
+        if isinstance(by_layer, dict) and orig_sz is not None:
+            li = None
+            if callable(extract_idx):
+                try:
+                    li = int(extract_idx(prefix))
+                except Exception:
+                    li = None
+            if li is None:
+                for tok in str(prefix).split("."):
+                    if tok.isdigit():
+                        li = int(tok)
+                        break
+            if li is not None:
+                val = by_layer.get(str(li), by_layer.get(li))
+                if val is not None:
+                    custom_sz = int(val)
+        if custom_sz is not None and custom_sz != orig_sz:
+            config.intermediate_size = custom_sz
+            try:
+                return orig_init(self, config, prefix, *args, **kwargs)
+            finally:
+                config.intermediate_size = orig_sz
+        return orig_init(self, config, prefix, *args, **kwargs)
+
+    mlp_cls.__init__ = _hetero_init
+    mlp_cls._hetero_patched = True
+    return True
+
+
 def register_vllm_colony_plugin() -> bool:
     """Entrypoint registered under `[project.entry-points."vllm.general_plugins"]`.
 
@@ -3057,6 +3187,7 @@ def register_vllm_colony_plugin() -> bool:
     `vllm.v1.worker.gpu_model_runner`) without forking vLLM. Returns False, and logs a warning, when no runner
     could be hooked: requests naming a colony would otherwise be served silently by the clean host.
     """
+    install_dory2_hetero_mlp_hook()
     if os.environ.get("VLLM_COLONY_ENABLED", "1") in ("0", "false", "False"):
         return False
     if GLOBAL_VLLM_BRIDGE._installed:

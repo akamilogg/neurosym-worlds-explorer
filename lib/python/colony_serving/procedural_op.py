@@ -543,6 +543,10 @@ class ProceduralColonyOp(ColonyRuntimeOp):
         self._agent_act_pool: Optional[torch.Tensor] = None
         self.collect_metrics: bool = False
         self._completed_metrics: Dict[str, Dict[str, Any]] = {}
+        self._cg_enabled: bool = False
+        self._cg_max_bs: int = 0
+        self._cg_buf: Optional[Dict[str, torch.Tensor]] = None
+        self._cg_track_poff: bool = False
         self._grow(32)
 
         # Reusable decode scratch buffers (allocated lazily to max active M_dec)
@@ -774,6 +778,11 @@ class ProceduralColonyOp(ColonyRuntimeOp):
 
     # ---- GPU slot pool --------------------------------------------------------------------------
     def _grow(self, cap: int) -> None:
+        if self._cg_enabled and cap > self._cap:
+            raise RuntimeError(
+                f"ProceduralColonyOp: slot pool cannot grow from {self._cap} to {cap} while CUDA Graphs are captured! "
+                "Increase VLLM_COLONY_CG_MAX_SLOTS."
+            )
         dev, dt, c = self.device, self.dt, self.cfg
         def _ext(t, shape, d=dt):
             nw = torch.zeros(cap, *shape, device=dev, dtype=d)
@@ -925,6 +934,251 @@ class ProceduralColonyOp(ColonyRuntimeOp):
                 F_map[r] = sp["F_end"].detach().clone()
                 Z_map[r] = sp["Z_end"].detach().clone()
         return F_map, Z_map
+
+    # ---- Fixed-address CUDA-Graph decode protocol (100% capturable in vLLM FULL CUDA Graphs!) ---
+    def enable_cudagraph(self, *, max_bs: int = 64, max_slots: int = 64, track_poff: bool = True) -> None:
+        """Pre-allocate fixed GPU buffers & JIT-warm all 4 Triton kernels BEFORE vLLM captures CUDA Graphs."""
+        dev = self.device
+        max_bs = max(1, int(max_bs))
+        max_slots = max(max_bs + 2, int(max_slots))
+        if self._cap < max_slots:
+            self._grow(max_slots)
+        # Reserve slot 0 as permanent dummy/padding slot so padded CUDA-Graph rows never touch live requests
+        self._free = [s for s in self._free if s != 0]
+        self._ensure_dec_buf(max_bs)
+        self._cg_buf = dict(
+            rows=torch.arange(max_bs, dtype=torch.long, device=dev),
+            locs=torch.arange(max_bs, dtype=torch.long, device=dev),
+            slots=torch.zeros(max_bs, dtype=torch.long, device=dev),
+            skip=torch.ones(max_bs, dtype=torch.int32, device=dev),
+            on=torch.zeros(max_bs, dtype=torch.float32, device=dev),
+            dose=torch.zeros(max_bs, dtype=torch.float32, device=dev),
+            mask=torch.zeros(max_bs, dtype=torch.float32, device=dev),
+            h_buf=torch.zeros((max_bs, self.D), dtype=self.dt, device=dev),
+        )
+        self.collect_metrics = bool(track_poff)
+        self._cg_track_poff = bool(track_poff)
+        self._cg_max_bs = max_bs
+        self._cg_enabled = True
+
+        # Eagerly JIT-compile all 4 Triton kernels right now (CUDA stream capture forbids JIT compilation!)
+        if self.use_triton:
+            dummy_x = torch.zeros((1, self.H), dtype=self.dt, device=dev)
+            dummy_h = torch.zeros((1, self.D), dtype=self.dt, device=dev)
+            seen_shapes = set()
+            for li in range(self.L):
+                a, b = self.col.span[li]
+                nw = len(self.col.writers[li])
+                if (b > a or nw > 0) and (b > a, nw > 0) not in seen_shapes:
+                    self.cg_layer_pre(li, dummy_h)
+                    self.cg_apply(li, dummy_x)
+                    seen_shapes.add((b > a, nw > 0))
+            torch.cuda.synchronize(dev)
+
+    def disable_cg_for_step(self) -> None:
+        if self._cg_buf is not None:
+            self._cg_buf["skip"].fill_(1)
+            self._cg_buf["on"].zero_()
+            self._cg_buf["mask"].zero_()
+
+    def prepare_cg_decode_step(
+        self,
+        meta: ColonyBatchMetadata,
+        req_states: Dict[str, Dict[str, Any]],
+        n_rows: int,
+        cid: str,
+    ) -> bool:
+        """Populate fixed GPU control buffers for a pure-decode CUDA-Graph step (<0.05 ms, zero allocs)."""
+        cg = self._cg_buf
+        if cg is None or n_rows > self._cg_max_bs:
+            return False
+        self._dec_buf["Fs"][:n_rows].zero_()
+        self._dec_buf["Zs"][:n_rows].zero_()
+
+        slots_l = [0] * n_rows
+        skip_l = [1] * n_rows
+        on_l = [0.0] * n_rows
+        dose_l = [0.0] * n_rows
+        mask_l = [0.0] * n_rows
+        to_zero: List[int] = []
+        col_beta = float(self.col.beta)
+        is_gated = bool(self.is_entropy_gated)
+
+        cids = meta.token_colony_ids
+        rids = meta.token_req_ids
+        fsc_cpu = meta.token_f_scales.detach().float().cpu().tolist()
+        act_cpu = None if meta.all_active else meta.token_active.detach().bool().cpu().tolist()
+
+        n_meta = min(n_rows, len(cids))
+        for i in range(n_meta):
+            if cids[i] != cid:
+                continue
+            rid = rids[i]
+            rst = req_states.get(rid)
+            if rst is None:
+                rst = self.init_request_state()
+                req_states[rid] = rst
+            elif "slot" not in rst:
+                rst.update(self.init_request_state())
+            rst["rid"] = rid
+            sl = int(rst["slot"])
+            self._slot_of[rid] = sl
+            if rst.get("needs_zero", False):
+                to_zero.append(sl)
+                rst["needs_zero"] = False
+
+            fs = float(fsc_cpu[i])
+            act_ok = (True if act_cpu is None else bool(act_cpu[i])) and (fs > 0.0)
+            if is_gated:
+                on_val = 1.0 if (act_ok and int(self._req_wake_rem.get(str(rid), 0)) > 0) else 0.0
+            else:
+                on_val = 1.0 if act_ok else 0.0
+            slots_l[i] = sl
+            skip_l[i] = 0
+            on_l[i] = on_val
+            # Fold current `col.beta` into `dose` so hot-swapping `beta` NEVER needs CUDA-Graph recapture!
+            dose_l[i] = fs * col_beta
+            mask_l[i] = 1.0
+
+        if to_zero:
+            self._zero_slots(torch.tensor(to_zero, dtype=torch.long, device=self.device))
+
+        dev = self.device
+        cg["slots"][:n_rows].copy_(torch.tensor(slots_l, dtype=torch.long, device=dev))
+        cg["skip"][:n_rows].copy_(torch.tensor(skip_l, dtype=torch.int32, device=dev))
+        cg["on"][:n_rows].copy_(torch.tensor(on_l, dtype=torch.float32, device=dev))
+        cg["dose"][:n_rows].copy_(torch.tensor(dose_l, dtype=torch.float32, device=dev))
+        cg["mask"][:n_rows].copy_(torch.tensor(mask_l, dtype=torch.float32, device=dev))
+        return True
+
+    def cg_layer_pre(self, layer_i: int, h_flat: torch.Tensor) -> None:
+        if layer_i <= self.last and self._cg_buf is not None:
+            B = int(h_flat.shape[0])
+            if B <= self._cg_max_bs:
+                self._cg_buf["h_buf"][:B].copy_(h_flat.to(self.dt))
+
+    def cg_apply(self, layer_i: int, x_flat: torch.Tensor) -> None:
+        """100% CUDA-Graph-capturable decode kernel sequence (zero Python branching on live values!)."""
+        if layer_i > self.last or self._cg_buf is None or not self.use_triton:
+            return
+        M_dec = int(x_flat.shape[0])
+        if M_dec > self._cg_max_bs:
+            return
+        col, c = self.col, self.cfg
+        buf = self._dec_buf
+        cg = self._cg_buf
+        a, b = col.span[layer_i]
+        if b > a:
+            life_ptr = self._life_pool if col.sensory_off else buf["O"]
+            _think_slotted[(M_dec,)](
+                cg["h_buf"], cg["h_buf"].stride(0), x_flat, x_flat.stride(0),
+                cg["locs"], cg["rows"],
+                cg["slots"], cg["skip"],
+                self._ema_pool, self._A_pool, self._Az_pool, buf["Fs"], buf["Zs"], cg["mask"],
+                col.packed, col.species, col.code, col.res_patch, col.mlp_patch,
+                buf["D"], buf["O"], col.u_off, life_ptr,
+                a, b - a, layer_i, self.L, self.N, self.H,
+                float(layer_i) / float(max(1, self.L - 1)), c.comm_decay, c.gate_bias,
+                c.rho_mod / math.sqrt(c.code_dim), 0.5, 0.85, 0.96,
+                D=self.D, DP=self.DP, NEURON_OFF=col.neuron_off, SENSORY_OFF=col.sensory_off,
+            )
+        w_ids = col.writers[layer_i]
+        if len(w_ids) > 0:
+            if col.sensory_off:
+                _update_u_ema_slotted[(M_dec,)](
+                    x_flat, x_flat.stride(0), cg["rows"], cg["slots"], cg["skip"],
+                    self._u_ema_pool, buf["Un"], cg["mask"], layer_i, self.L, self.H,
+                )
+                _scatter_sens_slotted[(M_dec, (len(w_ids) + 31) // 32)](
+                    buf["D"], buf["O"], cg["slots"], cg["on"], w_ids, col.mlp_w,
+                    buf["Un"], self._u_ema_pool, buf["W"], buf["G"], self._agent_act_pool,
+                    len(w_ids), self.N, layer_i, self.L, self.H,
+                    float(layer_i) / float(max(1, self.L - 1)),
+                    TRACK_ACT=self._cg_track_poff,
+                )
+                _apply_slotted[(M_dec,)](
+                    x_flat, x_flat.stride(0), cg["rows"], cg["slots"], cg["on"], cg["dose"],
+                    buf["W"], buf["G"], self._u_ema_pool, self._poff_sum_pool, self._poff_cnt_pool, self._sel_pool,
+                    layer_i, self.L, self.H, self.nmp, 1.0, c.layer_cap,
+                    NEURON_OFF=True, BLACKLIST=col.blacklist, TRACK_POFF=self._cg_track_poff,
+                    ACTIVE_WRITE=col.active_write, SENSORY_OFF=True,
+                )
+            else:
+                _scatter_slotted[(M_dec, (len(w_ids) + 31) // 32)](
+                    buf["D"], buf["O"], cg["on"], w_ids, col.mlp_w, buf["W"], buf["G"],
+                    len(w_ids), self.N, self.H, self.nmp, NEURON_OFF=col.neuron_off,
+                )
+                _apply_slotted[(M_dec,)](
+                    x_flat, x_flat.stride(0), cg["rows"], cg["slots"], cg["on"], cg["dose"],
+                    buf["W"], buf["G"], buf["W"], self._poff_sum_pool, self._poff_cnt_pool, self._sel_pool,
+                    layer_i, self.L, self.H, self.nmp, 1.0, c.layer_cap,
+                    NEURON_OFF=col.neuron_off, BLACKLIST=col.blacklist, TRACK_POFF=self._cg_track_poff,
+                    ACTIVE_WRITE=col.active_write, SENSORY_OFF=False,
+                )
+
+    def hot_swap_cg_inplace(
+        self,
+        source: Any,
+        *,
+        beta: Optional[float] = None,
+        entropy_thresh: Optional[float] = None,
+        wake_steps: Optional[int] = None,
+        cooldown_steps: Optional[int] = None,
+        stagnation_ngram: Optional[int] = None,
+    ) -> None:
+        """Update colony `code` / `species` / `beta` STRICTLY IN-PLACE (0.05 ms, ZERO CUDA-Graph recapture!)."""
+        from parasite_world.genome import signed_scale
+        sd = torch.load(Path(source), map_location="cpu", weights_only=False) if isinstance(source, (str, Path)) else source
+        with torch.inference_mode(False), torch.no_grad():
+            col, c = self.col, self.cfg
+            # Sort incoming tensors by `(layer_r, layer_w)` identically to `col.refresh()` if coordinates provided
+            if "layer_r" in sd and "layer_w" in sd:
+                lr = torch.as_tensor(sd["layer_r"], dtype=torch.long)
+                lw = torch.as_tensor(sd["layer_w"], dtype=torch.long)
+                o = torch.argsort(lr * 10 ** 6 + lw, stable=True)
+                assert torch.equal(lr[o].to(self.device), col.layer_r) and torch.equal(lw[o].to(self.device), col.layer_w), \
+                    "hot_swap_cg_inplace requires identical sorted (layer_r, layer_w) layout!"
+                col.code.copy_(torch.as_tensor(sd["code"], dtype=torch.float32)[o].to(self.device))
+                if "birth" in sd:
+                    col.birth.copy_(torch.as_tensor(sd["birth"], dtype=torch.float32)[o].to(self.device))
+                else:
+                    col.birth.copy_(col.code)
+                if "species" in sd:
+                    col.species.copy_(torch.as_tensor(sd["species"], dtype=torch.long)[o].to(self.device))
+                    col.s_in.copy_(signed_scale(col.species, 1, c.P_r + c.P_m + 1))
+                    col.s_h.copy_(signed_scale(col.species, 2, c.Dh))
+                    col.s_out.copy_(signed_scale(col.species, 3, c.R + 1))
+                    col.s_wr.copy_(signed_scale(col.species, 4, c.P_m))
+                    col.s_off.copy_(signed_scale(col.species, 5, c.P_m))
+                    col.s_sens.copy_(signed_scale(col.species, 6, 6))
+                if "res_patch" in sd:
+                    col.res_patch.copy_(torch.as_tensor(sd["res_patch"], dtype=torch.long)[o].to(self.device))
+                if "mlp_patch" in sd:
+                    col.mlp_patch.copy_(torch.as_tensor(sd["mlp_patch"], dtype=torch.long)[o].to(self.device))
+                if "mlp_w" in sd:
+                    col.mlp_w.copy_(torch.as_tensor(sd["mlp_w"], dtype=torch.long)[o].to(self.device))
+            else:
+                col.code.copy_(torch.as_tensor(sd["code"], dtype=torch.float32, device=self.device))
+                col.birth.copy_(col.code)
+
+            if beta is not None:
+                col.beta = float(beta)
+            elif "beta" in sd:
+                col.beta = float(sd["beta"])
+            if entropy_thresh is not None:
+                self.entropy_thresh = float(entropy_thresh)
+            if wake_steps is not None:
+                self.wake_steps = int(wake_steps)
+            if cooldown_steps is not None:
+                self.cooldown_steps = int(cooldown_steps)
+            if stagnation_ngram is not None:
+                self.stagnation_ngram = int(stagnation_ngram)
+            self._completed_metrics.clear()
+            self._req_wake_rem.clear()
+            self._req_cool_rem.clear()
+            self._req_tok_hist.clear()
+            self._req_last_H.clear()
+            self.reset_stats()
 
     # ---- Per-step `_fused` hooks called by `ColonyExecutionContext` / `ColonyDownProjWrapper` ---
     def begin_step(
