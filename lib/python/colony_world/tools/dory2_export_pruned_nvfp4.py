@@ -261,13 +261,14 @@ def _worker_compute_ols_deltas(job_path: Path, out_path: Path) -> None:
         pass
 
     job = torch.load(job_path, map_location="cpu", weights_only=False)
+    in_model = Path(job.get("in_model", str(DORY2_MODEL)))
     math_seqs = job["math_seqs"]
     keep_map = job["keep_map"]  # li -> LongTensor
     lam = float(job["lam"])
     tmp_dir = Path(job["tmp_dir"])
 
     llm = LLM(
-        model=str(DORY2_MODEL), dtype="bfloat16", max_model_len=2048,
+        model=str(in_model), dtype="bfloat16", max_model_len=2048,
         max_num_seqs=8, max_num_batched_tokens=2048, gpu_memory_utilization=0.62,
         enforce_eager=True, enable_prefix_caching=False,
         hf_overrides={"n_recurrent_loops": 2, "recurrent_kv_cache_mode": "last_loop"}, seed=0,
@@ -282,9 +283,10 @@ def _worker_compute_ols_deltas(job_path: Path, out_path: Path) -> None:
             grp = DORY2_MLP_LAYERS[gi:gi + group_sz]
             chunk_layers = {}
             for li in grp:
-                W_f, _ = load_base_down_proj_float(DORY2_MODEL, li, device="cpu")
+                W_f, _ = load_base_down_proj_float(in_model, li, device="cpu")
+                h_in = int(W_f.shape[1])
                 kidx = keep_map[li].long()
-                kmask = torch.zeros(12288, dtype=torch.bool)
+                kmask = torch.zeros(h_in, dtype=torch.bool)
                 kmask[kidx] = True
                 pidx = torch.nonzero(~kmask, as_tuple=False).squeeze(-1)
                 chunk_layers[li] = dict(keep_idx=kidx, prune_idx=pidx, W_P=W_f[:, pidx].contiguous())
@@ -322,6 +324,7 @@ def _worker_compute_ols_deltas(job_path: Path, out_path: Path) -> None:
 def _worker_eval_standalone(job_path: Path, out_path: Path) -> None:
     os.environ["VLLM_COLONY_ENABLED"] = "0"
     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
+    os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
 
     from transformers import AutoConfig
     from vllm import LLM, SamplingParams
@@ -384,6 +387,7 @@ def export_physical_checkpoint(
     mask_dict: Dict[int, torch.Tensor],
     out_model_dir: Path,
     *,
+    in_model_dir: Path = DORY2_MODEL,
     ols_deltas: Optional[Dict[int, Dict[str, Any]]] = None,
     ols_alpha: float = 1.0,
     down_proj_mxfp8: bool = False,
@@ -394,8 +398,10 @@ def export_physical_checkpoint(
     keep_map: Dict[int, torch.Tensor] = {}
     gain_map: Dict[int, torch.Tensor] = {}
     per_layer_k: Dict[int, int] = {}
+    orig_sizes: Dict[int, int] = {}
     for li in DORY2_MLP_LAYERS:
         m = mask_dict[li].float()
+        orig_sizes[li] = int(m.numel())
         kidx = torch.nonzero(m > 0, as_tuple=False).squeeze(-1).long()
         k_li = int(kidx.numel())
         assert k_li > 0 and k_li % 32 == 0, f"L{li:02d} keep_k={k_li} must be a positive multiple of 32 for NVFP4 & MXFP8"
@@ -405,25 +411,27 @@ def export_physical_checkpoint(
     keep_sizes = set(per_layer_k.values())
     is_uniform = (len(keep_sizes) == 1)
     tot_keep = sum(per_layer_k.values())
-    tot_orig = len(DORY2_MLP_LAYERS) * 12288
-    mean_pruned_pct = (1.0 - tot_keep / float(tot_orig)) * 100.0
+    tot_orig = sum(orig_sizes.values())
+    tot_base = len(DORY2_MLP_LAYERS) * 12288
+    step_pruned_pct = (1.0 - tot_keep / float(tot_orig)) * 100.0
+    cum_pruned_pct = (1.0 - tot_keep / float(tot_base)) * 100.0
     if is_uniform:
         keep_k = next(iter(keep_sizes))
-        print(f"=== Exporting Physical Dory2 NVFP4 Checkpoint (UNIFORM): intermediate_size 12288 -> {keep_k} ({mean_pruned_pct:.1f}% MLP pruned) ===", flush=True)
+        print(f"=== Exporting Physical Dory2 NVFP4 Checkpoint (UNIFORM): intermediate_size {orig_sizes[1]} -> {keep_k} (-{step_pruned_pct:.1f}% step / -{cum_pruned_pct:.1f}% cum) ===", flush=True)
     else:
         print(
             f"=== Exporting Physical Dory2 NVFP4 Checkpoint (NON-UNIFORM HETEROGENEOUS): "
-            f"min={min(keep_sizes)}, max={max(keep_sizes)}, mean={tot_keep / len(DORY2_MLP_LAYERS):.0f} ({mean_pruned_pct:.2f}% MLP pruned) ===",
+            f"min={min(keep_sizes)}, max={max(keep_sizes)}, mean={tot_keep / len(DORY2_MLP_LAYERS):.0f} (-{cum_pruned_pct:.2f}% cum) ===",
             flush=True,
         )
 
     # Copy all non-safetensors metadata/tokenizer/template files
-    for p in DORY2_MODEL.iterdir():
+    for p in in_model_dir.iterdir():
         if p.is_file() and not p.name.endswith(".safetensors") and p.name not in ("config.json", "model.safetensors.index.json", "quantization_allocation.json"):
             shutil.copy2(p, out_model_dir / p.name)
 
     # Load index and process shard by shard (keeps RAM usage low!)
-    idx = json.loads((DORY2_MODEL / "model.safetensors.index.json").read_text())
+    idx = json.loads((in_model_dir / "model.safetensors.index.json").read_text())
     wm = idx["weight_map"]
     shards = sorted(set(wm.values()))
     new_weight_map: Dict[str, str] = {}
@@ -432,7 +440,7 @@ def export_physical_checkpoint(
     repack_stats: Dict[int, Dict[str, float]] = {}
 
     for shard_name in shards:
-        shard_path = DORY2_MODEL / shard_name
+        shard_path = in_model_dir / shard_name
         out_tensors: Dict[str, torch.Tensor] = {}
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
             keys = list(f.keys())
@@ -522,7 +530,7 @@ def export_physical_checkpoint(
             torch.cuda.empty_cache()
 
     # Update config.json, model.safetensors.index.json, quantization_allocation.json
-    cfg = json.loads((DORY2_MODEL / "config.json").read_text())
+    cfg = json.loads((in_model_dir / "config.json").read_text())
     if is_uniform:
         cfg["intermediate_size"] = int(next(iter(keep_sizes)))
         cfg.pop("intermediate_sizes_by_layer", None)
@@ -534,7 +542,7 @@ def export_physical_checkpoint(
     new_idx = dict(metadata=dict(total_size=total_bytes), weight_map=new_weight_map)
     (out_model_dir / "model.safetensors.index.json").write_text(json.dumps(new_idx, indent=2), encoding="utf-8")
 
-    qa = json.loads((DORY2_MODEL / "quantization_allocation.json").read_text())
+    qa = json.loads((in_model_dir / "quantization_allocation.json").read_text())
     if down_proj_mxfp8 or core_mxfp8:
         for li in DORY2_MLP_LAYERS:
             if down_proj_mxfp8 or (core_mxfp8 and 17 <= li <= 34):
@@ -545,7 +553,7 @@ def export_physical_checkpoint(
     qa["budget_weight_file_bytes"] = int(total_bytes)
     (out_model_dir / "quantization_allocation.json").write_text(json.dumps(qa, indent=2), encoding="utf-8")
 
-    base_bytes = sum(os.path.getsize(DORY2_MODEL / s) for s in shards)
+    base_bytes = sum(os.path.getsize(in_model_dir / s) for s in shards)
     new_bytes = sum(os.path.getsize(out_model_dir / s) for s in shards)
     meta = dict(
         is_uniform=is_uniform,
@@ -553,7 +561,8 @@ def export_physical_checkpoint(
         intermediate_sizes_by_layer={str(li): int(per_layer_k[li]) for li in DORY2_MLP_LAYERS},
         min_intermediate_size=int(min(keep_sizes)),
         max_intermediate_size=int(max(keep_sizes)),
-        mlp_pruned_pct=round(mean_pruned_pct, 2),
+        mlp_pruned_step_pct=round(step_pruned_pct, 2),
+        mlp_pruned_pct=round(cum_pruned_pct, 2),
         base_disk_gb=round(base_bytes / 1e9, 3),
         new_disk_gb=round(new_bytes / 1e9, 3),
         saved_mb=round((base_bytes - new_bytes) / 1e6, 1),
@@ -581,6 +590,7 @@ def main() -> None:
         return
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--in-model", default=str(DORY2_MODEL), help="Source checkpoint (base OR already-pruned Gen-1 specialist!)")
     ap.add_argument("--mask-pt", required=True)
     ap.add_argument("--out-model", required=True)
     ap.add_argument("--ols-lambda", type=float, default=-1.0, help="<0 for raw prune, >=0 (e.g. 0.02) for Closed-Form Domain-OLS Absorption")
@@ -592,6 +602,7 @@ def main() -> None:
     ap.add_argument("--compare-base", action="store_true")
     args = ap.parse_args()
 
+    in_model = Path(args.in_model)
     out_model = Path(args.out_model)
     work_dir = out_model.parent / (out_model.name + "_meta")
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -599,17 +610,25 @@ def main() -> None:
     mask_dict = torch.load(args.mask_pt, map_location="cpu", weights_only=False)
     keep_map = {li: torch.nonzero(mask_dict[li].float() > 0, as_tuple=False).squeeze(-1).long() for li in DORY2_MLP_LAYERS}
 
+    from tokenizers import Tokenizer
     from transformers import AutoConfig, AutoTokenizer
     from vllm.transformers_utils.configs.dory2 import Dory2Config
     try:
         AutoConfig.register("dory2", Dory2Config)
     except ValueError:
         pass
-    tok = AutoTokenizer.from_pretrained(str(DORY2_MODEL))
+    orig_tk = Tokenizer.from_file(str(DORY2_MODEL / "tokenizer.json"))
+    in_tk = Tokenizer.from_file(str(in_model / "tokenizer.json"))
+    orig_hf_tok = AutoTokenizer.from_pretrained(str(DORY2_MODEL))
 
     def _fmt(user_txt: str) -> List[int]:
-        rendered = tok.apply_chat_template([{"role": "user", "content": user_txt}], tokenize=False, add_generation_prompt=True)
-        return [int(x) for x in tok.encode(rendered, add_special_tokens=False)]
+        rendered = orig_hf_tok.apply_chat_template([{"role": "user", "content": user_txt}], tokenize=False, add_generation_prompt=True)
+        return [int(x) for x in in_tk.encode(rendered, add_special_tokens=False).ids]
+
+    def _reenc(old_ids: List[int]) -> List[int]:
+        if in_model == DORY2_MODEL:
+            return list(old_ids)
+        return [int(x) for x in in_tk.encode(orig_tk.decode(list(old_ids), skip_special_tokens=False), add_special_tokens=False).ids]
 
     panel = torch.load(PANEL_PATH, map_location="cpu", weights_only=False)
     p1_data = torch.load(PHASE1_DATA, map_location="cpu", weights_only=False)
@@ -622,7 +641,7 @@ def main() -> None:
         print(f"=== [1/2] Reusing precomputed OLS deltas from {args.reuse_ols} ===", flush=True)
         ols_deltas = torch.load(args.reuse_ols, map_location="cpu", weights_only=False)
     elif args.ols_lambda >= 0.0:
-        print(f"=== [1/2] Computing Closed-Form Domain-OLS Absorption (lam={args.ols_lambda}, strictly train-only Math!) ===", flush=True)
+        print(f"=== [1/2] Computing Closed-Form Domain-OLS Absorption (in={in_model.name}, lam={args.ols_lambda}, strictly train-only Math!) ===", flush=True)
         raw75 = torch.load(RAW75_PATH, map_location="cpu", weights_only=False)
         forbid = set(va_anc) | set(bl_anc) | set(panel["splits"]["blind_test"])
         math_seqs = []
@@ -630,24 +649,25 @@ def main() -> None:
             pidx = int(rec["panel_idx"])
             if pidx in forbid:
                 continue
-            resp_ids = [int(x) for x in tok.encode(str(rec["dory_text"]), add_special_tokens=False)]
-            math_seqs.append(list(items[pidx]["dory_prompt_ids"]) + resp_ids)
+            txt = orig_tk.decode(list(items[pidx]["dory_prompt_ids"]), skip_special_tokens=False) + str(rec["dory_text"])
+            math_seqs.append([int(x) for x in in_tk.encode(txt, add_special_tokens=False).ids])
         gcal = torch.load(GCAL_CACHE, map_location="cpu", weights_only=False)
-        math_seqs.extend(list(gcal["seqs"][:24]))
+        for s in gcal["seqs"][:24]:
+            math_seqs.append(_reenc(list(s)))
         print(f"  Strictly train-only Math sequences for OLS: {len(math_seqs)}", flush=True)
 
         oj, oo = work_dir / "ols_job.pt", work_dir / "ols_deltas.pt"
-        torch.save(dict(math_seqs=math_seqs, keep_map=keep_map, lam=float(args.ols_lambda), tmp_dir=str(work_dir)), oj)
+        torch.save(dict(in_model=str(in_model), math_seqs=math_seqs, keep_map=keep_map, lam=float(args.ols_lambda), tmp_dir=str(work_dir)), oj)
         subprocess.run([sys.executable, str(Path(__file__).resolve()), "--_worker_ols", str(oj), str(oo)], check=True)
         ols_deltas = torch.load(oo, map_location="cpu", weights_only=False)
         mean_drop = sum(v["mse_drop_pct"] for v in ols_deltas.values()) / len(ols_deltas)
         print(f"  Mean Math-Train MLP residual MSE reduction across 23 layers: {mean_drop:.1f}%", flush=True)
 
     meta = export_physical_checkpoint(
-        mask_dict, out_model, ols_deltas=ols_deltas, ols_alpha=float(args.ols_alpha),
+        mask_dict, out_model, in_model_dir=in_model, ols_deltas=ols_deltas, ols_alpha=float(args.ols_alpha),
         down_proj_mxfp8=bool(args.down_proj_mxfp8), core_mxfp8=bool(args.core_mxfp8),
     )
-    report: Dict[str, Any] = dict(export=meta, ols_lambda=args.ols_lambda, ols_alpha=args.ols_alpha)
+    report: Dict[str, Any] = dict(export=meta, in_model=str(in_model), ols_lambda=args.ols_lambda, ols_alpha=args.ols_alpha)
 
     if args.eval_blind:
         print("=== [2/2] Standalone UNMODIFIED NATIVE vLLM Strict Blind Verification (48 Math + 32 OOD Code) ===", flush=True)
@@ -656,7 +676,7 @@ def main() -> None:
         gsm_bl = gsm["holdout"][0:32]
         mbpp_bl = mbpp["holdout"][0:32]
 
-        m_prompts = [list(items[i]["dory_prompt_ids"]) for i in bl_anc] + [_fmt(clean_gsm_prompt(r["prompt"])) for r in gsm_bl]
+        m_prompts = [_reenc(list(items[i]["dory_prompt_ids"])) for i in bl_anc] + [_fmt(clean_gsm_prompt(r["prompt"])) for r in gsm_bl]
         m_mt = [2048] * len(bl_anc) + [1024] * len(gsm_bl)
         m_golds = [str(items[i]["answer"]) for i in bl_anc] + [str(r["answer"]) for r in gsm_bl]
         o_prompts = [_fmt(fmt_mbpp_prompt(r["prompt"])) for r in mbpp_bl]

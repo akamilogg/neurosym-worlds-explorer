@@ -2605,6 +2605,11 @@ def _init_bridge_for_runner(bridge: ColonyVLLMBridge, runner: Any) -> None:
         type(model_obj).__name__, reg.host_L, reg.host_H, reg.host_d_model,
         tp_rank, tp_size, sorted(str(c.get("colony_id")) for c in reg.list_colonies()),
     )
+    init_hook = os.environ.get("VLLM_COLONY_INIT_HOOK", "").strip()
+    if init_hook and ":" in init_hook:
+        import importlib as _imp
+        mod_n, fn_n = init_hook.split(":", 1)
+        getattr(_imp.import_module(mod_n), fn_n)(bridge, model_obj)
 
 
 def _snapshot_vllm_kv_tokens(runner: Any, tok_idxs: Sequence[int], n_toks: int) -> Optional[Tuple[torch.Tensor, List[torch.Tensor]]]:
